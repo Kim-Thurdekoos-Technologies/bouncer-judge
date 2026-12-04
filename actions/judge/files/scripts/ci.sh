@@ -32,6 +32,7 @@ steps=(
   "guards|scripts/tests/guards.sh"
   "agent|scripts/tests/agent.sh"
   "stack|scripts/tests/stack.sh"
+  "redgreen|scripts/tests/redgreen.sh"
 )
 
 export CARGO_TERM_COLOR=never NO_COLOR=1
