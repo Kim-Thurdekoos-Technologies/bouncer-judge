@@ -1,0 +1,13 @@
+[files]
+# docs/stage-manager-sketches/ holds copied HTML sketches, kept byte for byte. Mia allowed this
+# on 2026-12-03. The README.md in that folder is ours and is still checked.
+extend-exclude = [
+  "Cargo.lock",
+  "target/",
+  ".bouncer-dev/",
+  "docs/stage-manager-sketches/**/*.html",
+  # LOG.md and HANDOFF.md quote Mia's words as she typed them. Mia allowed this on
+  # 2026-12-03: "lets leave log.md and handoff.md out of the spelling check."
+  "LOG.md",
+  "HANDOFF.md",
+]

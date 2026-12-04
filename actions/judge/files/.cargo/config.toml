@@ -1,0 +1,4 @@
+[build]
+# Intermediate build files live outside the repository, one directory per checkout, so that
+# git worktrees never share or fight over them. Finished binaries still land in target/.
+build-dir = "{cargo-cache-home}/build/{workspace-path-hash}"

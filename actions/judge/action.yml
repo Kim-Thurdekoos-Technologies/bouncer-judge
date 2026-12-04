@@ -1,0 +1,7 @@
+name: judge
+description: Fails when a check file in the repository being judged differs from the judge's own copy.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: '"$GITHUB_ACTION_PATH/compare.sh"'
