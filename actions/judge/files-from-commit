@@ -1,1 +1,1 @@
-6c2b63a2dd6d8482b85e136191521ecaedacdb59, and scripts/ci.sh with the step redgreen and then the steps issue-check, issue-sync and issues added here on 4 December 2026
+6c2b63a2dd6d8482b85e136191521ecaedacdb59, and scripts/ci.sh with the step redgreen, then the steps issue-check, issue-sync and issues, then the step tree-hash, and scripts/tree-hash.sh with a copy of the index that keeps its time, all added here on 4 December 2026
