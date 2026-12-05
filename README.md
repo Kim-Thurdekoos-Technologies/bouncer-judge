@@ -1,33 +1,71 @@
 # bouncer-judge
 
-This repository holds the checks that decide whether a change may merge into
-[bouncer](https://github.com/Kim-Thurdekoos-Technologies/bouncer). It is kept apart from
-`bouncer` so that a change cannot rewrite the checks that judge it. The record of the decision
-is `docs/adr/0002-judge-repository.md` in `bouncer`. Mia accepted it on 3 December 2026.
+This repository holds Bouncer's required merge check. Bouncer pins the judge workflow to a full
+commit SHA. The workflow pins its comparison action to a second full SHA. To find the versions
+used by a change, start with that revision of Bouncer's caller and follow both pins.
+[Bouncer caller](https://github.com/Kim-Thurdekoos-Technologies/bouncer/blob/main/.github/workflows/ci.yml) · [Decision record](https://github.com/Kim-Thurdekoos-Technologies/bouncer/blob/main/docs/adr/0002-judge-repository.md)
 
 ## How it works
 
-1. `bouncer` has one short workflow file. It calls `.github/workflows/judge.yml` here, at one
-   exact commit.
-2. On each pull request in `bouncer`, GitHub starts a fresh machine and runs that file on the
-   files of the change.
-3. First it compares ten check files of the change with the copies in `actions/judge/files/`.
-   A file that differs, a file that is missing, or an unknown file in `.cargo/` or `.config/`
-   fails the check.
-4. Then it runs `scripts/ci.sh --force`. Because of step 3, that file is the judge's copy.
-5. It reports one result to `bouncer`, named "judge / verdict".
+Bouncer calls the judge on pull requests, pushes to `main`, and merge-group events. Two jobs
+check the candidate checkout on GitHub-hosted ARM64 Linux runners with read-only contents access.
+
+- **judge / checks** compares the ten files under `actions/judge/files/` with the corresponding
+  files in Bouncer. The comparator reports `MISSING`, `DIFFERENT`, or `UNKNOWN` for extra regular
+  files under `.cargo/` or `.config/`. Once the comparison passes, the job installs the toolchain,
+  fetches locked dependencies, and runs `scripts/ci.sh --force` in Bouncer. On failure, inspect
+  the first failed step. For a CI failure, the status step prints the failing commands and log tails.
+- **judge / workflows** runs zizmor against the candidate's workflow files. Its findings appear
+  in that job's log.
+- **judge / verdict** is the check required on Bouncer's `main`. It passes only when both jobs
+  succeed. The separate issue-sync and advisory workflows operate outside this verdict.
+
+[Judge workflow](.github/workflows/judge.yml) · [Comparator](actions/judge/compare.sh) · [Bouncer operations](https://github.com/Kim-Thurdekoos-Technologies/bouncer/blob/main/docs/development.md#github)
+
+## Verify locally
+
+From the judge checkout, run the shell syntax checks and compare the protected copies with themselves.
+
+```sh
+for script in actions/judge/compare.sh actions/judge/files/scripts/*.sh; do
+  bash -n "$script" || exit 1
+done
+(cd actions/judge/files && ../compare.sh)
+```
+
+The CI command below executes code from the Bouncer checkout. Use it for your own trusted
+changes. For an untrusted PR, inspect the hosted judge jobs, which run on fresh machines.
+For a local run, start in the judge checkout containing the pinned action, set `BOUNCER_ROOT`
+to the trusted Bouncer checkout and install Bouncer's development tools. Then run
+
+```sh
+judge_compare="$PWD/actions/judge/compare.sh"
+(cd "${BOUNCER_ROOT:?Set BOUNCER_ROOT to the Bouncer checkout}" && "$judge_compare" && scripts/ci.sh --force)
+```
 
 ## Who may change it
 
-The builders of Bouncer work with a credential that cannot open this repository. A change here
-is made by a person, or by the planning session on Mia's word. A change to a check takes two
-pull requests: one here, and one in `bouncer` that takes the same change to the file and moves
-the commit that the caller names.
+A person, or the planning session acting on Mia's instruction, changes the judge. The builder's
+Bouncer credential allows it to read workflow runs. Judge changes and changes to the caller's
+workflow pin require the authorized maintainer credential.
 
-## What it does not do yet
+1. For a protected file change, update the copy and record its Bouncer provenance in
+   `actions/judge/files-from-commit`. Commit the action changes first.
+2. In a second commit, pin the action reference in `.github/workflows/judge.yml` to the full
+   SHA of the first commit. Submit both commits in the judge PR.
+3. After that PR merges, the companion Bouncer PR updates the matching files and pins its
+   caller to the judge commit containing the updated workflow. Check all three judge jobs
+   on the Bouncer PR. Mia merges the PRs.
 
-It does not notice a test that was deleted, skipped or loosened. It does not prove that a new
-test fails on the old code. It does not break changed lines to see that a test notices. It
-writes no receipt. Each of these is planned as a later step with a record of its own.
+A README-only change needs only a judge PR. Judge `main` requires a PR and signed commits.
+The reusable workflow runs in Bouncer. There is no required CI check on judge `main`.
+[Example judge rollout](https://github.com/Kim-Thurdekoos-Technologies/bouncer-judge/pull/4) · [Companion Bouncer PR](https://github.com/Kim-Thurdekoos-Technologies/bouncer/pull/33)
 
-This repository has no checks of its own yet.
+## Scope of the verdict
+
+The pinned CI script runs Bouncer's tests, including tests of the red/green helper and issue
+tooling. The comparator protects the files it enumerates. Some invoked scripts, including the
+issue validator and its tests, still come from the candidate checkout. The required verdict
+does not yet detect every weakened test or require a new test to fail against old code.
+Per-criterion model judgments, private receipts and cost reporting are planned work.
+[Judge coverage backlog](https://github.com/Kim-Thurdekoos-Technologies/bouncer/issues/34) · [Slice judgment epic](https://github.com/Kim-Thurdekoos-Technologies/bouncer/issues/60) · [Cost reporting proposal](https://github.com/Kim-Thurdekoos-Technologies/bouncer/pull/78)
