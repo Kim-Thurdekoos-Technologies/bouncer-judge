@@ -289,4 +289,68 @@ check 1 "a file that cannot be read fails" ic
 says "01-read.md:1: the file cannot be read"
 chmod 644 "$d/parse/01-read.md"
 
+
+echo "12 Done when contract form (issues/done-when/01-issue-form.md)"
+# issue_form::accepts_criterion_with_selectors
+s 'D=$(printf -- "- Missing type size holds the verdict.\n  \`req::missing_holds\`\n\n- Empty report names all with \`bouncer\`.\n  \`req::empty_all\` \`req::unavail\` \`req::extra\`")'
+check 0 "issue_form::accepts_criterion_with_selectors accepts 1-3 selectors and blank line between items" ic
+
+# issue_form::rejects_incomplete_item
+s 'D=$(printf -- "- First sentence.\n  \`req::one\`\n- Second sentence with \`inline\` tick only.")'
+check 1 "issue_form::rejects_incomplete_item rejects missing selector line on later item" ic
+says '01-read.md:11: a "Done when" item has no indented test selector line'
+
+s 'D=$(printf -- "- First sentence with \`inline\` tick only.\n- Second sentence.\n  \`req::two\`")'
+check 1 "issue_form::rejects_incomplete_item rejects missing selector line on earlier item" ic
+says '01-read.md:9: a "Done when" item has no indented test selector line'
+
+s 'D=$(printf -- "- First wrapped line\n  second wrapped line\n  \`req::one\`")'
+check 1 "issue_form::rejects_incomplete_item rejects wrapped sentence before selector line" ic
+says '01-read.md:10: a "Done when" selector line must list backtick-quoted selectors indented by two spaces'
+says '01-read.md:11: unrecognized extra line in "Done when" item'
+
+for empty_bullet in '- `only_backtick`' '- `only_backtick`.' '- .' '-   ' '- `a` `b`'; do
+  s "D=\$(printf -- '%s\n  \`req::one\`' '$empty_bullet')"
+  check 1 "issue_form::rejects_incomplete_item rejects missing plain sentence: $empty_bullet" ic
+  says '01-read.md:9: a "Done when" item has no plain sentence'
+done
+
+tab=$(printf '\t')
+for bad_bullet in '- Check `unclosed' '- Check `` empty' '- Check ` ` blank' "- Check \`$tab\` tab" \
+  '- Check `ok` and `` empty' '- Check `ok` and ` ` blank' '- Check `a``b` adj'; do
+  s "D=\$(printf -- '%s\n  \`req::one\`' '$bad_bullet')"
+  check 1 "issue_form::rejects_incomplete_item rejects malformed bullet backticks: $bad_bullet" ic
+  says '01-read.md:9: a "Done when" item has malformed backticks'
+done
+
+for bad_sel in '  `req::one`, `req::two`' '   `req::one`' '  - `req::one`' '  (`req::one`)' \
+  '  `req::one`.' '  `cargo test --lib`.' '  `just ci`, `cargo test --lib`' '  ``req::one``' \
+  '  `req::one` ``req::two``' '  ``' '  ` `' "  \`$tab\`" '  `req::one` ``' '  `req::one` ` `' \
+  "  \`req::one\` \`$tab\`" "  \`req::one\`$tab\`req::two\`" '  `req::one``req::two`'; do
+  s "D=\$(printf -- '- Sentence.\n%s' '$bad_sel')"
+  check 1 "issue_form::rejects_incomplete_item rejects malformed selector line: $bad_sel" ic
+  says '01-read.md:10: a "Done when" selector line must list backtick-quoted selectors indented by two spaces'
+done
+
+for bad_bt in '  `req::one' '  `req::one` `req::two' '  `req::one` `just ci' '  `req::one `req::two`' \
+  '  `req::one `just ci`' '  `req::one` req::two`' '  `req::one` just ci`' '  req::one` `req::two`' \
+  '  `req::one` req::two`.' '  ``req::one`' '  `req::one` just ci` `req::three'; do
+  s "D=\$(printf -- '- Sentence with \`tick\`.\n%s' '$bad_bt')"
+  check 1 "issue_form::rejects_incomplete_item rejects unclosed or misaligned backticks: $bad_bt" ic
+  says '01-read.md:9: a "Done when" item has malformed backticks'
+done
+
+s 'D=$(printf -- "- Sentence.\n  \`req::one\`\n  extra line one\n  extra line two")'
+check 1 "issue_form::rejects_incomplete_item rejects multiple extra lines after selector" ic
+says '01-read.md:11: unrecognized extra line in "Done when" item'
+says '01-read.md:12: unrecognized extra line in "Done when" item'
+
+s 'D=$(printf -- "- Sentence.\n\n  \`req::one\`")'
+check 1 "issue_form::rejects_incomplete_item rejects blank line before selector" ic
+says '01-read.md:11: a "Done when" selector line must follow its sentence with no blank line'
+
+# issue_form::preserves_existing_issues
+s 'D=$(printf -- "- Legacy item wrapped onto\n  \`gh pr checks\` still shows passing prose.\n- Running \`cargo test --\n  --\` checks everything with \`ci\`\n- Running \`cargo test --\n  --\` checks everything with \`\n  ci\` and passes.\n- The command prints\n  \`bouncer\` when given \`\n  --version\` on stdout.\n- Check \`just ci\`\n  ---")'
+check 0 "issue_form::preserves_existing_issues preserves legacy wrapped prose, wrapped code spans, and symbol continuations" ic
+
 finish issue-check

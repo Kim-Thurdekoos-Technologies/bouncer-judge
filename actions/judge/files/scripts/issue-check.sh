@@ -56,29 +56,114 @@ say() {
 }
 
 # The rules of one file, in awk. Every problem is printed as "file:line: what is wrong".
+# For a slice's "Done when" section (cur == ticks), items are buffered in dw_* arrays so a two-pass
+# check can tell whether any continuation line uses the two-line contract selector form (strict mode)
+# or whether the whole section uses the previously approved legacy inline-backtick form.
 # shellcheck disable=SC2016 # This is awk, and each $ in it is awk's.
 rules='
 function problem(l, s) { printf "%s:%d: %s\n", file, l, s }
-function end_item() {
-  if (cur == ticks && items > 0 && item !~ /`[^`]*[^` \t][^`]*`/)
-    problem(il, "a \"" cur "\" item names no test, command or check in backticks")
+# Exact valid selector line: two leading spaces, one or more non-blank backtick spans separated by spaces.
+function is_selector_line(s) {
+  return (s ~ /^  `[^`]*[^` \t][^`]*`( +`[^`]*[^` \t][^`]*`)*[ \t]*$/)
+}
+# Count backticks in s so odd parity tracks whether an earlier line left a wrapped code span open.
+function bt_count(s, t) {
+  t = s
+  return gsub(/`/, "", t)
+}
+# True when a continuation line with balanced backticks (outside any open wrapped legacy span)
+# contains backticks and no letters or digits outside paired non-blank backtick spans.
+# Odd-backtick lines stay out of this trigger; if unclosed across the item, bad_backticks(comb) fails them.
+function looks_like_selector(s, open_bt, t) {
+  if (open_bt || index(s, "`") == 0 || bt_count(s) % 2 != 0) return 0
+  t = s
+  gsub(/`[^`]*[^` \t][^`]*`/, " ", t)
+  return (t !~ /[A-Za-z0-9]/)
+}
+# True when a string has unclosed, empty, blank-only, or adjacent backtick spans.
+function bad_backticks(s, i, c, in_bt, len, prev_close) {
+  in_bt = 0; len = 0; prev_close = 0
+  for (i = 1; i <= length(s); i++) {
+    c = substr(s, i, 1)
+    if (c == "`") {
+      if (!in_bt) {
+        if (prev_close) return 1
+        in_bt = 1; len = 0
+      } else {
+        if (len == 0) return 1
+        in_bt = 0; prev_close = 1
+      }
+    } else if (in_bt) {
+      if (c != " " && c != "\t") len++
+    } else {
+      prev_close = 0
+    }
+  }
+  return in_bt
+}
+# True when a bullet line contains plain sentence words (at least one letter or digit) outside backticks.
+function has_sentence(s, t) {
+  t = s
+  sub(/^- /, "", t)
+  gsub(/`[^`]*`/, "", t)
+  return (t ~ /[A-Za-z0-9]/)
+}
+function check_done_when(strict, i, c, open_bt, comb) {
+  strict = 0
+  for (i = 1; i <= dw_count; i++) {
+    open_bt = bt_count(dw_bullet_text[i]) % 2
+    for (c = 1; c <= dw_cont_count[i]; c++) {
+      if (looks_like_selector(dw_cont_text[i, c], open_bt)) {
+        strict = 1
+        break
+      }
+      open_bt = (open_bt + bt_count(dw_cont_text[i, c])) % 2
+    }
+    if (strict) break
+  }
+  for (i = 1; i <= dw_count; i++) {
+    if (strict) {
+      if (bad_backticks(dw_bullet_text[i]))
+        problem(dw_bullet_line[i], "a \"" cur "\" item has malformed backticks")
+      else if (!has_sentence(dw_bullet_text[i]))
+        problem(dw_bullet_line[i], "a \"" cur "\" item has no plain sentence")
+      if (dw_cont_count[i] == 0) {
+        problem(dw_bullet_line[i], "a \"" cur "\" item has no indented test selector line")
+      } else {
+        if (dw_cont_after_blank[i, 1])
+          problem(dw_cont_line[i, 1], "a \"" cur "\" selector line must follow its sentence with no blank line")
+        if (!is_selector_line(dw_cont_text[i, 1]))
+          problem(dw_cont_line[i, 1], "a \"" cur "\" selector line must list backtick-quoted selectors indented by two spaces")
+        for (c = 2; c <= dw_cont_count[i]; c++)
+          problem(dw_cont_line[i, c], "unrecognized extra line in \"" cur "\" item")
+      }
+    } else {
+      comb = dw_bullet_text[i]
+      for (c = 1; c <= dw_cont_count[i]; c++) comb = comb " " dw_cont_text[i, c]
+      if (comb !~ /`[^`]*[^` \t][^`]*`/)
+        problem(dw_bullet_line[i], "a \"" cur "\" item names no test, command or check in backticks")
+      else if (bad_backticks(comb))
+        problem(dw_bullet_line[i], "a \"" cur "\" item has malformed backticks")
+    }
+  }
+  dw_count = 0
 }
 function close_section() {
   if (cur in para) {
     if (pars != 1) problem(hl, "\"" cur "\" has " pars " paragraphs, it must have 1")
     if (words > para[cur]) problem(hl, "\"" cur "\" has " words " words, the limit is " para[cur])
   } else if (cur in lo) {
-    end_item()
+    if (cur == ticks && dw_count > 0) check_done_when()
     if (items < lo[cur] || items > hi[cur])
       problem(hl, "\"" cur "\" has " items " items, it must have " lo[cur] " to " hi[cur])
   }
-  pars = 0; words = 0; items = 0; blank = 1
+  pars = 0; words = 0; items = 0; dw_count = 0; blank = 1
 }
 BEGIN {
   nh = split(heads, want, "|")
   n = split(paras, a, "|"); for (i = 1; i <= n; i++) { split(a[i], b, ":"); para[b[1]] = b[2] }
   n = split(lists, a, "|"); for (i = 1; i <= n; i++) { split(a[i], b, ":"); lo[b[1]] = b[2]; hi[b[1]] = b[3] }
-  p = 1; cur = ""
+  p = 1; cur = ""; dw_count = 0
 }
 !ctl && /[\001-\010\013-\037\177]/ { ctl = 1; problem(NR, "a control character is not allowed") }
 NR == 1 {
@@ -107,9 +192,24 @@ NF == 0 { blank = 1; next }
     words += NF
     if (/^[ \t]*([-*+]|[0-9]+[.)])[ \t]/) problem(NR, "\"" cur "\" holds a list item")
   } else if (cur in lo) {
-    if (/^- /) { end_item(); items++; item = $0; il = NR }
-    else if (/^  / && items > 0) item = item " " $0
-    else problem(NR, "in \"" cur "\" a line must start with \"- \", or with two spaces to go on from the item")
+    if (/^- /) {
+      items++
+      if (cur == ticks) {
+        dw_count++
+        dw_bullet_line[dw_count] = NR
+        dw_bullet_text[dw_count] = $0
+        dw_cont_count[dw_count] = 0
+      }
+    } else if (/^  / && items > 0) {
+      if (cur == ticks) {
+        dw_cont_count[dw_count]++
+        dw_cont_line[dw_count, dw_cont_count[dw_count]] = NR
+        dw_cont_text[dw_count, dw_cont_count[dw_count]] = $0
+        dw_cont_after_blank[dw_count, dw_cont_count[dw_count]] = blank
+      }
+    } else {
+      problem(NR, "in \"" cur "\" a line must start with \"- \", or with two spaces to go on from the item")
+    }
   }
   blank = 0
 }
