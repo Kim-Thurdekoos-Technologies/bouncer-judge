@@ -65,9 +65,10 @@ jobs:
       - run: zizmor --format=github .
 
   # Isolated untrusted worker: executes PR tests with stripped environment, no judge secrets,
-  # no private negative controls, and no verdict storage access.
+  # no private negative controls, and no verdict storage access. Uses ubuntu-24.04 so prebuilt
+  # verified cargo-mutants + cargo-nextest binaries install cleanly via taiki-e/install-action.
   slice-worker:
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
@@ -84,12 +85,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
-          tool: cargo-nextest@0.9.152
+          tool: cargo-nextest@0.9.152,cargo-mutants@27.1.0
       - name: Download every dependency named in Cargo.lock
         run: cargo fetch --locked
       - name: Collect isolated slice test evidence
         id: collect
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-worker@1788e63cbc149afab77c79b56e864a54bc275528
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-worker@4c46bc1bf9f1576223991c8ed905dc221fca4cd0
         with:
           base-sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           run-id: ${{ github.run_id }}
@@ -120,7 +121,7 @@ jobs:
           name: slice-worker-evidence
           path: ${{ runner.temp }}/slice-worker-in
       - name: Verify slice provenance, authorization, and strength
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-verdict@6f1f28c52490ba2350d94ccbc6857732ba324f19
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-verdict@9d211da549f7e25186b555dafcb3003754df4e74
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:

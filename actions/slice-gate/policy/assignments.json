@@ -2,5 +2,14 @@
   "schema_version": 1,
   "planning_approvals": [],
   "retirement_approvals": [],
-  "pr_assignments": []
+  "pr_assignments": [],
+  "judge_pin_updates": [
+    {
+      "repository": "Kim-Thurdekoos-Technologies/bouncer",
+      "target_judge_revision": "4c46bc1bf9f1576223991c8ed905dc221fca4cd0",
+      "approved_by": "athurdekoos",
+      "approval_credential": "maintainer",
+      "reason": "Wire cargo-mutants@27.1.0 and exact cargo-nextest filterset matching in slice-worker for Stage 5 Rust pilot #115 (bouncer#187)"
+    }
+  ]
 }

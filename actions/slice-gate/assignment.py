@@ -176,9 +176,41 @@ def resolve_pr_assignment(
             f"retirement PR #{pr_number} for closed epic {epic!r} lacks protected maintainer approval"
         )
 
+    # Judge pin-update PR path: authorizes a `.github/workflows/ci.yml`-only pin bump when
+    # Mia recorded an explicit judge_pin_updates entry in private bouncer-judge policy matching
+    # the qualified judge revision (still verified by cutover::pins_qualified_judge_sha + negative
+    # control in slice-verdict). Never bypasses explicit Closes-slice validation.
+    requested_slices = extract_closes_slices(commit_messages)
+    if (
+        sorted(set(changed_paths)) == [".github/workflows/ci.yml"]
+        and not deleted_paths
+        and not requested_slices
+        and judge_policy.get("judge_pin_updates")
+    ):
+        qualified_rev = str(judge_policy.get("qualified_judge_revision", "")).strip()
+        for upd in judge_policy.get("judge_pin_updates", []):
+            if (
+                isinstance(upd, dict)
+                and upd.get("repository") == repository
+                and qualified_rev
+                and str(upd.get("target_judge_revision", "")).strip() == qualified_rev
+            ):
+                _verify_maintainer_actor(
+                    str(upd.get("approved_by", "")),
+                    str(upd.get("approval_credential", "")),
+                )
+                return ResolvedAssignment(
+                    event_name=event_name,
+                    pr_number=pr_number,
+                    classification="judge_pin_update",
+                    slice_path=None,
+                    planning_sha=main_sha,
+                    authorization_source=f"judge-pin-update:{upd['approved_by']}",
+                    contract=None,
+                )
+
     # Implementation PR path: check explicit Mia-owned override first, then GitHub-native
     # approved-to-build authorization on the frozen main slice (J5).
-    requested_slices = extract_closes_slices(commit_messages)
     if len(requested_slices) > 1:
         raise AssignmentError(
             f"PR #{pr_number} references multiple slices via Closes-slice: {requested_slices}"

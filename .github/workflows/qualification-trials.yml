@@ -29,7 +29,7 @@ jobs:
           QUAL_OUT: ${{ runner.temp }}/qualification-records.json
         run: |
           set -euo pipefail
-          rev=$(git log -n 1 --format=%H -- actions/slice-gate/trial_matrix.py actions/slice-verdict/verify.py actions/slice-worker/worker_collect.py)
+          rev=$(git log -n 1 --format=%H -- actions/slice-gate/trial_matrix.py actions/slice-gate/assignment.py actions/slice-verdict/verify.py actions/slice-worker/worker_collect.py)
           python3 -B tests/run_qualification_trials.py \
             --judge-revision "$rev" \
             --run-id "$QUAL_RUN_ID" \
@@ -42,3 +42,18 @@ jobs:
           path: ${{ runner.temp }}/qualification-records.json
           retention-days: 30
           if-no-files-found: error
+
+  rust-mutants-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-nextest@0.9.152,cargo-mutants@27.1.0
+      - name: Run live worker_collect + cargo-nextest + cargo-mutants E2E test
+        run: python3 -B tests/run_rust_mutants_e2e.py
