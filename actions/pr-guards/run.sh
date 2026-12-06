@@ -6,6 +6,7 @@ set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 event_name=${JUDGE_EVENT_NAME:-}
+repository=${JUDGE_REPOSITORY:-}
 base_sha=${JUDGE_BASE_SHA:-}
 pr_number=${JUDGE_PR_NUMBER:-}
 
@@ -25,6 +26,12 @@ fi
 
 if [ "$event_name" = pull_request ]; then
   python3 "$here/check-mixed-pr.py" --base "$base_sha" --head HEAD
+  python3 "$here/check-epic-completeness.py" \
+    --base "$base_sha" \
+    --head HEAD \
+    --repository "$repository" \
+    --pr "$pr_number" \
+    --policy "$here/policy/epic-plans.json"
 fi
 
 tmp=$(mktemp -d)
