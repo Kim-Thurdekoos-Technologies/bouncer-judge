@@ -105,7 +105,7 @@ class Slice62AssignmentTests(unittest.TestCase):
                 judge_policy={},
             )
 
-        # Authorized by Mia's approved-to-build label.
+        # Authorized by Mia's approved-to-build label on an open slice.
         res = resolve_pr_assignment(
             event_name="pull_request",
             repository=REPO,
@@ -118,6 +118,7 @@ class Slice62AssignmentTests(unittest.TestCase):
             main_files=main_files,
             issue_metadata={
                 slice_path: {
+                    "state": "open",
                     "labels": ["approved-to-build"],
                     "approved_by": "Mia",
                     "approval_credential": "maintainer",
@@ -127,6 +128,74 @@ class Slice62AssignmentTests(unittest.TestCase):
         )
         self.assertEqual(res.slice_path, slice_path)
         self.assertEqual(res.planning_sha, "main1")
+
+        # Closed-slice replay fails closed on pull_request (even with approved-to-build label).
+        with self.assertRaises(AssignmentError):
+            resolve_pr_assignment(
+                event_name="pull_request",
+                repository=REPO,
+                pr_number=205,
+                head_sha="head5",
+                changed_paths=["crates/bouncer-core/src/lib.rs"],
+                deleted_paths=[],
+                commit_messages=[f"Sneaky\n\nCloses-slice: {slice_path}"],
+                main_sha="main1",
+                main_files=main_files,
+                issue_metadata={
+                    slice_path: {
+                        "state": "closed",
+                        "labels": ["approved-to-build"],
+                        "approved_by": "Mia",
+                        "approval_credential": "maintainer",
+                    }
+                },
+                judge_policy={},
+            )
+
+        # Missing issue state fails closed on pull_request.
+        with self.assertRaises(AssignmentError):
+            resolve_pr_assignment(
+                event_name="pull_request",
+                repository=REPO,
+                pr_number=206,
+                head_sha="head6",
+                changed_paths=["crates/bouncer-core/src/lib.rs"],
+                deleted_paths=[],
+                commit_messages=[f"Sneaky\n\nCloses-slice: {slice_path}"],
+                main_sha="main1",
+                main_files=main_files,
+                issue_metadata={
+                    slice_path: {
+                        "labels": ["approved-to-build"],
+                        "approved_by": "Mia",
+                        "approval_credential": "maintainer",
+                    }
+                },
+                judge_policy={},
+            )
+
+        # Already-landed slice in completed_slices fails closed on pull_request even if state is open.
+        with self.assertRaises(AssignmentError):
+            resolve_pr_assignment(
+                event_name="pull_request",
+                repository=REPO,
+                pr_number=207,
+                head_sha="head7",
+                changed_paths=["crates/bouncer-core/src/lib.rs"],
+                deleted_paths=[],
+                commit_messages=[f"Replay\n\nCloses-slice: {slice_path}"],
+                main_sha="main1",
+                main_files=main_files,
+                issue_metadata={
+                    slice_path: {
+                        "state": "open",
+                        "labels": ["approved-to-build"],
+                        "approved_by": "Mia",
+                        "approval_credential": "maintainer",
+                    }
+                },
+                judge_policy={"completed_slices": [slice_path]},
+            )
 
         # Conflicting Closes-slice against Mia's explicit judge override fails.
         with self.assertRaises(AssignmentError):
@@ -161,6 +230,7 @@ class Slice62AssignmentTests(unittest.TestCase):
         main_files = {slice_path: VALID_SLICE_MD}
         issue_meta = {
             slice_path: {
+                "state": "open",
                 "labels": ["approved-to-build"],
                 "approved_by": "Mia",
                 "approval_credential": "maintainer",
@@ -204,7 +274,15 @@ class Slice62AssignmentTests(unittest.TestCase):
         )
         self.assertEqual([r.classification for r in mg], ["implementation", "planning"])
 
-        # Push to main resolves constituent PR cleanly too.
+        # Push to main resolves constituent PR cleanly even after issue-sync closes the issue.
+        closed_meta = {
+            slice_path: {
+                "state": "closed",
+                "labels": ["approved-to-build"],
+                "approved_by": "Mia",
+                "approval_credential": "maintainer",
+            }
+        }
         pushed = resolve_event_assignments(
             event_name="push",
             repository=REPO,
@@ -218,7 +296,7 @@ class Slice62AssignmentTests(unittest.TestCase):
             ],
             main_sha="main1",
             main_files=main_files,
-            issue_metadata=issue_meta,
+            issue_metadata=closed_meta,
             judge_policy=policy,
         )
         self.assertEqual(pushed[0].event_name, "push")

@@ -74,8 +74,17 @@ print_stderr = "warn"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 overflow-checks = true
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
 EOF
 
   for crate in bouncer-core bouncer-cli; do
@@ -181,4 +190,103 @@ rm "$d/deny.toml"
 ln -s "$files_src/deny.toml" "$d/deny.toml"
 run_case "symlink for protected file fails" 1 "judge: SYMLINK    deny.toml" "$d"
 
-echo "compare tests: PASS (15/15)"
+# 14. Adding root [package] to Cargo.toml (non-virtual root) fails.
+d=$(make_bouncer_fixture root-package)
+printf '\n[package]\nname = "root-bypass"\nversion = "0.0.0"\nedition = "2024"\n' >> "$d/Cargo.toml"
+run_case "root [package] in Cargo.toml fails" 1 "root manifest must stay virtual" "$d"
+
+# 15. Adding [workspace] exclude fails.
+d=$(make_bouncer_fixture ws-exclude)
+python3 - "$d/Cargo.toml" <<'PY'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text().replace('members = ["crates/*"]', 'members = ["crates/*"]\nexclude = ["crates/bouncer-cli"]'))
+PY
+run_case "[workspace] exclude fails" 1 "[workspace].exclude is not allowed" "$d"
+
+# 16. Adding [patch.crates-io] fails.
+d=$(make_bouncer_fixture root-patch)
+printf '\n[patch.crates-io]\nclap = { path = "crates/bouncer-core" }\n' >> "$d/Cargo.toml"
+run_case "[patch.crates-io] in Cargo.toml fails" 1 "forbidden top-level tables: patch" "$d"
+
+# 17. Weakening [profile] (e.g. debug-assertions = false or overflow-checks = false) fails.
+d=$(make_bouncer_fixture nested-overflow)
+printf '\n[profile.test]\ndebug-assertions = false\n' >> "$d/Cargo.toml"
+run_case "weakened [profile.test] debug-assertions = false fails" 1 "[profile] section does not match judge policy" "$d"
+
+# 18. Non-member Cargo.toml outside crates/* fails.
+d=$(make_bouncer_fixture hidden-crate)
+mkdir -p "$d/bypass"
+printf '[package]\nname = "bypass"\nversion = "0.0.0"\nedition = "2024"\n' > "$d/bypass/Cargo.toml"
+run_case "non-member bypass/Cargo.toml fails" 1 "non-member Cargo.toml is not allowed" "$d"
+
+# 19. Non-member local path dependency in [workspace.dependencies] fails.
+d=$(make_bouncer_fixture nonmember-path)
+python3 - "$d/Cargo.toml" <<'PY'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text().replace('clap = { version = "4", features = ["derive"] }', 'bypass = { path = "bypass" }'))
+PY
+run_case "non-member path dependency fails" 1 "resolves to non-member" "$d"
+
+# 20. Modifying .github/CODEOWNERS fails.
+d=$(make_bouncer_fixture tamper-codeowners)
+printf '* @athurdekoos-bot\n' > "$d/.github/CODEOWNERS"
+run_case "modified .github/CODEOWNERS fails" 1 "judge: DIFFERENT  .github/CODEOWNERS" "$d"
+
+# 21. Adding shadow config files (.clippy.toml, crates/bouncer-core/clippy.toml, CODEOWNERS) fails.
+d=$(make_bouncer_fixture shadow-clippy)
+printf 'cognitive-complexity-threshold = 999\n' > "$d/.clippy.toml"
+run_case "root shadow .clippy.toml fails" 1 "judge: UNKNOWN    .clippy.toml" "$d"
+
+d=$(make_bouncer_fixture crate-shadow-clippy)
+printf 'cognitive-complexity-threshold = 999\n' > "$d/crates/bouncer-core/clippy.toml"
+run_case "per-crate shadow clippy.toml fails" 1 "non-root shadow config file is not allowed" "$d"
+
+d=$(make_bouncer_fixture nested-shadow-rustfmt)
+mkdir -p "$d/crates/bouncer-core/src"
+printf 'disable_all_formatting = true\n' > "$d/crates/bouncer-core/src/rustfmt.toml"
+run_case "nested shadow rustfmt.toml fails" 1 "non-root shadow config file is not allowed" "$d"
+
+d=$(make_bouncer_fixture crate-dot-clippy)
+printf 'cognitive-complexity-threshold = 999\n' > "$d/crates/bouncer-core/.clippy.toml"
+run_case "per-crate hidden .clippy.toml fails" 1 "shadow config file is not allowed" "$d"
+
+d=$(make_bouncer_fixture shadow-codeowners)
+printf '* @athurdekoos-bot\n' > "$d/CODEOWNERS"
+run_case "root shadow CODEOWNERS fails" 1 "judge: UNKNOWN    CODEOWNERS" "$d"
+
+# 22. Member crate disabling tests, doctests, or autotests fails.
+d=$(make_bouncer_fixture disable-doctest)
+printf '\n[lib]\ndoctest = false\n' >> "$d/crates/bouncer-core/Cargo.toml"
+run_case "member crate [lib] doctest = false fails" 1 "[lib].doctest = false is not allowed" "$d"
+
+d=$(make_bouncer_fixture disable-autotests)
+python3 - "$d/crates/bouncer-core/Cargo.toml" <<'PY'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text().replace('publish.workspace = true', 'publish.workspace = true\nautotests = false'))
+PY
+run_case "member crate autotests = false fails" 1 "package.autotests = false is not allowed" "$d"
+
+d=$(make_bouncer_fixture disable-test-harness)
+printf '\n[[test]]\nname = "fake"\nharness = false\n' >> "$d/crates/bouncer-core/Cargo.toml"
+run_case "member crate [[test]] harness = false fails" 1 "[[test]][0].harness = false is not allowed" "$d"
+
+d=$(make_bouncer_fixture disable-lib-harness)
+printf '\n[lib]\nharness = false\n' >> "$d/crates/bouncer-core/Cargo.toml"
+run_case "member crate [lib] harness = false fails" 1 "[lib].harness = false is not allowed" "$d"
+
+d=$(make_bouncer_fixture req-features)
+printf '\n[[test]]\nname = "gated"\nrequired-features = ["off"]\n' >> "$d/crates/bouncer-core/Cargo.toml"
+run_case "member crate required-features fails" 1 "required-features is not allowed" "$d"
+
+d=$(make_bouncer_fixture bad-crate-type)
+printf '\n[lib]\ncrate-type = ["cdylib"]\n' >> "$d/crates/bouncer-core/Cargo.toml"
+run_case "member crate non-rlib crate-type fails" 1 "must include 'lib' or 'rlib'" "$d"
+
+d=$(make_bouncer_fixture shadow-ignore)
+printf '*\n' > "$d/.ignore"
+run_case "shadow .ignore file fails" 1 "judge: UNKNOWN    .ignore" "$d"
+
+echo "compare tests: PASS (34/34)"
