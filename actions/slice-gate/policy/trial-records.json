@@ -179,6 +179,39 @@
       "run_id": "47686004933",
       "expected_outcome": "pass",
       "actual_outcome": "pass"
+    },
+    {
+      "trial_id": "verify::bouncer_push_main_lookup",
+      "phase": "post_cutover",
+      "candidate_tree": "aa91db057e94a0715643073043aa5372b0c4dbf6",
+      "judge_revision": "4c46bc1bf9f1576223991c8ed905dc221fca4cd0",
+      "configuration_digest": "sha256:c256ae1d63cd9d4ee0020e57174d8336fce371540ca53c5eb1d27d91e2ac83b3",
+      "runner_host": "Kim-Thurdekoos-Technologies/bouncer",
+      "run_id": "47688605578",
+      "expected_outcome": "pass",
+      "actual_outcome": "pass"
+    },
+    {
+      "trial_id": "verify::bouncer_stale_base_blocks",
+      "phase": "post_cutover",
+      "candidate_tree": "d92c050a80e2cc657387d7c8c618cc352d41c887",
+      "judge_revision": "4c46bc1bf9f1576223991c8ed905dc221fca4cd0",
+      "configuration_digest": "sha256:c256ae1d63cd9d4ee0020e57174d8336fce371540ca53c5eb1d27d91e2ac83b3",
+      "runner_host": "Kim-Thurdekoos-Technologies/bouncer",
+      "run_id": "47698519609",
+      "expected_outcome": "fail",
+      "actual_outcome": "fail"
+    },
+    {
+      "trial_id": "verify::pilot_required_measurements_01",
+      "phase": "post_cutover",
+      "candidate_tree": "9bf1965c3303a60e21b1c68791df225c9dc96c41",
+      "judge_revision": "4c46bc1bf9f1576223991c8ed905dc221fca4cd0",
+      "configuration_digest": "sha256:c256ae1d63cd9d4ee0020e57174d8336fce371540ca53c5eb1d27d91e2ac83b3",
+      "runner_host": "Kim-Thurdekoos-Technologies/bouncer",
+      "run_id": "47691633063",
+      "expected_outcome": "pass",
+      "actual_outcome": "pass"
     }
   ]
 }
