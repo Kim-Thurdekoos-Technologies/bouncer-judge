@@ -1,0 +1,23 @@
+name: pr-guards
+description: Enforces mixed-PR separation and detects deleted or ignored Rust tests against base.
+inputs:
+  event-name:
+    description: GitHub Actions event name
+    required: true
+  base-sha:
+    description: Base commit SHA for diff and test-ledger comparison
+    required: false
+    default: ""
+  pr-number:
+    description: Pull request number when triggered by pull_request
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        JUDGE_EVENT_NAME: ${{ inputs.event-name }}
+        JUDGE_BASE_SHA: ${{ inputs.base-sha }}
+        JUDGE_PR_NUMBER: ${{ inputs.pr-number }}
+      run: '"$GITHUB_ACTION_PATH/run.sh"'
