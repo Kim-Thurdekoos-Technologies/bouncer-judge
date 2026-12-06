@@ -136,6 +136,35 @@ def _verify_one_pr(
             }
         ]
 
+    if resolved.classification == "judge_pin_update":
+        if candidate_dir is None:
+            raise VerdictError("judge_pin_update requires candidate_dir")
+        try:
+            evaluate_cutover_control(
+                selector="cutover::pins_qualified_judge_sha",
+                controls_path=controls_path,
+                expected_controls_version=pinned_controls_version,
+                candidate_dir=candidate_dir,
+                context=pr_ctx,
+            )
+            run_cutover_negative_control(
+                selector="cutover::pins_qualified_judge_sha",
+                controls_path=controls_path,
+                expected_controls_version=pinned_controls_version,
+                candidate_dir=candidate_dir,
+                context=pr_ctx,
+            )
+        except TrialMatrixError as exc:
+            raise VerdictError("judge_pin_update failed cutover::pins_qualified_judge_sha") from exc
+        return [
+            {
+                "item": 1,
+                "status": "PASS",
+                "test_names": ["cutover::pins_qualified_judge_sha"],
+                "attempt_count": attempt_count,
+            }
+        ]
+
     contract = resolved.contract
     if contract is None:
         raise VerdictError("implementation PR resolved without a parsed slice contract")
@@ -371,6 +400,7 @@ def _load_live_context(args: argparse.Namespace, ev_path: Path) -> dict[str, Any
     judge_policy = {
         **policy_assign,
         "completed_slices": list(policy_verdicts.get("completed_slices", [])),
+        "qualified_judge_revision": str(policy_records.get("qualified_judge_revision", "")),
     }
 
     pr_numbers: list[int] = []

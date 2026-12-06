@@ -13,8 +13,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +39,9 @@ SELECTOR_LINE_RE = re.compile(r"^  `[^`]*[^` \t][^`]*`( +`[^`]*[^` \t][^`]*`)*[ 
 BACKTICK_SPAN_RE = re.compile(r"`([^`]*)`")
 PLANNING_RE = re.compile(r"^issues/[a-z0-9][a-z0-9-]*/(epic|[0-9]{2}-[a-z0-9][a-z0-9-]*)\.md$")
 DOCS_RE = re.compile(r"^(docs/.*|README\.md)$")
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+DEFAULT_MUTANTS_TIMEOUT_SECONDS = 300
 
 
 class WorkerError(ValueError):
@@ -123,6 +128,205 @@ def run_bounded(
     }
 
 
+def _list_nextest_tests(candidate_dir: Path, env: dict[str, str]) -> list[str] | None:
+    """List all non-ignored Rust tests across workspace targets via cargo-nextest."""
+    list_res = subprocess.run(
+        ["cargo", "nextest", "list", "--workspace", "--all-targets", "--locked", "--message-format", "json"],
+        cwd=str(candidate_dir),
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if list_res.returncode != 0:
+        return None
+    try:
+        data = json.loads(list_res.stdout)
+    except json.JSONDecodeError:
+        return None
+    names: list[str] = []
+    for suite in data.get("rust-suites", {}).values():
+        if not isinstance(suite, dict):
+            continue
+        for tname, tinfo in suite.get("testcases", {}).items():
+            if not isinstance(tinfo, dict) or tinfo.get("ignored"):
+                continue
+            names.append(str(tname))
+    return names
+
+
+def _test_failed_in_log(log_text: str, full_name: str) -> tuple[bool, bool]:
+    """Return (failed, assertion_reached) for `full_name` in a nextest/cargo-test mutant log."""
+    clean_log = ANSI_ESCAPE_RE.sub("", log_text)
+    escaped = re.escape(full_name)
+    fail_nextest = re.search(
+        rf"(?m)^\s*FAIL\s+\[[^\]]+\]\s+(?:\(\d+/\d+\)\s+)?\S+\s+{escaped}\s*$",
+        clean_log,
+    )
+    fail_libtest = f"test {full_name} ... FAILED" in clean_log
+    if not (fail_nextest or fail_libtest):
+        return False, False
+
+    if re.search(rf"thread '{escaped}'(?: \(\d+\))? panicked at", clean_log):
+        return True, True
+
+    header = f"---- {full_name} stdout ----"
+    idx = clean_log.find(header)
+    if idx != -1:
+        block = clean_log[idx + len(header) :]
+        end_m = re.search(r"(?m)^(?:----|--- |failures:\s*$)", block)
+        if end_m:
+            block = block[: end_m.start()]
+        if "panicked at" in block or "assertion " in block or "Error:" in block:
+            return True, True
+
+    return True, False
+
+
+def parse_cargo_mutants_outcomes(
+    mutants_out_dir: Path,
+    selectors_to_full_names: dict[str, str],
+) -> dict[str, list[dict[str, Any]]]:
+    """Parse cargo-mutants `outcomes.json` and mutant logs into per-selector mutation records."""
+    outcomes_path = mutants_out_dir / "outcomes.json"
+    if not outcomes_path.is_file():
+        return {}
+    try:
+        data = json.loads(outcomes_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+    outcomes = data.get("outcomes")
+    if not isinstance(outcomes, list):
+        return {}
+
+    caught_by_sel: dict[str, list[dict[str, Any]]] = {sel: [] for sel in selectors_to_full_names}
+    non_caught: list[dict[str, Any]] = []
+
+    for entry in outcomes:
+        if not isinstance(entry, dict):
+            continue
+        scenario = entry.get("scenario")
+        if not isinstance(scenario, dict) or "Mutant" not in scenario:
+            continue
+        summary = str(entry.get("summary", ""))
+        if summary == "CaughtMutant":
+            rel_log = str(entry.get("log_path", "")).strip()
+            log_path = mutants_out_dir / rel_log if rel_log else None
+            if log_path is None or not log_path.is_file():
+                continue
+            try:
+                log_text = log_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for sel, full_name in selectors_to_full_names.items():
+                failed, assertion_reached = _test_failed_in_log(log_text, full_name)
+                if failed:
+                    caught_by_sel[sel].append(
+                        {
+                            "outcome": "CaughtMutant",
+                            "failed_tests": [sel],
+                            "assertion_reached": assertion_reached,
+                        }
+                    )
+        elif summary in ("MissedMutant", "Unviable", "Timeout", "Failure"):
+            mapped = "BuildError" if summary == "Failure" else summary
+            non_caught.append(
+                {
+                    "outcome": mapped,
+                    "failed_tests": [],
+                    "assertion_reached": False,
+                }
+            )
+
+    results: dict[str, list[dict[str, Any]]] = {}
+    for sel in selectors_to_full_names:
+        if caught_by_sel[sel]:
+            results[sel] = caught_by_sel[sel]
+        elif non_caught:
+            results[sel] = non_caught[:5]
+        else:
+            results[sel] = []
+    return results
+
+
+def _collect_rust_mutations(
+    *,
+    candidate_dir: Path,
+    base_sha: str,
+    selectors_to_full_names: dict[str, str],
+    env: dict[str, str],
+    timeout_seconds: int = DEFAULT_MUTANTS_TIMEOUT_SECONDS,
+) -> dict[str, list[dict[str, Any]]]:
+    """Run cargo-mutants against changed Rust lines using nextest without fail-fast."""
+    if not selectors_to_full_names:
+        return {}
+    if shutil.which("cargo-mutants", path=env.get("PATH")) is None:
+        return {}
+
+    with tempfile.TemporaryDirectory(prefix="slice-mutants-") as tmp_str:
+        tmp = Path(tmp_str)
+        diff_path: Path | None = None
+        if base_sha and HEX40_RE.match(base_sha) and not re.fullmatch(r"0+", base_sha):
+            diff_proc = subprocess.run(
+                ["git", "diff", base_sha, "HEAD", "--", "*.rs"],
+                cwd=str(candidate_dir),
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if diff_proc.returncode != 0 or not diff_proc.stdout.strip():
+                return {sel: [] for sel in selectors_to_full_names}
+            diff_path = tmp / "pr.diff"
+            diff_path.write_text(diff_proc.stdout, encoding="utf-8")
+
+        filter_expr = " | ".join(
+            f"test(= {full_name})" for full_name in sorted(set(selectors_to_full_names.values()))
+        )
+        out_parent = tmp / "out"
+        out_parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            "cargo",
+            "mutants",
+            "--output",
+            str(out_parent),
+            "--test-tool",
+            "nextest",
+            "--no-times",
+            "--cargo-arg=--locked",
+            "--cargo-test-arg=--no-fail-fast",
+            "--cargo-test-arg=--status-level=all",
+            "--cargo-test-arg=--failure-output=immediate",
+            "--cargo-test-arg=-E",
+            f"--cargo-test-arg={filter_expr}",
+        ]
+        if diff_path is not None:
+            cmd.extend(["--in-diff", str(diff_path)])
+
+        mut_env = dict(env)
+        mut_env["CARGO_TERM_COLOR"] = "never"
+        mut_env["NEXTEST_COLOR"] = "never"
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(candidate_dir),
+            env=mut_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            proc.communicate(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            return {
+                sel: [{"outcome": "Timeout", "failed_tests": [], "assertion_reached": False}]
+                for sel in selectors_to_full_names
+            }
+
+        return parse_cargo_mutants_outcomes(out_parent / "mutants.out", selectors_to_full_names)
+
+
 def collect_worker_evidence(
     *,
     candidate_dir: Path,
@@ -150,6 +354,9 @@ def collect_worker_evidence(
     cmd_map = selector_commands or {}
     selector_results: dict[str, dict[str, Any]] = {}
     public_items: list[dict[str, Any]] = []
+    nextest_tests: list[str] | None = None
+    nextest_listed = False
+    passed_rust_selectors: dict[str, str] = {}
 
     for idx, sel in enumerate(selectors, start=1):
         if sel.startswith("cutover::"):
@@ -169,28 +376,17 @@ def collect_worker_evidence(
             continue
 
         cmd = cmd_map.get(sel)
+        matched_full_name: str | None = None
         if cmd is None:
             # Default Rust nextest execution for workspace tests.
-            list_res = subprocess.run(
-                ["cargo", "nextest", "list", "--workspace", "--all-targets", "--locked", "--message-format", "json"],
-                cwd=str(candidate_dir),
-                env=env,
-                check=False,
-                capture_output=True,
-                text=True,
+            if not nextest_listed:
+                nextest_tests = _list_nextest_tests(candidate_dir, env)
+                nextest_listed = True
+            matched_tests = (
+                [tname for tname in nextest_tests if tname == sel or tname.endswith(f"::{sel}")]
+                if nextest_tests is not None
+                else []
             )
-            matched_tests: list[str] = []
-            if list_res.returncode == 0:
-                try:
-                    data = json.loads(list_res.stdout)
-                    for suite in data.get("rust-suites", {}).values():
-                        for tname, tinfo in suite.get("testcases", {}).items():
-                            if tinfo.get("ignored"):
-                                continue
-                            if tname == sel or tname.endswith(f"::{sel}"):
-                                matched_tests.append(sel)
-                except json.JSONDecodeError:
-                    matched_tests = []
             if len(matched_tests) != 1:
                 selector_results[sel] = {
                     "executed_tests": matched_tests,
@@ -205,10 +401,22 @@ def collect_worker_evidence(
                     {"item": idx, "status": "FAIL", "test_names": [sel], "attempt_count": run_attempt}
                 )
                 continue
-            cmd = ["cargo", "nextest", "run", "--workspace", "--all-targets", "--locked", "-E", f"test(= {sel})"]
+            matched_full_name = matched_tests[0]
+            cmd = [
+                "cargo",
+                "nextest",
+                "run",
+                "--workspace",
+                "--all-targets",
+                "--locked",
+                "-E",
+                f"test(= {matched_full_name})",
+            ]
 
         cap = run_bounded(cmd, cwd=candidate_dir, env=env, max_stream_bytes=max_stream_bytes)
         passed = cap["exit_code"] == 0 and not cap["stdout_truncated"] and not cap["stderr_truncated"]
+        if passed and matched_full_name is not None:
+            passed_rust_selectors[sel] = matched_full_name
         selector_results[sel] = {
             "executed_tests": [sel],
             "status": "passed" if passed else "failed",
@@ -226,6 +434,18 @@ def collect_worker_evidence(
                 "attempt_count": run_attempt,
             }
         )
+
+    if rust_mutations_by_selector is not None:
+        final_mutations = rust_mutations_by_selector
+    elif passed_rust_selectors:
+        final_mutations = _collect_rust_mutations(
+            candidate_dir=candidate_dir,
+            base_sha=base_sha,
+            selectors_to_full_names=passed_rust_selectors,
+            env=env,
+        )
+    else:
+        final_mutations = {}
 
     binding = compute_collector_binding(
         run_id=run_id,
@@ -247,7 +467,7 @@ def collect_worker_evidence(
         "deleted_paths": sorted(deleted_paths or []),
         "commit_messages": list(commit_messages or []),
         "selectors": selector_results,
-        "rust_mutations_by_selector": rust_mutations_by_selector or {},
+        "rust_mutations_by_selector": final_mutations,
         "trusted_collector_signature": binding,
     }
 

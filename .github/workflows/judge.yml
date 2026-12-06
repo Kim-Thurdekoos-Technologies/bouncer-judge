@@ -65,9 +65,10 @@ jobs:
       - run: zizmor --format=github .
 
   # Isolated untrusted worker: executes PR tests with stripped environment, no judge secrets,
-  # no private negative controls, and no verdict storage access.
+  # no private negative controls, and no verdict storage access. Uses ubuntu-24.04 so prebuilt
+  # verified cargo-mutants + cargo-nextest binaries install cleanly via taiki-e/install-action.
   slice-worker:
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
@@ -84,7 +85,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
-          tool: cargo-nextest@0.9.152
+          tool: cargo-nextest@0.9.152,cargo-mutants@27.1.0
       - name: Download every dependency named in Cargo.lock
         run: cargo fetch --locked
       - name: Collect isolated slice test evidence

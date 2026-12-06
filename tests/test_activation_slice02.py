@@ -29,7 +29,7 @@ from public_log import (  # noqa: E402
     format_public_log_lines,
 )
 from verify import VerdictError, _extract_issue_source_path, run_privileged_verdict  # noqa: E402
-from worker_collect import collect_worker_evidence  # noqa: E402
+from worker_collect import collect_worker_evidence, parse_cargo_mutants_outcomes  # noqa: E402
 
 SHA_HEAD = "a" * 40
 SHA_BASE = "b" * 40
@@ -370,6 +370,204 @@ class ActivationSlice02Tests(unittest.TestCase):
         self.assertIn("actions/upload-artifact@", wf)
         self.assertIn("actions/download-artifact@", wf)
         self.assertNotIn("controls.json", _extract_job_block(wf, "slice-worker"))
+
+    def test_parses_cargo_mutants_outcomes_per_selector(self) -> None:
+        """Parses cargo-mutants v27 outcomes.json + nextest logs per Rust selector."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mout = Path(tmp) / "mutants.out"
+            log_dir = mout / "log"
+            log_dir.mkdir(parents=True)
+
+            # Mutant 1: caught by both sel_a (Rust 1.100 tid format) and sel_b (ANSI colored log).
+            (log_dir / "m1.log").write_text(
+                "\x1b[31mFAIL\x1b[0m [   0.002s] (1/2) bouncer-core required_measurements::missing_type_size_holds\n"
+                "--- STDOUT: bouncer-core required_measurements::missing_type_size_holds ---\n"
+                "test required_measurements::missing_type_size_holds ... FAILED\n"
+                "---- required_measurements::missing_type_size_holds stdout ----\n"
+                "thread 'required_measurements::missing_type_size_holds' (12345) panicked at crates/bouncer-core/src/lib.rs:42:9:\n"
+                "assertion `left == right` failed\n"
+                "FAIL [   0.003s] (2/2) bouncer-core tests::required_measurements::empty_report_names_all\n"
+                "---- tests::required_measurements::empty_report_names_all stdout ----\n"
+                "thread 'tests::required_measurements::empty_report_names_all' panicked at crates/bouncer-core/src/lib.rs:58:9:\n"
+                "assertion failed\n",
+                encoding="utf-8",
+            )
+            # Mutant 2: sel_c failed without reaching any assertion (e.g. harness crash).
+            (log_dir / "m2.log").write_text(
+                "FAIL [   0.001s] bouncer-core required_measurements::no_assert_test\n"
+                "killed by signal\n",
+                encoding="utf-8",
+            )
+            (mout / "outcomes.json").write_text(
+                json.dumps(
+                    {
+                        "outcomes": [
+                            {"scenario": "Baseline", "summary": "Success", "log_path": "log/baseline.log"},
+                            {"scenario": {"Mutant": {"function": "judge"}}, "summary": "CaughtMutant", "log_path": "log/m1.log"},
+                            {"scenario": {"Mutant": {"function": "helper"}}, "summary": "CaughtMutant", "log_path": "log/m2.log"},
+                            {"scenario": {"Mutant": {"function": "other"}}, "summary": "MissedMutant", "log_path": "log/m3.log"},
+                            {"scenario": {"Mutant": {"function": "bad"}}, "summary": "Unviable", "log_path": "log/m4.log"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            parsed = parse_cargo_mutants_outcomes(
+                mout,
+                {
+                    "required_measurements::missing_type_size_holds": "required_measurements::missing_type_size_holds",
+                    "required_measurements::empty_report_names_all": "tests::required_measurements::empty_report_names_all",
+                    "required_measurements::no_assert_test": "required_measurements::no_assert_test",
+                    "required_measurements::uncaught_test": "required_measurements::uncaught_test",
+                },
+            )
+            self.assertEqual(
+                parsed["required_measurements::missing_type_size_holds"],
+                [
+                    {
+                        "outcome": "CaughtMutant",
+                        "failed_tests": ["required_measurements::missing_type_size_holds"],
+                        "assertion_reached": True,
+                    }
+                ],
+            )
+            self.assertEqual(
+                parsed["required_measurements::empty_report_names_all"],
+                [
+                    {
+                        "outcome": "CaughtMutant",
+                        "failed_tests": ["required_measurements::empty_report_names_all"],
+                        "assertion_reached": True,
+                    }
+                ],
+            )
+            # Failed without assertion must have assertion_reached=False (rejected by strength.py).
+            self.assertEqual(
+                parsed["required_measurements::no_assert_test"][0]["assertion_reached"],
+                False,
+            )
+            # Selector catching zero mutants gets non-caught fallback records (rejected by strength.py).
+            self.assertTrue(
+                all(r["outcome"] != "CaughtMutant" for r in parsed["required_measurements::uncaught_test"])
+            )
+
+    def test_judge_pin_update_requires_maintainer_policy_and_cutover_control(self) -> None:
+        """Authorizes .github/workflows/ci.yml-only pin bumps only via Mia policy + qualified records."""
+        records_data = json.loads((POLICY_DIR / "trial-records.json").read_text(encoding="utf-8"))
+        inv_data = json.loads((POLICY_DIR / "legacy-slices.json").read_text(encoding="utf-8"))
+        qual_rev = records_data["qualified_judge_revision"]
+        cfg_digest = records_data["configuration_digest"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cand = Path(tmp) / "cand"
+            (cand / ".github" / "workflows").mkdir(parents=True)
+            (cand / ".github" / "workflows" / "ci.yml").write_text(
+                "name: ci\njobs:\n  judge:\n"
+                f"    uses: Kim-Thurdekoos-Technologies/bouncer-judge/.github/workflows/judge.yml@{qual_rev}\n",
+                encoding="utf-8",
+            )
+            out_dir = Path(tmp) / "out"
+            col = collect_worker_evidence(
+                candidate_dir=cand,
+                output_dir=out_dir,
+                candidate_tree=TREE_SHA,
+                head_sha=SHA_HEAD,
+                base_sha=SHA_BASE,
+                run_id="99010",
+                run_attempt=1,
+                selectors=[],
+                changed_paths=[".github/workflows/ci.yml"],
+            )
+            ev_path = out_dir / "worker-evidence.json"
+
+            main_slices = {
+                e["slice_path"]: "# Legacy\n\n## Outcome\n\nOld.\n\n## Done when\n\n- Old.\n"
+                for e in inv_data["entries"]
+            }
+            issue_meta = {
+                e["slice_path"]: {
+                    "state": "closed" if e["disposition"] == "finish_under_original_rules" else "open",
+                    "labels": [],
+                }
+                for e in inv_data["entries"]
+            }
+            base_ctx = {
+                "event_name": "pull_request",
+                "repository": "Kim-Thurdekoos-Technologies/bouncer",
+                "pr_number": 505,
+                "head_sha": SHA_HEAD,
+                "main_sha": SHA_MAIN,
+                "authoritative_tree": TREE_SHA,
+                "run_id": "99010",
+                "run_attempt": 1,
+                "expected_evidence_sha256": col["evidence_sha256"],
+                "changed_paths": [".github/workflows/ci.yml"],
+                "deleted_paths": [],
+                "commit_messages": ["Pin bouncer-judge caller workflow for #187"],
+                "main_files": main_slices,
+                "main_slice_markdowns": main_slices,
+                "issue_metadata": issue_meta,
+                "matrix_path": str(POLICY_DIR / "trial-matrix.json"),
+                "legacy_inventory_path": str(POLICY_DIR / "legacy-slices.json"),
+                "trial_records": records_data["records"],
+                "required_config_digest": cfg_digest,
+                "qualified_judge_revision": qual_rev,
+                "called_judge_workflow_sha": qual_rev,
+                "ruleset": {
+                    "strict_required_status_checks_policy": True,
+                    "required_status_checks": ["judge / verdict"],
+                },
+                "judge_policy": {
+                    "pr_assignments": [],
+                    "completed_slices": [],
+                    "qualified_judge_revision": qual_rev,
+                    "judge_pin_updates": [
+                        {
+                            "repository": "Kim-Thurdekoos-Technologies/bouncer",
+                            "target_judge_revision": qual_rev,
+                            "approved_by": "athurdekoos",
+                            "approval_credential": "maintainer",
+                        }
+                    ],
+                },
+                "controls_path": str(POLICY_DIR / "controls.json"),
+                "pinned_controls_version": "2026-12-06-v2",
+            }
+
+            ok = run_privileged_verdict(evidence_path=ev_path, context=base_ctx, candidate_dir=cand)
+            self.assertEqual(ok["overall_status"], "PASS")
+            self.assertEqual(ok["items"][0]["test_names"], ["cutover::pins_qualified_judge_sha"])
+
+            # Empty judge_pin_updates fails closed.
+            no_pol = dict(base_ctx, judge_policy={"pr_assignments": [], "completed_slices": [], "qualified_judge_revision": qual_rev, "judge_pin_updates": []})
+            with self.assertRaises(VerdictError):
+                run_privileged_verdict(evidence_path=ev_path, context=no_pol, candidate_dir=cand)
+
+            # Bot actor fails closed.
+            bot_pol = dict(
+                base_ctx,
+                judge_policy={
+                    "pr_assignments": [],
+                    "completed_slices": [],
+                    "qualified_judge_revision": qual_rev,
+                    "judge_pin_updates": [
+                        {
+                            "repository": "Kim-Thurdekoos-Technologies/bouncer",
+                            "target_judge_revision": qual_rev,
+                            "approved_by": "athurdekoos-bot",
+                            "approval_credential": "maintainer",
+                        }
+                    ],
+                },
+            )
+            with self.assertRaises(VerdictError):
+                run_privileged_verdict(evidence_path=ev_path, context=bot_pol, candidate_dir=cand)
+
+            # Extra changed file alongside ci.yml fails closed.
+            extra_file = dict(base_ctx, changed_paths=[".github/workflows/ci.yml", "crates/bouncer-core/src/lib.rs"])
+            with self.assertRaises(VerdictError):
+                run_privileged_verdict(evidence_path=ev_path, context=extra_file, candidate_dir=cand)
 
 
 if __name__ == "__main__":
