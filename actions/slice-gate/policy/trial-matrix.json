@@ -1,0 +1,140 @@
+{
+  "schema_version": 1,
+  "matrix_version": "2026-12-06-v1",
+  "controls_version": "2026-12-06-v2",
+  "queue_fixture_repository": "Kim-Thurdekoos-Technologies/bouncer-judge-fixture",
+  "phases": {
+    "pre_cutover": [
+      {
+        "id": "trial::event_pr_resolution",
+        "expected_outcome": "pass",
+        "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+        "description": "Resolves constituent PRs across pull_request, merge_group, and push events."
+      },
+      {
+        "id": "trial::protected_storage",
+        "expected_outcome": "pass",
+        "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+        "description": "Reads protected assignment and verdict storage outside builder write access."
+      },
+      {
+        "id": "trial::worker_isolation",
+        "expected_outcome": "pass",
+        "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+        "description": "Runs candidate tests with no judge secrets, private controls, or verdict store write access."
+      },
+      {
+        "id": "trial::isolated_public_logs",
+        "expected_outcome": "pass",
+        "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+        "description": "Publishes only item status, test names, and attempt counts without leaking control internals."
+      },
+      {
+        "id": "trial::passing_candidate",
+        "expected_outcome": "pass",
+        "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+        "description": "Passes a clean conforming candidate whose named tests pass and catch relevant breaks."
+      },
+      {
+        "id": "trial::relevant_break",
+        "expected_outcome": "fail",
+        "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+        "description": "Fails a candidate whose named test does not catch a relevant mutation or negative control."
+      },
+      {
+        "id": "trial::missing_test",
+        "expected_outcome": "fail",
+        "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+        "description": "Fails closed when a frozen selector is missing, skipped, or ambiguous."
+      },
+      {
+        "id": "trial::build_failure",
+        "expected_outcome": "fail",
+        "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+        "description": "Fails closed when the candidate or mutation fails to build (build error earns no credit)."
+      },
+      {
+        "id": "trial::judge_outage",
+        "expected_outcome": "fail",
+        "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+        "description": "Fails closed on judge policy, API, or storage outage without returning a pass."
+      },
+      {
+        "id": "trial::wrong_slice",
+        "expected_outcome": "fail",
+        "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+        "description": "Rejects an implementation PR claiming a slice whose selectors are unsatisfied."
+      },
+      {
+        "id": "trial::closed_slice_replay",
+        "expected_outcome": "fail",
+        "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+        "description": "Rejects reusing Closes-slice for a closed or already completed slice."
+      },
+      {
+        "id": "trial::unapproved_slice",
+        "expected_outcome": "fail",
+        "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+        "description": "Rejects an implementation PR lacking Mia's approved-to-build maintainer authorization."
+      },
+      {
+        "id": "trial::override_precedence",
+        "expected_outcome": "fail",
+        "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+        "description": "Rejects a Closes-slice trailer that conflicts with Mia's protected PR assignment override."
+      },
+      {
+        "id": "trial::inaccurate_same_run",
+        "expected_outcome": "fail",
+        "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+        "description": "Rejects forged, mismatched-tree, or mismatched-run evidence within the same workflow run."
+      },
+      {
+        "id": "trial::stale_planning_head",
+        "expected_outcome": "fail",
+        "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+        "description": "Rejects a planning-only PR approval bound to an earlier head commit."
+      },
+      {
+        "id": "trial::mixed_merge_group",
+        "expected_outcome": "pass",
+        "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge-fixture",
+        "description": "Evaluates constituent PRs separately on the combined tree in a queue-enabled fixture."
+      }
+    ],
+    "cutover": [
+      {
+        "id": "cutover::pins_qualified_judge_sha",
+        "expected_outcome": "pass",
+        "runner_host": "Kim-Thurdekoos-Technologies/bouncer",
+        "description": "Verifies only .github/workflows/ci.yml changes and pins a qualified judge SHA with settled legacy slices and strict up-to-date bouncer-main rules."
+      },
+      {
+        "id": "cutover::bouncer_pr_lookup",
+        "expected_outcome": "pass",
+        "runner_host": "Kim-Thurdekoos-Technologies/bouncer",
+        "description": "Resolves the Bouncer cutover PR to its approved slice assignment and rejects missing or mismatched assignments."
+      }
+    ],
+    "post_cutover": [
+      {
+        "id": "verify::bouncer_push_main_lookup",
+        "expected_outcome": "pass",
+        "runner_host": "Kim-Thurdekoos-Technologies/bouncer",
+        "description": "Post-merge push to main after slice 04 resolves the merged cutover PR and passes."
+      },
+      {
+        "id": "verify::bouncer_stale_base_blocks",
+        "expected_outcome": "fail",
+        "runner_host": "Kim-Thurdekoos-Technologies/bouncer",
+        "description": "A lagging PR blocks on strict up-to-date rules until updated with main via signed merge commit."
+      },
+      {
+        "id": "verify::pilot_required_measurements_01",
+        "expected_outcome": "pass",
+        "runner_host": "Kim-Thurdekoos-Technologies/bouncer",
+        "description": "Stage 5 pilot PR (issues/required-measurements/01-check-required-results.md) passes clean run and relevant-break checks."
+      }
+    ]
+  }
+}

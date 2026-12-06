@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "inventory_version": "2026-12-06-v1",
+  "baseline_main_sha": "e19b279f95d1a8e3bd33e67dd96d980d864f3c68",
+  "approved_by": "athurdekoos",
+  "approval_credential": "maintainer",
+  "entries": [
+    {
+      "slice_path": "issues/judge-gaps/01-judge-covers-every-file.md",
+      "issue_number": 35,
+      "disposition": "finish_under_original_rules",
+      "note": "Completed by bouncer-judge#11/#14/#15/#16 and PR #190; close before cutover."
+    },
+    {
+      "slice_path": "issues/judge-gaps/02-judge-is-protected.md",
+      "issue_number": 36,
+      "disposition": "finish_under_original_rules",
+      "note": "Completed by bouncer-judge#6 and bouncer-judge-main ruleset; close before cutover."
+    },
+    {
+      "slice_path": "issues/judge-gaps/03-deleted-test-noticed.md",
+      "issue_number": 37,
+      "disposition": "finish_under_original_rules",
+      "note": "Completed by bouncer-judge#8 and PR #190; close before cutover."
+    },
+    {
+      "slice_path": "issues/judge-gaps/04-complete-epic.md",
+      "issue_number": 70,
+      "disposition": "finish_under_original_rules",
+      "note": "Completed by bouncer-judge#9/#13; close before cutover."
+    },
+    {
+      "slice_path": "issues/judge-gaps/05-enable-epic-check.md",
+      "issue_number": 71,
+      "disposition": "finish_under_original_rules",
+      "note": "Activated on bouncer main by PR #190; close before cutover."
+    },
+    {
+      "slice_path": "issues/codex-workflow/01-launch.md",
+      "issue_number": 88,
+      "disposition": "await_amendment",
+      "note": "Blocked under slice gate until prospectively amended with two-line Done-when selectors."
+    },
+    {
+      "slice_path": "issues/codex-workflow/02-review.md",
+      "issue_number": 89,
+      "disposition": "await_amendment",
+      "note": "Blocked under slice gate until prospectively amended with two-line Done-when selectors."
+    },
+    {
+      "slice_path": "issues/codex-workflow/03-hooks.md",
+      "issue_number": 90,
+      "disposition": "await_amendment",
+      "note": "Blocked under slice gate until prospectively amended with two-line Done-when selectors."
+    },
+    {
+      "slice_path": "issues/codex-workflow/04-guide.md",
+      "issue_number": 91,
+      "disposition": "await_amendment",
+      "note": "Blocked under slice gate until prospectively amended with two-line Done-when selectors."
+    },
+    {
+      "slice_path": "issues/shape-diff-comment/01-post-or-update.md",
+      "issue_number": 55,
+      "disposition": "await_amendment",
+      "note": "Blocked under slice gate until prospectively amended with two-line Done-when selectors."
+    },
+    {
+      "slice_path": "issues/shape-diff-comment/02-portable-shape-diff.md",
+      "issue_number": 72,
+      "disposition": "await_amendment",
+      "note": "Blocked under slice gate until prospectively amended with two-line Done-when selectors."
+    },
+    {
+      "slice_path": "issues/shape-diff-comment/03-render-shape-diff.md",
+      "issue_number": 73,
+      "disposition": "await_amendment",
+      "note": "Blocked under slice gate until prospectively amended with two-line Done-when selectors."
+    },
+    {
+      "slice_path": "issues/shape-diff-comment/04-publish-pr-diff.md",
+      "issue_number": 74,
+      "disposition": "await_amendment",
+      "note": "Blocked under slice gate until prospectively amended with two-line Done-when selectors."
+    },
+    {
+      "slice_path": "issues/shape-diff-comment/05-run-shape-diff-locally.md",
+      "issue_number": 75,
+      "disposition": "await_amendment",
+      "note": "Blocked under slice gate until prospectively amended with two-line Done-when selectors."
+    },
+    {
+      "slice_path": "issues/shape-diff-comment/06-document-the-agent-rule.md",
+      "issue_number": 76,
+      "disposition": "await_amendment",
+      "note": "Blocked under slice gate until prospectively amended with two-line Done-when selectors."
+    }
+  ]
+}
