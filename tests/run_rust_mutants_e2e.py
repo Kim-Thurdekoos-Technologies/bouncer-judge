@@ -183,13 +183,21 @@ mod nested {
             changed_paths=["src/lib.rs", "src/required_measurements.rs"],
             base_env=env,
         )
-        verdict = run_privileged_verdict(
-            evidence_path=strong_out / "worker-evidence.json",
-            context=_make_ctx(head_sha, tree_sha, "e2e-strong", res_strong["evidence_sha256"]),
-            candidate_dir=strong_ws,
-        )
+        try:
+            verdict = run_privileged_verdict(
+                evidence_path=strong_out / "worker-evidence.json",
+                context=_make_ctx(head_sha, tree_sha, "e2e-strong", res_strong["evidence_sha256"]),
+                candidate_dir=strong_ws,
+            )
+        except VerdictError:
+            print("strong selectors:", res_strong["evidence"]["selectors"], file=sys.stderr)
+            print("strong mutations:", res_strong["evidence"]["rust_mutations_by_selector"], file=sys.stderr)
+            raise
         assert verdict["overall_status"] == "PASS", verdict
-        print("  ok  rust-mutants-e2e: strong tests (exact + suffix nextest + real cargo-mutants) -> PASS")
+        print(
+            "  ok  rust-mutants-e2e: strong tests (exact + suffix nextest + real cargo-mutants) -> PASS",
+            {k: len(v) for k, v in res_strong["evidence"]["rust_mutations_by_selector"].items()},
+        )
 
         # Case 2: Weak assertion-free test (`missing_holds` has no assert) -> FAIL CLOSED
         weak_src = strong_src.replace("assert!(!evaluate(false, true));", "let _ = evaluate(false, true);")

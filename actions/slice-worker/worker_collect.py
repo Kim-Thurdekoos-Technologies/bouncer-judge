@@ -282,7 +282,7 @@ def _collect_rust_mutations(
             diff_path.write_text(diff_proc.stdout, encoding="utf-8")
 
         filter_expr = " | ".join(
-            f"test(= {full_name})" for full_name in sorted(set(selectors_to_full_names.values()))
+            f"test(={full_name})" for full_name in sorted(set(selectors_to_full_names.values()))
         )
         out_parent = tmp / "out"
         out_parent.mkdir(parents=True, exist_ok=True)
@@ -410,7 +410,7 @@ def collect_worker_evidence(
                 "--all-targets",
                 "--locked",
                 "-E",
-                f"test(= {matched_full_name})",
+                f"test(={matched_full_name})",
             ]
 
         cap = run_bounded(cmd, cwd=candidate_dir, env=env, max_stream_bytes=max_stream_bytes)
