@@ -16,9 +16,11 @@ check the candidate checkout on GitHub-hosted ARM64 Linux runners with read-only
   inheritance, and verifies `.github/workflows/ci.yml` against the judge caller template. The
   comparator rejects symlinks and reports `MISSING`, `DIFFERENT`, or `UNKNOWN` for extra files
   under `.cargo/`, `.config/`, or `scripts/tests/`. Once the comparison passes, the job installs
-  the toolchain, fetches locked dependencies, and runs `scripts/ci.sh --force` in Bouncer. On
-  failure, inspect the first failed step. For a CI failure, the status step prints the failing
-  commands and log tails.
+  the toolchain, fetches locked dependencies, runs the PR guards (`actions/pr-guards/` — rejecting
+  mixed planning+implementation PRs and detecting any deleted or newly `#[ignore]`d Rust tests or
+  doctests against base unless exempted by Mia in `actions/pr-guards/policy/test-exceptions.json`),
+  and runs `scripts/ci.sh --force` in Bouncer. On failure, inspect the first failed step. For a CI
+  failure, the status step prints the failing commands and log tails.
 - **judge / workflows** runs zizmor against the candidate's workflow files. Its findings appear
   in that job's log.
 - **judge / verdict** is the check required on Bouncer's `main`. It passes only when both jobs
