@@ -1,0 +1,184 @@
+{
+  "schema_version": 1,
+  "matrix_version": "2026-12-06-v1",
+  "qualified_judge_revision": "f5427c2e084879829511c9cbc655712a43794076",
+  "configuration_digest": "sha256:c256ae1d63cd9d4ee0020e57174d8336fce371540ca53c5eb1d27d91e2ac83b3",
+  "records": [
+    {
+      "trial_id": "trial::passing_candidate",
+      "phase": "pre_cutover",
+      "candidate_tree": "442b75863d447a07de0ac1f810b3c96b83422d8f",
+      "judge_revision": "f5427c2e084879829511c9cbc655712a43794076",
+      "configuration_digest": "sha256:c256ae1d63cd9d4ee0020e57174d8336fce371540ca53c5eb1d27d91e2ac83b3",
+      "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+      "run_id": "47672419715",
+      "expected_outcome": "pass",
+      "actual_outcome": "pass"
+    },
+    {
+      "trial_id": "trial::event_pr_resolution",
+      "phase": "pre_cutover",
+      "candidate_tree": "442b75863d447a07de0ac1f810b3c96b83422d8f",
+      "judge_revision": "f5427c2e084879829511c9cbc655712a43794076",
+      "configuration_digest": "sha256:c256ae1d63cd9d4ee0020e57174d8336fce371540ca53c5eb1d27d91e2ac83b3",
+      "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+      "run_id": "47672419715",
+      "expected_outcome": "pass",
+      "actual_outcome": "pass"
+    },
+    {
+      "trial_id": "trial::protected_storage",
+      "phase": "pre_cutover",
+      "candidate_tree": "442b75863d447a07de0ac1f810b3c96b83422d8f",
+      "judge_revision": "f5427c2e084879829511c9cbc655712a43794076",
+      "configuration_digest": "sha256:c256ae1d63cd9d4ee0020e57174d8336fce371540ca53c5eb1d27d91e2ac83b3",
+      "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+      "run_id": "47672419715",
+      "expected_outcome": "pass",
+      "actual_outcome": "pass"
+    },
+    {
+      "trial_id": "trial::worker_isolation",
+      "phase": "pre_cutover",
+      "candidate_tree": "442b75863d447a07de0ac1f810b3c96b83422d8f",
+      "judge_revision": "f5427c2e084879829511c9cbc655712a43794076",
+      "configuration_digest": "sha256:c256ae1d63cd9d4ee0020e57174d8336fce371540ca53c5eb1d27d91e2ac83b3",
+      "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+      "run_id": "47672419715",
+      "expected_outcome": "pass",
+      "actual_outcome": "pass"
+    },
+    {
+      "trial_id": "trial::isolated_public_logs",
+      "phase": "pre_cutover",
+      "candidate_tree": "442b75863d447a07de0ac1f810b3c96b83422d8f",
+      "judge_revision": "f5427c2e084879829511c9cbc655712a43794076",
+      "configuration_digest": "sha256:c256ae1d63cd9d4ee0020e57174d8336fce371540ca53c5eb1d27d91e2ac83b3",
+      "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+      "run_id": "47672419715",
+      "expected_outcome": "pass",
+      "actual_outcome": "pass"
+    },
+    {
+      "trial_id": "trial::relevant_break",
+      "phase": "pre_cutover",
+      "candidate_tree": "100c9dae86ad11f8b056049794c76d276b693f0c",
+      "judge_revision": "f5427c2e084879829511c9cbc655712a43794076",
+      "configuration_digest": "sha256:c256ae1d63cd9d4ee0020e57174d8336fce371540ca53c5eb1d27d91e2ac83b3",
+      "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+      "run_id": "47672419715",
+      "expected_outcome": "fail",
+      "actual_outcome": "fail"
+    },
+    {
+      "trial_id": "trial::missing_test",
+      "phase": "pre_cutover",
+      "candidate_tree": "442b75863d447a07de0ac1f810b3c96b83422d8f",
+      "judge_revision": "f5427c2e084879829511c9cbc655712a43794076",
+      "configuration_digest": "sha256:c256ae1d63cd9d4ee0020e57174d8336fce371540ca53c5eb1d27d91e2ac83b3",
+      "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+      "run_id": "47672419715",
+      "expected_outcome": "fail",
+      "actual_outcome": "fail"
+    },
+    {
+      "trial_id": "trial::build_failure",
+      "phase": "pre_cutover",
+      "candidate_tree": "1fd8a1066909ab601b5324bf06f435f0111808b5",
+      "judge_revision": "f5427c2e084879829511c9cbc655712a43794076",
+      "configuration_digest": "sha256:c256ae1d63cd9d4ee0020e57174d8336fce371540ca53c5eb1d27d91e2ac83b3",
+      "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+      "run_id": "47672419715",
+      "expected_outcome": "fail",
+      "actual_outcome": "fail"
+    },
+    {
+      "trial_id": "trial::judge_outage",
+      "phase": "pre_cutover",
+      "candidate_tree": "442b75863d447a07de0ac1f810b3c96b83422d8f",
+      "judge_revision": "f5427c2e084879829511c9cbc655712a43794076",
+      "configuration_digest": "sha256:c256ae1d63cd9d4ee0020e57174d8336fce371540ca53c5eb1d27d91e2ac83b3",
+      "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+      "run_id": "47672419715",
+      "expected_outcome": "fail",
+      "actual_outcome": "fail"
+    },
+    {
+      "trial_id": "trial::wrong_slice",
+      "phase": "pre_cutover",
+      "candidate_tree": "442b75863d447a07de0ac1f810b3c96b83422d8f",
+      "judge_revision": "f5427c2e084879829511c9cbc655712a43794076",
+      "configuration_digest": "sha256:c256ae1d63cd9d4ee0020e57174d8336fce371540ca53c5eb1d27d91e2ac83b3",
+      "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+      "run_id": "47672419715",
+      "expected_outcome": "fail",
+      "actual_outcome": "fail"
+    },
+    {
+      "trial_id": "trial::closed_slice_replay",
+      "phase": "pre_cutover",
+      "candidate_tree": "442b75863d447a07de0ac1f810b3c96b83422d8f",
+      "judge_revision": "f5427c2e084879829511c9cbc655712a43794076",
+      "configuration_digest": "sha256:c256ae1d63cd9d4ee0020e57174d8336fce371540ca53c5eb1d27d91e2ac83b3",
+      "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+      "run_id": "47672419715",
+      "expected_outcome": "fail",
+      "actual_outcome": "fail"
+    },
+    {
+      "trial_id": "trial::unapproved_slice",
+      "phase": "pre_cutover",
+      "candidate_tree": "442b75863d447a07de0ac1f810b3c96b83422d8f",
+      "judge_revision": "f5427c2e084879829511c9cbc655712a43794076",
+      "configuration_digest": "sha256:c256ae1d63cd9d4ee0020e57174d8336fce371540ca53c5eb1d27d91e2ac83b3",
+      "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+      "run_id": "47672419715",
+      "expected_outcome": "fail",
+      "actual_outcome": "fail"
+    },
+    {
+      "trial_id": "trial::override_precedence",
+      "phase": "pre_cutover",
+      "candidate_tree": "442b75863d447a07de0ac1f810b3c96b83422d8f",
+      "judge_revision": "f5427c2e084879829511c9cbc655712a43794076",
+      "configuration_digest": "sha256:c256ae1d63cd9d4ee0020e57174d8336fce371540ca53c5eb1d27d91e2ac83b3",
+      "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+      "run_id": "47672419715",
+      "expected_outcome": "fail",
+      "actual_outcome": "fail"
+    },
+    {
+      "trial_id": "trial::inaccurate_same_run",
+      "phase": "pre_cutover",
+      "candidate_tree": "442b75863d447a07de0ac1f810b3c96b83422d8f",
+      "judge_revision": "f5427c2e084879829511c9cbc655712a43794076",
+      "configuration_digest": "sha256:c256ae1d63cd9d4ee0020e57174d8336fce371540ca53c5eb1d27d91e2ac83b3",
+      "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+      "run_id": "47672419715",
+      "expected_outcome": "fail",
+      "actual_outcome": "fail"
+    },
+    {
+      "trial_id": "trial::stale_planning_head",
+      "phase": "pre_cutover",
+      "candidate_tree": "09b1215b034806132cce70bfed862ac25ec9a084",
+      "judge_revision": "f5427c2e084879829511c9cbc655712a43794076",
+      "configuration_digest": "sha256:c256ae1d63cd9d4ee0020e57174d8336fce371540ca53c5eb1d27d91e2ac83b3",
+      "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge",
+      "run_id": "47672419715",
+      "expected_outcome": "fail",
+      "actual_outcome": "fail"
+    },
+    {
+      "trial_id": "trial::mixed_merge_group",
+      "phase": "pre_cutover",
+      "candidate_tree": "f593caf782181153426e5798a87f013c57c0eaa1",
+      "judge_revision": "f5427c2e084879829511c9cbc655712a43794076",
+      "configuration_digest": "sha256:c256ae1d63cd9d4ee0020e57174d8336fce371540ca53c5eb1d27d91e2ac83b3",
+      "runner_host": "Kim-Thurdekoos-Technologies/bouncer-judge-fixture",
+      "run_id": "47672511199",
+      "expected_outcome": "pass",
+      "actual_outcome": "pass"
+    }
+  ]
+}

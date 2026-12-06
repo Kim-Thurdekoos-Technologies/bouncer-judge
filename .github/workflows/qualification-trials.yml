@@ -1,0 +1,44 @@
+name: qualification-trials
+
+# Executes all 15 bouncer-judge-hosted pre-cutover qualification trials and cutover::* controls
+# on ubuntu-24.04-arm GitHub runners (Slice 03, bouncer#185).
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  qualification-trials:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify Rust compiler is available
+        run: rustc --version
+      - name: Run pre-cutover qualification trials and cutover controls
+        env:
+          QUAL_RUN_ID: ${{ github.run_id }}
+          QUAL_OUT: ${{ runner.temp }}/qualification-records.json
+        run: |
+          set -euo pipefail
+          rev=$(git log -n 1 --format=%H -- actions/slice-gate/trial_matrix.py actions/slice-verdict/verify.py actions/slice-worker/worker_collect.py)
+          python3 -B tests/run_qualification_trials.py \
+            --judge-revision "$rev" \
+            --run-id "$QUAL_RUN_ID" \
+            --records-out "$QUAL_OUT" \
+            --verify-stored-records
+      - name: Upload qualification trial records artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qualification-records
+          path: ${{ runner.temp }}/qualification-records.json
+          retention-days: 30
+          if-no-files-found: error

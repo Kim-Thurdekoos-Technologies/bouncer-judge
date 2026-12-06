@@ -1,0 +1,55 @@
+name: Bouncer Judge Mixed Merge-Group Fixture Trial
+description: Test-only cross-repo verifier for trial::mixed_merge_group on bouncer-judge-fixture (not called by judge.yml).
+inputs:
+  evidence-file:
+    required: true
+  expected-evidence-sha256:
+    required: true
+  combined-tree:
+    required: true
+  combined-head:
+    required: true
+  plan-pr-head:
+    required: true
+  impl-pr-head:
+    required: true
+  main-sha:
+    required: true
+  slice-md-file:
+    required: true
+  run-id:
+    required: true
+  record-out:
+    required: true
+  judge-revision:
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        MG_EVIDENCE_FILE: ${{ inputs.evidence-file }}
+        MG_EXPECTED_SHA: ${{ inputs.expected-evidence-sha256 }}
+        MG_COMBINED_TREE: ${{ inputs.combined-tree }}
+        MG_COMBINED_HEAD: ${{ inputs.combined-head }}
+        MG_PLAN_HEAD: ${{ inputs.plan-pr-head }}
+        MG_IMPL_HEAD: ${{ inputs.impl-pr-head }}
+        MG_MAIN_SHA: ${{ inputs.main-sha }}
+        MG_SLICE_MD: ${{ inputs.slice-md-file }}
+        MG_RUN_ID: ${{ inputs.run-id }}
+        MG_RECORD_OUT: ${{ inputs.record-out }}
+        MG_JUDGE_REV: ${{ inputs.judge-revision }}
+      run: |
+        set -euo pipefail
+        python3 "$GITHUB_ACTION_PATH/verify_mixed_group.py" \
+          --evidence-file "$MG_EVIDENCE_FILE" \
+          --expected-evidence-sha256 "$MG_EXPECTED_SHA" \
+          --combined-tree "$MG_COMBINED_TREE" \
+          --combined-head "$MG_COMBINED_HEAD" \
+          --plan-pr-head "$MG_PLAN_HEAD" \
+          --impl-pr-head "$MG_IMPL_HEAD" \
+          --main-sha "$MG_MAIN_SHA" \
+          --slice-md-file "$MG_SLICE_MD" \
+          --run-id "$MG_RUN_ID" \
+          --record-out "$MG_RECORD_OUT" \
+          --judge-revision "$MG_JUDGE_REV"

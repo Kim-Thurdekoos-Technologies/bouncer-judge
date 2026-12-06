@@ -1,0 +1,44 @@
+name: Bouncer Judge Isolated Slice Worker
+description: Executes candidate tests in a stripped, unprivileged environment without judge secrets or private controls.
+inputs:
+  base-sha:
+    description: Base commit SHA for diffing constituent commits
+    required: false
+    default: ""
+  run-id:
+    description: Authoritative GitHub Actions run ID
+    required: true
+  run-attempt:
+    description: GitHub Actions run attempt count
+    required: false
+    default: "1"
+  output-dir:
+    description: Directory outside checkout where sanitized worker evidence is written
+    required: true
+outputs:
+  evidence-sha256:
+    description: SHA-256 digest of worker-evidence.json bound via job outputs
+    value: ${{ steps.collect.outputs.evidence-sha256 }}
+  candidate-tree:
+    description: Candidate git tree hash observed by the collector
+    value: ${{ steps.collect.outputs.candidate-tree }}
+runs:
+  using: composite
+  steps:
+    - id: collect
+      shell: bash
+      env:
+        WORKER_BASE_SHA: ${{ inputs.base-sha }}
+        WORKER_RUN_ID: ${{ inputs.run-id }}
+        WORKER_RUN_ATTEMPT: ${{ inputs.run-attempt }}
+        WORKER_OUTPUT_DIR: ${{ inputs.output-dir }}
+      run: |
+        set -euo pipefail
+        env -u GITHUB_TOKEN -u GH_TOKEN \
+          python3 "$GITHUB_ACTION_PATH/worker_collect.py" \
+            --candidate-dir "." \
+            --output-dir "$WORKER_OUTPUT_DIR" \
+            --base-sha "$WORKER_BASE_SHA" \
+            --run-id "$WORKER_RUN_ID" \
+            --run-attempt "$WORKER_RUN_ATTEMPT" \
+            --github-output "$GITHUB_OUTPUT"

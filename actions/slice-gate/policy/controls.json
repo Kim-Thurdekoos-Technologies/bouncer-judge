@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "controls_version": "2026-12-06-v1",
+  "controls_version": "2026-12-06-v2",
   "controls": {
     "scripts/issue-check.sh": {
       "operation": "remove_heading",
@@ -8,6 +8,20 @@
       "heading": "## Done when",
       "command": ["bash", "scripts/issue-check.sh"],
       "expected_failed_assertion": "the heading \"## Done when\" is missing"
+    },
+    "cutover::pins_qualified_judge_sha": {
+      "kind": "cutover_control",
+      "operation": "unqualified_judge_pin",
+      "target_file": ".github/workflows/ci.yml",
+      "expected_failed_assertion": "judge_revision mismatch",
+      "description": "Verifies only .github/workflows/ci.yml changes, pins a qualified judge SHA with passing pre-cutover records, settled legacy slices, and strict up-to-date bouncer-main rules."
+    },
+    "cutover::bouncer_pr_lookup": {
+      "kind": "cutover_control",
+      "operation": "drop_closes_slice",
+      "target_file": "commit_messages",
+      "expected_failed_assertion": "has no protected assignment and no Closes-slice trailer",
+      "description": "Verifies Bouncer PR lookup resolves the cutover PR to issues/done-when-activation/04-pin-caller-workflow.md and rejects missing or mismatched assignments."
     }
   }
 }
