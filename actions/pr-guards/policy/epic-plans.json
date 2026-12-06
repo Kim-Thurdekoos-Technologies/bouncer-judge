@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "disallowed_approvers": [
+    "athurdekoos-bot",
     "bouncer-builder",
     "shared-builder",
     "claude-bouncer",

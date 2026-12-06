@@ -16,7 +16,7 @@ CLOSES_SLICE_RE = re.compile(r"^Closes-slice:\s*(\S+)\s*$", re.MULTILINE)
 DOCS_ONLY_RE = re.compile(r"^(docs/.*|README\.md)$")
 
 DISALLOWED_ACTORS = frozenset(
-    {"bouncer-builder", "shared-builder", "claude-bouncer", "shell-bouncer"}
+    {"athurdekoos-bot", "bouncer-builder", "shared-builder", "claude-bouncer", "shell-bouncer"}
 )
 
 
