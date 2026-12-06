@@ -808,14 +808,27 @@ def main() -> int:
         stored_recs = stored.get("records", [])
         if stored_recs:
             rev = str(stored.get("qualified_judge_revision", ""))
+            cfg = compute_config_digest(POLICY_DIR)
             out = verify_trial_records(
                 matrix=matrix,
                 records=stored_recs,
                 phase="pre_cutover",
                 required_judge_revision=rev,
-                required_config_digest=compute_config_digest(POLICY_DIR),
+                required_config_digest=cfg,
             )
             print(f"  ok  activation::verifies_pre_cutover_records ({out['verified_count']} records verified for {rev[:7]})")
+            if any(r.get("phase") == "post_cutover" for r in stored_recs if isinstance(r, dict)):
+                post_out = verify_trial_records(
+                    matrix=matrix,
+                    records=stored_recs,
+                    phase="post_cutover",
+                    required_judge_revision=rev,
+                    required_config_digest=cfg,
+                )
+                print(
+                    f"  ok  activation::verifies_post_cutover_records "
+                    f"({post_out['verified_count']} records verified for {rev[:7]})"
+                )
 
     print(f"qualification trials: PASS ({len(records)}/15 judge trials + 2/2 cutover controls)")
     return 0
