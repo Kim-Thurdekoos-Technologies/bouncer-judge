@@ -52,6 +52,22 @@ from trial_matrix import (  # noqa: E402
 )
 
 
+ISSUE_SYNC_PRE = "_This text is kept in `"
+ISSUE_SYNC_POST = "` on `main`. An edit made here is overwritten._"
+SLICE_PATH_RE = re.compile(r"^issues/[a-z0-9][a-z0-9-]*/[0-9]{2}-[a-z0-9][a-z0-9-]*\.md$")
+
+
+def _extract_issue_source_path(body: str) -> str:
+    """Extract the repository-relative issues/ path stamped by scripts/issue-sync.sh."""
+    for line in reversed(body.splitlines()):
+        s = line.strip()
+        if s.startswith(ISSUE_SYNC_PRE) and s.endswith(ISSUE_SYNC_POST):
+            return s[len(ISSUE_SYNC_PRE) : -len(ISSUE_SYNC_POST)]
+        if s.startswith("Source: `") and s.endswith("`"):
+            return s[len("Source: `") : -1]
+    return ""
+
+
 class VerdictError(ValueError):
     """Raised when provenance, authorization, evidence, or test strength fails closed."""
 
@@ -385,27 +401,25 @@ def _load_live_context(args: argparse.Namespace, ev_path: Path) -> dict[str, Any
     for iss in issues:
         if not isinstance(iss, dict) or "pull_request" in iss:
             continue
-        body = str(iss.get("body") or "")
-        for line in reversed(body.splitlines()):
-            if line.startswith("Source: `") and line.endswith("`"):
-                sp = line[len("Source: `") : -1]
-                labels = [str(lbl.get("name", "")) for lbl in iss.get("labels", [])]
-                approved_by = ""
-                cred = ""
-                if "approved-to-build" in labels:
-                    events = _gh_api_paginated(f"/repos/{repo}/issues/{iss['number']}/events", token)
-                    for e in reversed(events):
-                        if e.get("event") == "labeled" and (e.get("label") or {}).get("name") == "approved-to-build":
-                            approved_by = str((e.get("actor") or {}).get("login", ""))
-                            cred = "maintainer" if approved_by else ""
-                            break
-                issue_metadata[sp] = {
-                    "state": str(iss.get("state", "")),
-                    "labels": labels,
-                    "approved_by": approved_by,
-                    "approval_credential": cred,
-                }
-                break
+        sp = _extract_issue_source_path(str(iss.get("body") or ""))
+        if not sp:
+            continue
+        labels = [str(lbl.get("name", "")) for lbl in iss.get("labels", [])]
+        approved_by = ""
+        cred = ""
+        if "approved-to-build" in labels:
+            events = _gh_api_paginated(f"/repos/{repo}/issues/{iss['number']}/events", token)
+            for e in reversed(events):
+                if e.get("event") == "labeled" and (e.get("label") or {}).get("name") == "approved-to-build":
+                    approved_by = str((e.get("actor") or {}).get("login", ""))
+                    cred = "maintainer" if approved_by else ""
+                    break
+        issue_metadata[sp] = {
+            "state": str(iss.get("state", "")),
+            "labels": labels,
+            "approved_by": approved_by,
+            "approval_credential": cred,
+        }
 
     # Fetch frozen main slice files authoritatively from main_sha.
     main_files: dict[str, str] = {}
@@ -484,7 +498,7 @@ def _load_live_context(args: argparse.Namespace, ev_path: Path) -> dict[str, Any
                 "deleted_paths": deleted,
                 "commit_messages": [m for m in msgs if m],
                 "main_files": main_files,
-                "main_slice_markdowns": main_files,
+                "main_slice_markdowns": {k: v for k, v in main_files.items() if SLICE_PATH_RE.match(k)},
                 "issue_metadata": issue_metadata,
                 "judge_policy": judge_policy,
                 "matrix_path": str(POLICY_DIR / "trial-matrix.json"),

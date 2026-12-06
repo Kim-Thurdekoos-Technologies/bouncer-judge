@@ -28,7 +28,7 @@ from public_log import (  # noqa: E402
     build_public_summary,
     format_public_log_lines,
 )
-from verify import VerdictError, run_privileged_verdict  # noqa: E402
+from verify import VerdictError, _extract_issue_source_path, run_privileged_verdict  # noqa: E402
 from worker_collect import collect_worker_evidence  # noqa: E402
 
 SHA_HEAD = "a" * 40
@@ -289,6 +289,18 @@ class ActivationSlice02Tests(unittest.TestCase):
                     context=base_ctx,
                     candidate_dir=cand,
                 )
+
+            # Footer parser matches scripts/issue-sync.sh exact footer format.
+            body_with_sync_footer = (
+                "## Outcome\n\nPins judge.\n\n"
+                "_This text is kept in `issues/done-when-activation/04-pin-caller-workflow.md` on `main`. "
+                "An edit made here is overwritten._\n"
+            )
+            self.assertEqual(
+                _extract_issue_source_path(body_with_sync_footer),
+                "issues/done-when-activation/04-pin-caller-workflow.md",
+            )
+            self.assertEqual(_extract_issue_source_path("No footer here"), "")
 
     def test_wires_public_log_isolation(self) -> None:
         """activation::wires_public_log_isolation"""
