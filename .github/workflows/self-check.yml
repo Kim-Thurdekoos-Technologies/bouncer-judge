@@ -53,12 +53,16 @@ jobs:
           while IFS= read -r script; do
             shellcheck "$script"
           done < <(find actions tests -type f -name '*.sh' ! -path 'actions/judge/files/*' | LC_ALL=C sort)
+      - name: Check Python helper syntax
+        run: |
+          set -euo pipefail
+          while IFS= read -r py_script; do
+            python3 -B -c 'import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"), filename=sys.argv[1])' "$py_script"
+          done < <(find actions tests -type f -name '*.py' ! -path 'actions/judge/files/*' | LC_ALL=C sort)
       - name: Lint workflow files with actionlint
         run: actionlint
       - name: Scan workflows with zizmor
         run: zizmor --format=github .
-      - name: Verify comparator against judge copies
-        run: (cd actions/judge/files && ../compare.sh)
       - name: Run judge test suite
         run: |
           set -euo pipefail

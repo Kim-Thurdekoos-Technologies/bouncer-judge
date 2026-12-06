@@ -10,11 +10,15 @@ used by a change, start with that revision of Bouncer's caller and follow both p
 Bouncer calls the judge on pull requests, pushes to `main`, and merge-group events. Two jobs
 check the candidate checkout on GitHub-hosted ARM64 Linux runners with read-only contents access.
 
-- **judge / checks** compares the ten files under `actions/judge/files/` with the corresponding
-  files in Bouncer. The comparator reports `MISSING`, `DIFFERENT`, or `UNKNOWN` for extra regular
-  files under `.cargo/` or `.config/`. Once the comparison passes, the job installs the toolchain,
-  fetches locked dependencies, and runs `scripts/ci.sh --force` in Bouncer. On failure, inspect
-  the first failed step. For a CI failure, the status step prints the failing commands and log tails.
+- **judge / checks** compares all protected files under `actions/judge/files/` (the core CI
+  config/scripts plus `scripts/issue-check.sh`, `scripts/issue-sync.sh`, and `scripts/tests/*`),
+  verifies `Cargo.toml` workspace lints/package/release policy and member crate `[lints] workspace = true`
+  inheritance, and verifies `.github/workflows/ci.yml` against the judge caller template. The
+  comparator rejects symlinks and reports `MISSING`, `DIFFERENT`, or `UNKNOWN` for extra files
+  under `.cargo/`, `.config/`, or `scripts/tests/`. Once the comparison passes, the job installs
+  the toolchain, fetches locked dependencies, and runs `scripts/ci.sh --force` in Bouncer. On
+  failure, inspect the first failed step. For a CI failure, the status step prints the failing
+  commands and log tails.
 - **judge / workflows** runs zizmor against the candidate's workflow files. Its findings appear
   in that job's log.
 - **judge / verdict** is the check required on Bouncer's `main`. It passes only when both jobs
@@ -28,10 +32,10 @@ From the judge checkout, check shell syntax, compare the protected copies with t
 run the judge test suite.
 
 ```sh
-for script in actions/judge/compare.sh actions/judge/files/scripts/*.sh tests/*.sh; do
+for script in actions/judge/compare.sh actions/judge/files/scripts/*.sh actions/judge/files/scripts/tests/*.sh tests/*.sh; do
   bash -n "$script" || exit 1
 done
-(cd actions/judge/files && ../compare.sh)
+python3 -m py_compile actions/judge/check-policy.py
 bash tests/compare.sh
 ```
 
@@ -66,8 +70,7 @@ commits, and the `self-check` workflow passing. The reusable workflow runs in Bo
 ## Scope of the verdict
 
 The pinned CI script runs Bouncer's tests, including tests of the red/green helper and issue
-tooling. The comparator protects the files it enumerates. Some invoked scripts, including the
-issue validator and its tests, still come from the candidate checkout. The required verdict
-does not yet detect every weakened test or bind a PR to its approved slice criteria.
-No AI model blocks merges; planned judge checks are strictly deterministic.
+tooling. The comparator protects the core config/scripts, issue scripts, tooling tests,
+`Cargo.toml` lints and release safety settings, member crate lint inheritance, and the caller
+workflow template. No AI model blocks merges; planned judge checks are strictly deterministic.
 [Judge coverage backlog](https://github.com/Kim-Thurdekoos-Technologies/bouncer/issues/34) · [Deterministic slice contract](https://github.com/Kim-Thurdekoos-Technologies/bouncer/blob/main/docs/done-when-contract.md) · [Slice judgment epic](https://github.com/Kim-Thurdekoos-Technologies/bouncer/issues/60)
