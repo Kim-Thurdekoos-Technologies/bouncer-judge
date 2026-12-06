@@ -1,0 +1,64 @@
+name: Bouncer Judge Privileged Slice Verdict
+description: Verifies worker provenance, slice assignment, and test strength without executing PR code.
+inputs:
+  evidence-file:
+    description: Path to downloaded worker-evidence.json
+    required: true
+  expected-evidence-sha256:
+    description: SHA-256 digest emitted by slice-worker job output
+    required: true
+  event-name:
+    description: GitHub Actions event name
+    required: true
+  repository:
+    description: GitHub repository owner/name
+    required: true
+  head-sha:
+    description: Authoritative commit SHA under test
+    required: true
+  base-sha:
+    description: Authoritative base commit SHA for merge_group/push constituent PR lookup
+    required: false
+    default: ""
+  pr-number:
+    description: Pull request number when available
+    required: false
+    default: ""
+  run-id:
+    description: Authoritative GitHub Actions run ID
+    required: true
+  run-attempt:
+    description: GitHub Actions run attempt
+    required: false
+    default: "1"
+  public-output:
+    description: Path to write isolated public verdict summary JSON
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VERDICT_EVIDENCE_FILE: ${{ inputs.evidence-file }}
+        VERDICT_EXPECTED_SHA256: ${{ inputs.expected-evidence-sha256 }}
+        VERDICT_EVENT_NAME: ${{ inputs.event-name }}
+        VERDICT_REPOSITORY: ${{ inputs.repository }}
+        VERDICT_HEAD_SHA: ${{ inputs.head-sha }}
+        VERDICT_BASE_SHA: ${{ inputs.base-sha }}
+        VERDICT_PR_NUMBER: ${{ inputs.pr-number }}
+        VERDICT_RUN_ID: ${{ inputs.run-id }}
+        VERDICT_RUN_ATTEMPT: ${{ inputs.run-attempt }}
+        VERDICT_PUBLIC_OUTPUT: ${{ inputs.public-output }}
+      run: |
+        set -euo pipefail
+        python3 "$GITHUB_ACTION_PATH/verify.py" \
+          --evidence-file "$VERDICT_EVIDENCE_FILE" \
+          --expected-evidence-sha256 "$VERDICT_EXPECTED_SHA256" \
+          --event-name "$VERDICT_EVENT_NAME" \
+          --repository "$VERDICT_REPOSITORY" \
+          --head-sha "$VERDICT_HEAD_SHA" \
+          --base-sha "$VERDICT_BASE_SHA" \
+          --pr-number "$VERDICT_PR_NUMBER" \
+          --run-id "$VERDICT_RUN_ID" \
+          --run-attempt "$VERDICT_RUN_ATTEMPT" \
+          --public-output "$VERDICT_PUBLIC_OUTPUT"
