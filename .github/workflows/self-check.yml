@@ -1,0 +1,59 @@
+name: self-check
+
+# Required checks for changes to bouncer-judge itself. Every change to the judge repository
+# must pass these checks before merging to main.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: self-check-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  self-check:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: zizmor@1.33.1,actionlint@1.7.12
+      - name: Ensure shellcheck is available
+        run: |
+          if ! command -v shellcheck > /dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends shellcheck
+          fi
+      - name: Check shell script syntax
+        run: |
+          set -euo pipefail
+          while IFS= read -r script; do
+            bash -n "$script"
+          done < <(find actions tests -type f -name '*.sh' | LC_ALL=C sort)
+      - name: Lint judge-owned shell scripts with shellcheck
+        run: |
+          set -euo pipefail
+          while IFS= read -r script; do
+            shellcheck "$script"
+          done < <(find actions tests -type f -name '*.sh' ! -path 'actions/judge/files/*' | LC_ALL=C sort)
+      - name: Lint workflow files with actionlint
+        run: actionlint
+      - name: Scan workflows with zizmor
+        run: zizmor --format=github .
+      - name: Verify comparator against judge copies
+        run: (cd actions/judge/files && ../compare.sh)
+      - name: Run judge test suite
+        run: |
+          set -euo pipefail
+          while IFS= read -r test_script; do
+            echo "==> $test_script"
+            bash "$test_script"
+          done < <(find tests -maxdepth 1 -type f -name '*.sh' | LC_ALL=C sort)
