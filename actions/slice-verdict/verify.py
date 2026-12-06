@@ -13,7 +13,9 @@ import base64
 import hashlib
 import json
 import os
+import re
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -415,6 +417,41 @@ def _load_live_context(args: argparse.Namespace, ev_path: Path) -> dict[str, Any
         except VerdictError:
             continue
 
+    # Fetch authoritative branch rules for main (readable with contents:read).
+    rules = _gh_api_json(f"/repos/{repo}/rules/branches/main", token)
+    strict_policy = False
+    req_contexts: list[str] = []
+    for rule in rules if isinstance(rules, list) else []:
+        if isinstance(rule, dict) and rule.get("type") == "required_status_checks":
+            params = rule.get("parameters") or {}
+            if params.get("strict_required_status_checks_policy") is True:
+                strict_policy = True
+            for chk in params.get("required_status_checks", []):
+                if isinstance(chk, dict) and chk.get("context"):
+                    req_contexts.append(str(chk["context"]))
+    ruleset_info = {
+        "strict_required_status_checks_policy": strict_policy,
+        "required_status_checks": sorted(set(req_contexts)),
+    }
+
+    # Fetch read-only .github/workflows/ci.yml at head_sha for cutover control evaluation (never executed).
+    ci_yml_text = ""
+    try:
+        ci_obj = _gh_api_json(f"/repos/{repo}/contents/.github/workflows/ci.yml?ref={head_sha}", token)
+        if isinstance(ci_obj, dict) and ci_obj.get("content"):
+            ci_yml_text = base64.b64decode(ci_obj["content"]).decode("utf-8")
+    except VerdictError:
+        ci_yml_text = ""
+
+    called_workflow_sha = ""
+    ci_m = re.findall(
+        r"^\s*uses:\s*Kim-Thurdekoos-Technologies/bouncer-judge/\.github/workflows/judge\.yml@([0-9a-f]{40})\s*$",
+        ci_yml_text,
+        re.MULTILINE,
+    )
+    if len(ci_m) == 1:
+        called_workflow_sha = ci_m[0]
+
     # Fetch authoritative changed_paths, deleted_paths, and commit_messages per constituent PR
     # directly from GitHub API (never trusting worker-authored path or commit lists).
     constituent_prs: list[dict[str, Any]] = []
@@ -453,6 +490,10 @@ def _load_live_context(args: argparse.Namespace, ev_path: Path) -> dict[str, Any
                 "matrix_path": str(POLICY_DIR / "trial-matrix.json"),
                 "legacy_inventory_path": str(POLICY_DIR / "legacy-slices.json"),
                 "trial_records": list(policy_records.get("records", [])),
+                "required_config_digest": str(policy_records.get("configuration_digest", "")),
+                "qualified_judge_revision": str(policy_records.get("qualified_judge_revision", "")),
+                "called_judge_workflow_sha": called_workflow_sha,
+                "ruleset": ruleset_info,
             }
         )
 
@@ -467,6 +508,7 @@ def _load_live_context(args: argparse.Namespace, ev_path: Path) -> dict[str, Any
         "run_attempt": int(args.run_attempt),
         "expected_evidence_sha256": str(args.expected_evidence_sha256),
         "constituent_prs": constituent_prs,
+        "live_ci_yml_text": ci_yml_text,
         "controls_path": str(POLICY_DIR / "controls.json"),
         "pinned_controls_version": "2026-12-06-v2",
     }
@@ -493,12 +535,24 @@ def main() -> int:
             ctx = json.loads(args.context_json.read_text(encoding="utf-8"))
         else:
             ctx = _load_live_context(args, args.evidence_file)
-        result = run_privileged_verdict(
-            evidence_path=args.evidence_file,
-            context=ctx,
-            candidate_dir=args.candidate_dir,
-            public_output_path=args.public_output,
-        )
+        cand_dir = args.candidate_dir
+        tmp_ctx_mgr = None
+        if cand_dir is None and ctx.get("live_ci_yml_text"):
+            tmp_ctx_mgr = tempfile.TemporaryDirectory(prefix="slice-verdict-ci-")
+            cand_dir = Path(tmp_ctx_mgr.name)
+            ci_path = cand_dir / ".github" / "workflows" / "ci.yml"
+            ci_path.parent.mkdir(parents=True, exist_ok=True)
+            ci_path.write_text(str(ctx["live_ci_yml_text"]), encoding="utf-8")
+        try:
+            result = run_privileged_verdict(
+                evidence_path=args.evidence_file,
+                context=ctx,
+                candidate_dir=cand_dir,
+                public_output_path=args.public_output,
+            )
+        finally:
+            if tmp_ctx_mgr is not None:
+                tmp_ctx_mgr.cleanup()
     except (VerdictError, OSError, json.JSONDecodeError) as exc:
         # Public error line intentionally omits private negative-control internals.
         print(f"slice-gate: status=FAIL run={args.run_id} attempts={args.run_attempt}")

@@ -29,7 +29,7 @@ jobs:
           QUAL_OUT: ${{ runner.temp }}/qualification-records.json
         run: |
           set -euo pipefail
-          rev=$(git log -n 1 --format=%H -- .github/workflows/judge.yml)
+          rev=$(git log -n 1 --format=%H -- actions/slice-gate/trial_matrix.py actions/slice-verdict/verify.py actions/slice-worker/worker_collect.py)
           python3 -B tests/run_qualification_trials.py \
             --judge-revision "$rev" \
             --run-id "$QUAL_RUN_ID" \

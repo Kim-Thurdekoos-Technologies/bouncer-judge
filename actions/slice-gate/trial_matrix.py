@@ -400,6 +400,16 @@ def evaluate_cutover_control(
                 f".github/workflows/ci.yml must pin exactly one 40-hex judge SHA, found {len(matches)}"
             )
         pinned_sha = matches[0]
+        called_workflow_sha = str(context.get("called_judge_workflow_sha", "")).strip()
+        qualified_engine_sha = str(context.get("qualified_judge_revision", "")).strip()
+        if called_workflow_sha:
+            if pinned_sha != called_workflow_sha:
+                raise TrialMatrixError(
+                    f"ci.yml pinned judge_revision mismatch ({pinned_sha} != {called_workflow_sha})"
+                )
+            required_rev = qualified_engine_sha or pinned_sha
+        else:
+            required_rev = pinned_sha
 
         matrix = load_and_validate_trial_matrix(Path(str(context["matrix_path"])))
         records = list(context.get("trial_records", []))
@@ -407,7 +417,7 @@ def evaluate_cutover_control(
             matrix=matrix,
             records=records,
             phase="pre_cutover",
-            required_judge_revision=pinned_sha,
+            required_judge_revision=required_rev,
             required_config_digest=str(context.get("required_config_digest", "")),
         )
 
