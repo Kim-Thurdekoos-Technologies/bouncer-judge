@@ -1,0 +1,23 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # The checks are held in the repository bouncer-judge, which the builders cannot open. This
+  # job calls them at one exact commit. The result shows as "judge / verdict", and the rule on
+  # main requires it. The judge first compares the check files here with its own copies, then
+  # runs scripts/ci.sh. To change a check, change it in bouncer-judge first, then move the
+  # commit named here. See docs/adr/0002-judge-repository.md.
+  judge:
+    uses: Kim-Thurdekoos-Technologies/bouncer-judge/.github/workflows/judge.yml@__JUDGE_SHA__

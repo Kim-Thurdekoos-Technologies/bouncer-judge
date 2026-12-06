@@ -1,1 +1,1 @@
-6c2b63a2dd6d8482b85e136191521ecaedacdb59, and scripts/ci.sh with the step redgreen, then the steps issue-check, issue-sync and issues, then the step tree-hash, and scripts/tree-hash.sh with a copy of the index that keeps its time, all added here on 4 December 2026
+ac60c24 (scripts/ci.sh, scripts/status.sh, scripts/tree-hash.sh, scripts/issue-check.sh, scripts/issue-sync.sh, scripts/tests/*, Cargo.toml lints/release policy, .github/workflows/ci.yml template, .cargo/*, .config/*, _typos.toml, clippy.toml, deny.toml, rust-toolchain.toml, rustfmt.toml)
