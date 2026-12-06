@@ -1,4 +1,8 @@
 {
+  "workspace_root": {
+    "resolver": "3",
+    "members": ["crates/*"]
+  },
   "workspace_package": {
     "edition": "2024",
     "rust-version": "1.100",

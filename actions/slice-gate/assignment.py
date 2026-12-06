@@ -226,6 +226,22 @@ def resolve_pr_assignment(
         label_actor = str(meta.get("approved_by", ""))
         label_cred = str(meta.get("approval_credential", ""))
         _verify_maintainer_actor(label_actor, label_cred)
+        # Prevent closed-slice replay on pull_request and merge_group events: issue-sync closes
+        # completed slice issues without removing approved-to-build, and slice files stay on main
+        # until epic retirement. On post-merge push to main, issue-sync may close the issue
+        # concurrently, so push verifies against pre-merge approval metadata without racing state.
+        if event_name in ("pull_request", "merge_group"):
+            state = str(meta.get("state", "")).strip().lower()
+            if state != "open":
+                raise AssignmentError(
+                    f"slice {slice_path!r} cannot be bound on {event_name}: "
+                    f"GitHub issue state is {state!r}, expected 'open'"
+                )
+            completed = {str(p) for p in judge_policy.get("completed_slices", [])}
+            if slice_path in completed:
+                raise AssignmentError(
+                    f"slice {slice_path!r} already landed on main; closed-slice replay is forbidden"
+                )
         auth_source = f"github-label:approved-to-build:{label_actor}"
         supersedes = None
 

@@ -181,4 +181,61 @@ rm "$d/deny.toml"
 ln -s "$files_src/deny.toml" "$d/deny.toml"
 run_case "symlink for protected file fails" 1 "judge: SYMLINK    deny.toml" "$d"
 
-echo "compare tests: PASS (15/15)"
+# 14. Adding root [package] to Cargo.toml (non-virtual root) fails.
+d=$(make_bouncer_fixture root-package)
+printf '\n[package]\nname = "root-bypass"\nversion = "0.0.0"\nedition = "2024"\n' >> "$d/Cargo.toml"
+run_case "root [package] in Cargo.toml fails" 1 "root manifest must stay virtual" "$d"
+
+# 15. Adding [workspace] exclude fails.
+d=$(make_bouncer_fixture ws-exclude)
+python3 - "$d/Cargo.toml" <<'PY'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text().replace('members = ["crates/*"]', 'members = ["crates/*"]\nexclude = ["crates/bouncer-cli"]'))
+PY
+run_case "[workspace] exclude fails" 1 "[workspace].exclude is not allowed" "$d"
+
+# 16. Adding [patch.crates-io] fails.
+d=$(make_bouncer_fixture root-patch)
+printf '\n[patch.crates-io]\nclap = { path = "crates/bouncer-core" }\n' >> "$d/Cargo.toml"
+run_case "[patch.crates-io] in Cargo.toml fails" 1 "forbidden top-level tables: patch" "$d"
+
+# 17. Disabling overflow-checks in nested [profile.dev.package."*"] fails.
+d=$(make_bouncer_fixture nested-overflow)
+printf '\n[profile.dev.package."*"]\noverflow-checks = false\n' >> "$d/Cargo.toml"
+run_case "nested profile overflow-checks = false fails" 1 "overflow-checks may never be disabled" "$d"
+
+# 18. Non-member Cargo.toml outside crates/* fails.
+d=$(make_bouncer_fixture hidden-crate)
+mkdir -p "$d/bypass"
+printf '[package]\nname = "bypass"\nversion = "0.0.0"\nedition = "2024"\n' > "$d/bypass/Cargo.toml"
+run_case "non-member bypass/Cargo.toml fails" 1 "non-member Cargo.toml is not allowed" "$d"
+
+# 19. Non-member local path dependency in [workspace.dependencies] fails.
+d=$(make_bouncer_fixture nonmember-path)
+python3 - "$d/Cargo.toml" <<'PY'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text().replace('clap = { version = "4", features = ["derive"] }', 'bypass = { path = "bypass" }'))
+PY
+run_case "non-member path dependency fails" 1 "resolves to non-member" "$d"
+
+# 20. Modifying .github/CODEOWNERS fails.
+d=$(make_bouncer_fixture tamper-codeowners)
+printf '* @athurdekoos-bot\n' > "$d/.github/CODEOWNERS"
+run_case "modified .github/CODEOWNERS fails" 1 "judge: DIFFERENT  .github/CODEOWNERS" "$d"
+
+# 21. Adding shadow config files (.clippy.toml, crates/bouncer-core/clippy.toml, CODEOWNERS) fails.
+d=$(make_bouncer_fixture shadow-clippy)
+printf 'cognitive-complexity-threshold = 999\n' > "$d/.clippy.toml"
+run_case "root shadow .clippy.toml fails" 1 "judge: UNKNOWN    .clippy.toml" "$d"
+
+d=$(make_bouncer_fixture crate-shadow-clippy)
+printf 'cognitive-complexity-threshold = 999\n' > "$d/crates/bouncer-core/clippy.toml"
+run_case "per-crate shadow clippy.toml fails" 1 "per-crate shadow config is not allowed" "$d"
+
+d=$(make_bouncer_fixture shadow-codeowners)
+printf '* @athurdekoos-bot\n' > "$d/CODEOWNERS"
+run_case "root shadow CODEOWNERS fails" 1 "judge: UNKNOWN    CODEOWNERS" "$d"
+
+echo "compare tests: PASS (25/25)"
