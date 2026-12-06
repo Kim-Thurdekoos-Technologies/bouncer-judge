@@ -1,0 +1,282 @@
+"""Slice #62: Protected slice assignment, event resolution, scope checks, and epic retirement."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any
+
+from contract_parser import ParsedContract, parse_slice_contract
+
+PLANNING_ISSUE_RE = re.compile(
+    r"^issues/([a-z0-9][a-z0-9-]*)/(epic|[0-9]{2}-[a-z0-9][a-z0-9-]*)\.md$"
+)
+SLICE_PATH_RE = re.compile(r"^issues/[a-z0-9][a-z0-9-]*/[0-9]{2}-[a-z0-9][a-z0-9-]*\.md$")
+CLOSES_SLICE_RE = re.compile(r"^Closes-slice:\s*(\S+)\s*$", re.MULTILINE)
+DOCS_ONLY_RE = re.compile(r"^(docs/.*|README\.md)$")
+
+DISALLOWED_ACTORS = frozenset(
+    {"bouncer-builder", "shared-builder", "claude-bouncer", "shell-bouncer"}
+)
+
+
+class AssignmentError(ValueError):
+    """Raised when a change has an unauthorized, missing, conflicting, or mixed assignment."""
+
+
+@dataclass(frozen=True)
+class ResolvedAssignment:
+    event_name: str
+    pr_number: int
+    classification: str  # "implementation" | "planning" | "retirement"
+    slice_path: str | None
+    planning_sha: str | None
+    authorization_source: str
+    contract: ParsedContract | None
+
+
+def extract_closes_slices(commit_messages: list[str]) -> list[str]:
+    found: set[str] = set()
+    for msg in commit_messages:
+        for match in CLOSES_SLICE_RE.finditer(msg):
+            found.add(match.group(1))
+    return sorted(found)
+
+
+def classify_changes(
+    changed_paths: list[str],
+    deleted_paths: list[str] | None = None,
+) -> tuple[str, set[str]]:
+    """Classify PR changes strictly per done-when-contract.md §5."""
+    deleted = set(deleted_paths or [])
+    planning: list[str] = []
+    implementation: list[str] = []
+    planning_epics: set[str] = set()
+
+    for path in sorted(set(changed_paths)):
+        m = PLANNING_ISSUE_RE.match(path)
+        if m:
+            planning.append(path)
+            planning_epics.add(m.group(1))
+        elif path == "PLAN.md":
+            planning.append(path)
+        elif DOCS_ONLY_RE.match(path):
+            # Docs alone do not trigger planning-only status; treat with implementation unless
+            # paired exclusively with planning files.
+            continue
+        else:
+            implementation.append(path)
+
+    if planning and implementation:
+        raise AssignmentError(
+            f"mixed planning ({planning}) and implementation ({implementation}) PR is forbidden"
+        )
+
+    if planning and not implementation:
+        if deleted and set(changed_paths) == deleted and len(planning_epics) == 1:
+            return "retirement", planning_epics
+        return "planning", planning_epics
+
+    return "implementation", set()
+
+
+def _verify_maintainer_actor(actor: str, credential: str) -> None:
+    if credential != "maintainer" or not actor.strip() or actor.strip().lower() in DISALLOWED_ACTORS:
+        raise AssignmentError(
+            f"approval must come from Mia's maintainer credential, got ({actor!r}, {credential!r})"
+        )
+
+
+def resolve_pr_assignment(
+    *,
+    event_name: str,
+    repository: str,
+    pr_number: int,
+    head_sha: str,
+    changed_paths: list[str],
+    deleted_paths: list[str],
+    commit_messages: list[str],
+    main_sha: str,
+    main_files: dict[str, str],
+    issue_metadata: dict[str, dict[str, Any]],
+    judge_policy: dict[str, Any],
+) -> ResolvedAssignment:
+    """Resolve and verify authorization for one constituent PR."""
+    if event_name not in ("pull_request", "merge_group", "push"):
+        raise AssignmentError(f"unsupported event_name: {event_name!r}")
+
+    classification, planning_epics = classify_changes(changed_paths, deleted_paths)
+
+    if classification == "planning":
+        approvals = judge_policy.get("planning_approvals", [])
+        for appr in approvals:
+            if (
+                appr.get("repository") == repository
+                and appr.get("pr_number") == pr_number
+                and appr.get("head_sha") == head_sha
+                and sorted(appr.get("changed_paths", [])) == sorted(changed_paths)
+            ):
+                _verify_maintainer_actor(
+                    str(appr.get("approved_by", "")),
+                    str(appr.get("approval_credential", "")),
+                )
+                return ResolvedAssignment(
+                    event_name=event_name,
+                    pr_number=pr_number,
+                    classification="planning",
+                    slice_path=None,
+                    planning_sha=head_sha,
+                    authorization_source=f"planning-approval:{appr['approved_by']}",
+                    contract=None,
+                )
+        raise AssignmentError(
+            f"planning-only PR #{pr_number} lacks protected maintainer approval bound to "
+            f"head {head_sha} and exact changed paths"
+        )
+
+    if classification == "retirement":
+        if len(planning_epics) != 1:
+            raise AssignmentError("retirement PR must remove exactly one closed epic")
+        epic = next(iter(planning_epics))
+        epic_prefix = f"issues/{epic}/"
+        base_epic_files = sorted(p for p in main_files if p.startswith(epic_prefix))
+        if not base_epic_files:
+            raise AssignmentError(f"epic {epic!r} has no files on main to retire")
+        if sorted(deleted_paths) != base_epic_files or sorted(changed_paths) != base_epic_files:
+            raise AssignmentError(
+                f"retirement PR must remove exactly all base files of {epic!r}: "
+                f"expected {base_epic_files}, got {sorted(changed_paths)}"
+            )
+        epic_issue = issue_metadata.get(f"issues/{epic}/epic.md", {})
+        if str(epic_issue.get("state", "")).upper() != "CLOSED":
+            raise AssignmentError(f"cannot retire epic {epic!r}: epic issue is not CLOSED")
+
+        retire_approvals = judge_policy.get("retirement_approvals", [])
+        for appr in retire_approvals:
+            if (
+                appr.get("repository") == repository
+                and appr.get("pr_number") == pr_number
+                and appr.get("epic") == epic
+                and appr.get("head_sha") == head_sha
+            ):
+                _verify_maintainer_actor(
+                    str(appr.get("approved_by", "")),
+                    str(appr.get("approval_credential", "")),
+                )
+                return ResolvedAssignment(
+                    event_name=event_name,
+                    pr_number=pr_number,
+                    classification="retirement",
+                    slice_path=f"issues/{epic}/epic.md",
+                    planning_sha=main_sha,
+                    authorization_source=f"retirement-approval:{appr['approved_by']}",
+                    contract=None,
+                )
+        raise AssignmentError(
+            f"retirement PR #{pr_number} for closed epic {epic!r} lacks protected maintainer approval"
+        )
+
+    # Implementation PR path: check explicit Mia-owned override first, then GitHub-native
+    # approved-to-build authorization on the frozen main slice (J5).
+    requested_slices = extract_closes_slices(commit_messages)
+    if len(requested_slices) > 1:
+        raise AssignmentError(
+            f"PR #{pr_number} references multiple slices via Closes-slice: {requested_slices}"
+        )
+    requested = requested_slices[0] if requested_slices else None
+
+    overrides = judge_policy.get("pr_assignments", [])
+    matched_override = None
+    for ov in overrides:
+        if ov.get("repository") == repository and ov.get("pr_number") == pr_number:
+            _verify_maintainer_actor(
+                str(ov.get("approved_by", "")),
+                str(ov.get("approval_credential", "")),
+            )
+            matched_override = ov
+            break
+
+    if matched_override is not None:
+        slice_path = str(matched_override["slice_path"])
+        planning_sha = str(matched_override.get("planning_sha", main_sha))
+        if requested and requested != slice_path:
+            raise AssignmentError(
+                f"Closes-slice {requested!r} conflicts with protected assignment {slice_path!r}"
+            )
+        auth_source = f"judge-assignment:{matched_override['approved_by']}"
+        supersedes = matched_override.get("supersedes_approval")
+    else:
+        if not requested:
+            raise AssignmentError(
+                f"implementation PR #{pr_number} has no protected assignment and no Closes-slice trailer"
+            )
+        if not SLICE_PATH_RE.match(requested):
+            raise AssignmentError(f"invalid slice path in Closes-slice: {requested!r}")
+        slice_path = requested
+        planning_sha = main_sha
+
+        meta = issue_metadata.get(slice_path)
+        if not meta:
+            raise AssignmentError(f"no GitHub issue metadata found for {slice_path!r}")
+        labels = {str(lbl) for lbl in meta.get("labels", [])}
+        if "approved-to-build" not in labels:
+            raise AssignmentError(
+                f"slice {slice_path!r} is not authorized: missing Mia's 'approved-to-build' label"
+            )
+        label_actor = str(meta.get("approved_by", ""))
+        label_cred = str(meta.get("approval_credential", ""))
+        _verify_maintainer_actor(label_actor, label_cred)
+        auth_source = f"github-label:approved-to-build:{label_actor}"
+        supersedes = None
+
+    if slice_path not in main_files:
+        raise AssignmentError(f"slice {slice_path!r} does not exist on frozen main ({planning_sha})")
+
+    contract = parse_slice_contract(
+        slice_path=slice_path,
+        planning_sha=planning_sha,
+        markdown=main_files[slice_path],
+        supersedes_approval=supersedes,
+    )
+    return ResolvedAssignment(
+        event_name=event_name,
+        pr_number=pr_number,
+        classification="implementation",
+        slice_path=slice_path,
+        planning_sha=planning_sha,
+        authorization_source=auth_source,
+        contract=contract,
+    )
+
+
+def resolve_event_assignments(
+    *,
+    event_name: str,
+    repository: str,
+    constituent_prs: list[dict[str, Any]],
+    main_sha: str,
+    main_files: dict[str, str],
+    issue_metadata: dict[str, dict[str, Any]],
+    judge_policy: dict[str, Any],
+) -> list[ResolvedAssignment]:
+    """Classify and authorize every constituent PR in PR, merge-group, or main-push events."""
+    if not constituent_prs:
+        raise AssignmentError(f"no constituent PRs resolved for {event_name!r} event")
+    results: list[ResolvedAssignment] = []
+    for pr in constituent_prs:
+        results.append(
+            resolve_pr_assignment(
+                event_name=event_name,
+                repository=repository,
+                pr_number=int(pr["pr_number"]),
+                head_sha=str(pr["head_sha"]),
+                changed_paths=list(pr["changed_paths"]),
+                deleted_paths=list(pr.get("deleted_paths", [])),
+                commit_messages=list(pr.get("commit_messages", [])),
+                main_sha=main_sha,
+                main_files=main_files,
+                issue_metadata=issue_metadata,
+                judge_policy=judge_policy,
+            )
+        )
+    return results
