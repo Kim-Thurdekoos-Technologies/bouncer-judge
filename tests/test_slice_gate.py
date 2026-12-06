@@ -1,0 +1,744 @@
+#!/usr/bin/env python3
+"""Unit tests covering every Done-when selector for slices #62, #63, #64, and #65."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "actions" / "slice-gate"))
+
+from assignment import (  # noqa: E402
+    AssignmentError,
+    resolve_event_assignments,
+    resolve_pr_assignment,
+)
+from collector import (  # noqa: E402
+    CollectorError,
+    assert_worker_isolated,
+    build_isolated_worker_env,
+    compute_assignment_digest,
+    run_bounded_command,
+    verify_evidence_bundle,
+)
+from contract_parser import (  # noqa: E402
+    ContractError,
+    apply_amendment,
+    parse_slice_contract,
+)
+from strength import (  # noqa: E402
+    StrengthError,
+    verify_contract_strength,
+    verify_rust_mutation_records,
+)
+
+REPO = "Kim-Thurdekoos-Technologies/bouncer"
+
+VALID_SLICE_MD = """# Judge supplied results against the required measurements
+
+## Outcome
+
+A caller of bouncer-core gets a verdict.
+
+## Done when
+
+- Missing type size holds the verdict even with unrelated passing results.
+  `required_measurements::missing_type_size_holds`
+- An empty report names every missing required measurement.
+  `required_measurements::empty_report_names_all` `required_measurements::unavailable_results_hold`
+
+## Not in this slice
+
+- PDF parsing.
+
+## Read first
+
+- AGENTS.md
+"""
+
+
+class Slice62AssignmentTests(unittest.TestCase):
+    def test_assignment_requires_authorized_slice(self) -> None:
+        """assignment::requires_authorized_slice"""
+        slice_path = "issues/required-measurements/01-check-required-results.md"
+        main_files = {slice_path: VALID_SLICE_MD}
+
+        # Unauthorized: missing approved-to-build label.
+        with self.assertRaises(AssignmentError):
+            resolve_pr_assignment(
+                event_name="pull_request",
+                repository=REPO,
+                pr_number=200,
+                head_sha="head1",
+                changed_paths=["crates/bouncer-core/src/lib.rs"],
+                deleted_paths=[],
+                commit_messages=[f"Implement check\n\nCloses-slice: {slice_path}"],
+                main_sha="main1",
+                main_files=main_files,
+                issue_metadata={slice_path: {"labels": [], "approved_by": "Mia", "approval_credential": "maintainer"}},
+                judge_policy={},
+            )
+
+        # Unauthorized: label claimed by builder credential.
+        with self.assertRaises(AssignmentError):
+            resolve_pr_assignment(
+                event_name="pull_request",
+                repository=REPO,
+                pr_number=200,
+                head_sha="head1",
+                changed_paths=["crates/bouncer-core/src/lib.rs"],
+                deleted_paths=[],
+                commit_messages=[f"Implement check\n\nCloses-slice: {slice_path}"],
+                main_sha="main1",
+                main_files=main_files,
+                issue_metadata={
+                    slice_path: {
+                        "labels": ["approved-to-build"],
+                        "approved_by": "bouncer-builder",
+                        "approval_credential": "builder",
+                    }
+                },
+                judge_policy={},
+            )
+
+        # Authorized by Mia's approved-to-build label.
+        res = resolve_pr_assignment(
+            event_name="pull_request",
+            repository=REPO,
+            pr_number=200,
+            head_sha="head1",
+            changed_paths=["crates/bouncer-core/src/lib.rs"],
+            deleted_paths=[],
+            commit_messages=[f"Implement check\n\nCloses-slice: {slice_path}"],
+            main_sha="main1",
+            main_files=main_files,
+            issue_metadata={
+                slice_path: {
+                    "labels": ["approved-to-build"],
+                    "approved_by": "Mia",
+                    "approval_credential": "maintainer",
+                }
+            },
+            judge_policy={},
+        )
+        self.assertEqual(res.slice_path, slice_path)
+        self.assertEqual(res.planning_sha, "main1")
+
+        # Conflicting Closes-slice against Mia's explicit judge override fails.
+        with self.assertRaises(AssignmentError):
+            resolve_pr_assignment(
+                event_name="pull_request",
+                repository=REPO,
+                pr_number=201,
+                head_sha="head2",
+                changed_paths=["crates/bouncer-core/src/lib.rs"],
+                deleted_paths=[],
+                commit_messages=["Wrong\n\nCloses-slice: issues/other/01-other.md"],
+                main_sha="main1",
+                main_files=main_files,
+                issue_metadata={},
+                judge_policy={
+                    "pr_assignments": [
+                        {
+                            "repository": REPO,
+                            "pr_number": 201,
+                            "slice_path": slice_path,
+                            "planning_sha": "main1",
+                            "approved_by": "Mia",
+                            "approval_credential": "maintainer",
+                        }
+                    ]
+                },
+            )
+
+    def test_assignment_resolves_each_event(self) -> None:
+        """assignment::resolves_each_event"""
+        slice_path = "issues/required-measurements/01-check-required-results.md"
+        main_files = {slice_path: VALID_SLICE_MD}
+        issue_meta = {
+            slice_path: {
+                "labels": ["approved-to-build"],
+                "approved_by": "Mia",
+                "approval_credential": "maintainer",
+            }
+        }
+        policy = {
+            "planning_approvals": [
+                {
+                    "repository": REPO,
+                    "pr_number": 210,
+                    "head_sha": "plan_head",
+                    "changed_paths": ["issues/new-epic/epic.md", "issues/new-epic/01-a.md"],
+                    "approved_by": "Mia",
+                    "approval_credential": "maintainer",
+                }
+            ]
+        }
+
+        # Mixed merge_group with one implementation PR and one verified planning-only PR.
+        mg = resolve_event_assignments(
+            event_name="merge_group",
+            repository=REPO,
+            constituent_prs=[
+                {
+                    "pr_number": 209,
+                    "head_sha": "impl_head",
+                    "changed_paths": ["crates/bouncer-core/src/lib.rs"],
+                    "commit_messages": [f"Done\n\nCloses-slice: {slice_path}"],
+                },
+                {
+                    "pr_number": 210,
+                    "head_sha": "plan_head",
+                    "changed_paths": ["issues/new-epic/epic.md", "issues/new-epic/01-a.md"],
+                    "commit_messages": ["Plan new epic"],
+                },
+            ],
+            main_sha="main1",
+            main_files=main_files,
+            issue_metadata=issue_meta,
+            judge_policy=policy,
+        )
+        self.assertEqual([r.classification for r in mg], ["implementation", "planning"])
+
+        # Push to main resolves constituent PR cleanly too.
+        pushed = resolve_event_assignments(
+            event_name="push",
+            repository=REPO,
+            constituent_prs=[
+                {
+                    "pr_number": 209,
+                    "head_sha": "impl_head",
+                    "changed_paths": ["crates/bouncer-core/src/lib.rs"],
+                    "commit_messages": [f"Done\n\nCloses-slice: {slice_path}"],
+                }
+            ],
+            main_sha="main1",
+            main_files=main_files,
+            issue_metadata=issue_meta,
+            judge_policy=policy,
+        )
+        self.assertEqual(pushed[0].event_name, "push")
+
+    def test_assignment_enforces_scope(self) -> None:
+        """assignment::enforces_scope"""
+        slice_path = "issues/required-measurements/01-check-required-results.md"
+        # Unassigned implementation PR fails.
+        with self.assertRaises(AssignmentError):
+            resolve_pr_assignment(
+                event_name="pull_request",
+                repository=REPO,
+                pr_number=220,
+                head_sha="h1",
+                changed_paths=["crates/bouncer-core/src/lib.rs"],
+                deleted_paths=[],
+                commit_messages=["No trailer"],
+                main_sha="m1",
+                main_files={slice_path: VALID_SLICE_MD},
+                issue_metadata={},
+                judge_policy={},
+            )
+
+        # Mixed planning + implementation PR fails.
+        with self.assertRaises(AssignmentError):
+            resolve_pr_assignment(
+                event_name="pull_request",
+                repository=REPO,
+                pr_number=221,
+                head_sha="h2",
+                changed_paths=[slice_path, "crates/bouncer-core/src/lib.rs"],
+                deleted_paths=[],
+                commit_messages=[f"Mixed\n\nCloses-slice: {slice_path}"],
+                main_sha="m1",
+                main_files={slice_path: VALID_SLICE_MD},
+                issue_metadata={},
+                judge_policy={},
+            )
+
+        # Planning approval for an earlier head is rejected.
+        with self.assertRaises(AssignmentError):
+            resolve_pr_assignment(
+                event_name="pull_request",
+                repository=REPO,
+                pr_number=222,
+                head_sha="new_head",
+                changed_paths=["issues/x/epic.md"],
+                deleted_paths=[],
+                commit_messages=["Plan"],
+                main_sha="m1",
+                main_files={},
+                issue_metadata={},
+                judge_policy={
+                    "planning_approvals": [
+                        {
+                            "repository": REPO,
+                            "pr_number": 222,
+                            "head_sha": "old_head",
+                            "changed_paths": ["issues/x/epic.md"],
+                            "approved_by": "Mia",
+                            "approval_credential": "maintainer",
+                        }
+                    ]
+                },
+            )
+
+    def test_assignment_validates_retirement(self) -> None:
+        """assignment::validates_retirement"""
+        base_files = {
+            "issues/done-epic/epic.md": "# Done",
+            "issues/done-epic/01-a.md": VALID_SLICE_MD,
+        }
+        retire_policy = {
+            "retirement_approvals": [
+                {
+                    "repository": REPO,
+                    "pr_number": 230,
+                    "epic": "done-epic",
+                    "head_sha": "ret_head",
+                    "approved_by": "Mia",
+                    "approval_credential": "maintainer",
+                }
+            ]
+        }
+
+        # Open epic cannot be retired.
+        with self.assertRaises(AssignmentError):
+            resolve_pr_assignment(
+                event_name="pull_request",
+                repository=REPO,
+                pr_number=230,
+                head_sha="ret_head",
+                changed_paths=list(base_files.keys()),
+                deleted_paths=list(base_files.keys()),
+                commit_messages=["Retire"],
+                main_sha="m1",
+                main_files=base_files,
+                issue_metadata={"issues/done-epic/epic.md": {"state": "OPEN"}},
+                judge_policy=retire_policy,
+            )
+
+        # Partial retirement of closed epic fails.
+        with self.assertRaises(AssignmentError):
+            resolve_pr_assignment(
+                event_name="pull_request",
+                repository=REPO,
+                pr_number=230,
+                head_sha="ret_head",
+                changed_paths=["issues/done-epic/01-a.md"],
+                deleted_paths=["issues/done-epic/01-a.md"],
+                commit_messages=["Partial retire"],
+                main_sha="m1",
+                main_files=base_files,
+                issue_metadata={"issues/done-epic/epic.md": {"state": "CLOSED"}},
+                judge_policy=retire_policy,
+            )
+
+        # Full approved retirement of closed epic passes.
+        res = resolve_pr_assignment(
+            event_name="pull_request",
+            repository=REPO,
+            pr_number=230,
+            head_sha="ret_head",
+            changed_paths=list(base_files.keys()),
+            deleted_paths=list(base_files.keys()),
+            commit_messages=["Retire closed epic"],
+            main_sha="m1",
+            main_files=base_files,
+            issue_metadata={"issues/done-epic/epic.md": {"state": "CLOSED"}},
+            judge_policy=retire_policy,
+        )
+        self.assertEqual(res.classification, "retirement")
+
+
+class Slice63ContractParserTests(unittest.TestCase):
+    def test_criterion_reads_exact_sentence(self) -> None:
+        """criterion::reads_exact_sentence"""
+        c = parse_slice_contract(
+            slice_path="issues/required-measurements/01-check-required-results.md",
+            planning_sha="sha123",
+            markdown=VALID_SLICE_MD,
+        )
+        self.assertEqual(len(c.items), 2)
+        self.assertEqual(
+            c.items[0].sentence,
+            "Missing type size holds the verdict even with unrelated passing results.",
+        )
+        self.assertEqual(c.items[0].selectors, ("required_measurements::missing_type_size_holds",))
+        self.assertEqual(
+            c.items[1].selectors,
+            (
+                "required_measurements::empty_report_names_all",
+                "required_measurements::unavailable_results_hold",
+            ),
+        )
+
+    def test_criterion_rejects_unreadable_contract(self) -> None:
+        """criterion::rejects_unreadable_contract"""
+        # Empty Done when.
+        with self.assertRaises(ContractError):
+            parse_slice_contract(
+                slice_path="issues/a/01-a.md",
+                planning_sha="s1",
+                markdown="# Title\n\n## Done when\n\n## Not in this slice\n- None\n",
+            )
+        # Missing selector line.
+        with self.assertRaises(ContractError):
+            parse_slice_contract(
+                slice_path="issues/a/01-a.md",
+                planning_sha="s1",
+                markdown="# Title\n\n## Done when\n\n- Only a sentence with `inline` tick.\n",
+            )
+        # Unrecognized line.
+        with self.assertRaises(ContractError):
+            parse_slice_contract(
+                slice_path="issues/a/01-a.md",
+                planning_sha="s1",
+                markdown="# Title\n\n## Done when\n\nRandom line\n",
+            )
+
+    def test_criterion_tracks_amendment(self) -> None:
+        """criterion::tracks_amendment"""
+        prior = [{"pr_number": 50, "head_sha": "head_v1", "approval_id": "appr_v1"}]
+
+        # Cannot silently overwrite verdict on head_v1.
+        with self.assertRaises(ContractError):
+            apply_amendment(
+                prior_verdicts=prior,
+                pr_number=50,
+                head_sha="head_v1",
+                old_approval_id="appr_v1",
+                new_approval_id="appr_v2",
+                supersedes_approval="appr_v1",
+            )
+
+        # Unlinked amendment missing supersedes fails.
+        with self.assertRaises(ContractError):
+            apply_amendment(
+                prior_verdicts=prior,
+                pr_number=50,
+                head_sha="head_v2",
+                old_approval_id="appr_v1",
+                new_approval_id="appr_v2",
+                supersedes_approval=None,
+            )
+
+        # Linked amendment on a new head applies cleanly and requires fresh check.
+        linked = apply_amendment(
+            prior_verdicts=prior,
+            pr_number=50,
+            head_sha="head_v2",
+            old_approval_id="appr_v1",
+            new_approval_id="appr_v2",
+            supersedes_approval="appr_v1",
+        )
+        self.assertEqual(linked["approval_id"], "appr_v2")
+        self.assertTrue(linked["fresh_check_required"])
+
+
+class Slice64CollectorTests(unittest.TestCase):
+    def test_collector_isolates_worker(self) -> None:
+        """collector::isolates_worker"""
+        dirty_env = {
+            "PATH": "/usr/bin:/bin",
+            "GITHUB_TOKEN": "ghs_secret",
+            "JUDGE_SECRET_SIGNING": "topsecret",
+            "VERDICT_STORE_TOKEN": "nope",
+            "NEGATIVE_CONTROL_KEY": "hidden",
+        }
+        clean_env = build_isolated_worker_env(dirty_env)
+        assert_worker_isolated(clean_env, ["/tmp/candidate-work"])
+        self.assertNotIn("GITHUB_TOKEN", clean_env)
+        self.assertNotIn("JUDGE_SECRET_SIGNING", clean_env)
+
+        with self.assertRaises(CollectorError):
+            assert_worker_isolated(dirty_env, ["/tmp/candidate-work"])
+        with self.assertRaises(CollectorError):
+            assert_worker_isolated(clean_env, ["/srv/verdict-store/out.json"])
+
+    def _valid_bundle(self, contract, tree: str, run_id: str) -> dict:
+        return {
+            "candidate_tree": tree,
+            "assignment_digest": compute_assignment_digest(contract),
+            "run_id": run_id,
+            "trusted_collector_signature": "collector-hmac-v1",
+            "items": {
+                "1": {
+                    "selectors": {
+                        "required_measurements::missing_type_size_holds": {
+                            "executed_tests": ["required_measurements::missing_type_size_holds"],
+                            "skipped": False,
+                            "status": "passed",
+                            "stdout": "PASS",
+                            "stderr": "",
+                            "stdout_truncated": False,
+                            "stderr_truncated": False,
+                        }
+                    }
+                },
+                "2": {
+                    "selectors": {
+                        "required_measurements::empty_report_names_all": {
+                            "executed_tests": ["required_measurements::empty_report_names_all"],
+                            "skipped": False,
+                            "status": "passed",
+                            "stdout": "PASS",
+                            "stderr": "",
+                            "stdout_truncated": False,
+                            "stderr_truncated": False,
+                        },
+                        "required_measurements::unavailable_results_hold": {
+                            "executed_tests": ["required_measurements::unavailable_results_hold"],
+                            "skipped": False,
+                            "status": "passed",
+                            "stdout": "PASS",
+                            "stderr": "",
+                            "stdout_truncated": False,
+                            "stderr_truncated": False,
+                        },
+                    }
+                },
+            },
+        }
+
+    def test_collector_requires_all_tests(self) -> None:
+        """collector::requires_all_tests"""
+        contract = parse_slice_contract(
+            slice_path="issues/required-measurements/01-check-required-results.md",
+            planning_sha="p1",
+            markdown=VALID_SLICE_MD,
+        )
+        bundle = self._valid_bundle(contract, "tree1", "run1")
+        verified = verify_evidence_bundle(
+            contract=contract, expected_tree="tree1", expected_run_id="run1", bundle=bundle
+        )
+        self.assertEqual(verified["status"], "verified")
+
+        # Skipped test fails.
+        skipped = self._valid_bundle(contract, "tree1", "run1")
+        skipped["items"]["1"]["selectors"]["required_measurements::missing_type_size_holds"]["skipped"] = True
+        with self.assertRaises(CollectorError):
+            verify_evidence_bundle(
+                contract=contract, expected_tree="tree1", expected_run_id="run1", bundle=skipped
+            )
+
+        # Missing test fails.
+        missing = self._valid_bundle(contract, "tree1", "run1")
+        del missing["items"]["2"]["selectors"]["required_measurements::unavailable_results_hold"]
+        with self.assertRaises(CollectorError):
+            verify_evidence_bundle(
+                contract=contract, expected_tree="tree1", expected_run_id="run1", bundle=missing
+            )
+
+        # Ambiguous match (2 tests executed for 1 selector) fails.
+        ambig = self._valid_bundle(contract, "tree1", "run1")
+        ambig["items"]["1"]["selectors"]["required_measurements::missing_type_size_holds"][
+            "executed_tests"
+        ] = ["required_measurements::missing_type_size_holds", "other::test"]
+        with self.assertRaises(CollectorError):
+            verify_evidence_bundle(
+                contract=contract, expected_tree="tree1", expected_run_id="run1", bundle=ambig
+            )
+
+    def test_collector_checks_provenance(self) -> None:
+        """collector::checks_provenance"""
+        contract = parse_slice_contract(
+            slice_path="issues/required-measurements/01-check-required-results.md",
+            planning_sha="p1",
+            markdown=VALID_SLICE_MD,
+        )
+        # Wrong tree fails.
+        with self.assertRaises(CollectorError):
+            verify_evidence_bundle(
+                contract=contract,
+                expected_tree="tree_expected",
+                expected_run_id="run1",
+                bundle=self._valid_bundle(contract, "tree_other", "run1"),
+            )
+        # Wrong run fails.
+        with self.assertRaises(CollectorError):
+            verify_evidence_bundle(
+                contract=contract,
+                expected_tree="tree1",
+                expected_run_id="run_expected",
+                bundle=self._valid_bundle(contract, "tree1", "run_other"),
+            )
+        # Wrong assignment digest fails.
+        bad_assign = self._valid_bundle(contract, "tree1", "run1")
+        bad_assign["assignment_digest"] = "0" * 64
+        with self.assertRaises(CollectorError):
+            verify_evidence_bundle(
+                contract=contract, expected_tree="tree1", expected_run_id="run1", bundle=bad_assign
+            )
+
+    def test_collector_rejects_oversized_evidence(self) -> None:
+        """collector::rejects_oversized_evidence"""
+        contract = parse_slice_contract(
+            slice_path="issues/required-measurements/01-check-required-results.md",
+            planning_sha="p1",
+            markdown=VALID_SLICE_MD,
+        )
+        # Live bounded command captures truncation flag.
+        cap = run_bounded_command(
+            [sys.executable, "-c", "print('A' * 500)"],
+            cwd=str(REPO_ROOT),
+            env=build_isolated_worker_env({"PATH": "/usr/bin:/bin"}),
+            max_stream_bytes=64,
+        )
+        self.assertTrue(cap.stdout_truncated)
+
+        oversized = self._valid_bundle(contract, "tree1", "run1")
+        oversized["items"]["1"]["selectors"]["required_measurements::missing_type_size_holds"][
+            "stdout_truncated"
+        ] = True
+        with self.assertRaises(CollectorError):
+            verify_evidence_bundle(
+                contract=contract, expected_tree="tree1", expected_run_id="run1", bundle=oversized
+            )
+
+
+class Slice65StrengthTests(unittest.TestCase):
+    def test_strength_requires_named_assertion(self) -> None:
+        """strength::requires_named_assertion"""
+        res = verify_rust_mutation_records(
+            selector="required_measurements::missing_type_size_holds",
+            mutant_records=[
+                {
+                    "outcome": "CaughtMutant",
+                    "failed_tests": ["required_measurements::missing_type_size_holds"],
+                    "assertion_reached": True,
+                }
+            ],
+        )
+        self.assertEqual(res["caught_mutants"], 1)
+
+        with self.assertRaises(StrengthError):
+            verify_rust_mutation_records(
+                selector="required_measurements::missing_type_size_holds",
+                mutant_records=[{"outcome": "MissedMutant", "failed_tests": []}],
+            )
+
+    def test_strength_rejects_other_failures(self) -> None:
+        """strength::rejects_other_failures"""
+        bad_records = [
+            {"outcome": "Unviable", "failed_tests": []},
+            {"outcome": "Timeout", "failed_tests": []},
+            {
+                "outcome": "CaughtMutant",
+                "failed_tests": ["some_other_test"],
+                "assertion_reached": True,
+            },
+            {
+                "outcome": "CaughtMutant",
+                "failed_tests": ["required_measurements::missing_type_size_holds"],
+                "assertion_reached": False,
+            },
+        ]
+        with self.assertRaises(StrengthError):
+            verify_rust_mutation_records(
+                selector="required_measurements::missing_type_size_holds",
+                mutant_records=bad_records,
+            )
+
+    def test_strength_requires_supported_control(self) -> None:
+        """strength::requires_supported_control"""
+        script_slice = """# Check issue form
+
+## Outcome
+
+Validator rejects broken documents.
+
+## Done when
+
+- Removing a required heading fails the issue validator.
+  `scripts/issue-check.sh`
+
+## Not in this slice
+
+- Other scripts.
+
+## Read first
+
+- AGENTS.md
+"""
+        contract = parse_slice_contract(
+            slice_path="issues/demo/01-check.md",
+            planning_sha="p1",
+            markdown=script_slice,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cand = Path(tmp) / "cand"
+            (cand / "scripts").mkdir(parents=True)
+            (cand / "issues" / "demo").mkdir(parents=True)
+            (cand / "issues" / "demo" / "01-check.md").write_text(script_slice, encoding="utf-8")
+
+            # Real script that checks for "## Done when" heading.
+            checker = cand / "scripts" / "issue-check.sh"
+            checker.write_text(
+                "#!/usr/bin/env bash\n"
+                "grep -q '^## Done when$' issues/demo/01-check.md || { echo 'missing ## Done when'; exit 1; }\n",
+                encoding="utf-8",
+            )
+            checker.chmod(0o755)
+
+            controls_file = Path(tmp) / "controls.json"
+            controls_file.write_text(
+                json.dumps(
+                    {
+                        "controls_version": "v1",
+                        "controls": {
+                            "scripts/issue-check.sh": {
+                                "operation": "remove_heading",
+                                "target_file": "issues/demo/01-check.md",
+                                "heading": "## Done when",
+                                "command": ["bash", "scripts/issue-check.sh"],
+                                "expected_failed_assertion": "missing ## Done when",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Matching behavioral negative control passes (and leaves candidate intact!).
+            out = verify_contract_strength(
+                contract=contract,
+                rust_mutations_by_selector={},
+                controls_path=controls_file,
+                pinned_controls_version="v1",
+                candidate_dir=cand,
+            )
+            self.assertEqual(out[0]["matched_assertion"], "missing ## Done when")
+            self.assertIn("## Done when", (cand / "issues" / "demo" / "01-check.md").read_text())
+
+            # Generic nonzero exit without expected assertion fails.
+            checker.write_text("#!/usr/bin/env bash\necho 'unrelated error'; exit 1\n", encoding="utf-8")
+            with self.assertRaises(StrengthError):
+                verify_contract_strength(
+                    contract=contract,
+                    rust_mutations_by_selector={},
+                    controls_path=controls_file,
+                    pinned_controls_version="v1",
+                    candidate_dir=cand,
+                )
+
+            # Unsupported selector (absent from pinned controls) stays incomplete.
+            controls_file.write_text(
+                json.dumps({"controls_version": "v1", "controls": {}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(StrengthError):
+                verify_contract_strength(
+                    contract=contract,
+                    rust_mutations_by_selector={},
+                    controls_path=controls_file,
+                    pinned_controls_version="v1",
+                    candidate_dir=cand,
+                )
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

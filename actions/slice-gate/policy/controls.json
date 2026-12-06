@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "controls_version": "2026-12-06-v1",
+  "controls": {
+    "scripts/issue-check.sh": {
+      "operation": "remove_heading",
+      "target_file": "issues/required-measurements/01-check-required-results.md",
+      "heading": "## Done when",
+      "command": ["bash", "scripts/issue-check.sh"],
+      "expected_failed_assertion": "the heading \"## Done when\" is missing"
+    }
+  }
+}
