@@ -25,7 +25,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: The check files must be the judge's copies
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@4678bdf0e24ead9e3fdd7f74801cf5193f421060
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@4621d89e8b3bc6793be0e3144a45508a5ffe8775
       - name: Install the toolchain named in rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
