@@ -89,7 +89,7 @@ jobs:
         run: cargo fetch --locked
       - name: Collect isolated slice test evidence
         id: collect
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-worker@4ae0f2e96cbfac0d9bfb8e370e8ec2b237c54d89
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-worker@f5427c2e084879829511c9cbc655712a43794076
         with:
           base-sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           run-id: ${{ github.run_id }}
@@ -120,7 +120,7 @@ jobs:
           name: slice-worker-evidence
           path: ${{ runner.temp }}/slice-worker-in
       - name: Verify slice provenance, authorization, and strength
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-verdict@4ae0f2e96cbfac0d9bfb8e370e8ec2b237c54d89
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-verdict@4e043f29dd9bdc05c85ec6e271de35f4a8b2623d
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
