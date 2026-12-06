@@ -24,13 +24,15 @@ check the candidate checkout on GitHub-hosted ARM64 Linux runners with read-only
 
 ## Verify locally
 
-From the judge checkout, run the shell syntax checks and compare the protected copies with themselves.
+From the judge checkout, check shell syntax, compare the protected copies with themselves, and
+run the judge test suite.
 
 ```sh
-for script in actions/judge/compare.sh actions/judge/files/scripts/*.sh; do
+for script in actions/judge/compare.sh actions/judge/files/scripts/*.sh tests/*.sh; do
   bash -n "$script" || exit 1
 done
 (cd actions/judge/files && ../compare.sh)
+bash tests/compare.sh
 ```
 
 The CI command below executes code from the Bouncer checkout. Use it for your own trusted
@@ -57,15 +59,15 @@ workflow pin require the authorized maintainer credential.
    caller to the judge commit containing the updated workflow. Check all three judge jobs
    on the Bouncer PR. Mia merges the PRs.
 
-A README-only change needs only a judge PR. Judge `main` requires a PR and signed commits.
-The reusable workflow runs in Bouncer. There is no required CI check on judge `main`.
-[Example judge rollout](https://github.com/Kim-Thurdekoos-Technologies/bouncer-judge/pull/4) · [Companion Bouncer PR](https://github.com/Kim-Thurdekoos-Technologies/bouncer/pull/33)
+A README-only or test-only change needs only a judge PR. Judge `main` requires a PR, signed
+commits, and the `self-check` workflow passing. The reusable workflow runs in Bouncer.
+[Self-check workflow](.github/workflows/self-check.yml) · [Example judge rollout](https://github.com/Kim-Thurdekoos-Technologies/bouncer-judge/pull/4) · [Companion Bouncer PR](https://github.com/Kim-Thurdekoos-Technologies/bouncer/pull/33)
 
 ## Scope of the verdict
 
 The pinned CI script runs Bouncer's tests, including tests of the red/green helper and issue
 tooling. The comparator protects the files it enumerates. Some invoked scripts, including the
 issue validator and its tests, still come from the candidate checkout. The required verdict
-does not yet detect every weakened test or require a new test to fail against old code.
-Per-criterion model judgments, private receipts and cost reporting are planned work.
-[Judge coverage backlog](https://github.com/Kim-Thurdekoos-Technologies/bouncer/issues/34) · [Slice judgment epic](https://github.com/Kim-Thurdekoos-Technologies/bouncer/issues/60) · [Cost reporting proposal](https://github.com/Kim-Thurdekoos-Technologies/bouncer/pull/78)
+does not yet detect every weakened test or bind a PR to its approved slice criteria.
+No AI model blocks merges; planned judge checks are strictly deterministic.
+[Judge coverage backlog](https://github.com/Kim-Thurdekoos-Technologies/bouncer/issues/34) · [Deterministic slice contract](https://github.com/Kim-Thurdekoos-Technologies/bouncer/blob/main/docs/done-when-contract.md) · [Slice judgment epic](https://github.com/Kim-Thurdekoos-Technologies/bouncer/issues/60)
