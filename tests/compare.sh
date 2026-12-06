@@ -74,8 +74,17 @@ print_stderr = "warn"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 overflow-checks = true
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
 EOF
 
   for crate in bouncer-core bouncer-cli; do
@@ -200,10 +209,10 @@ d=$(make_bouncer_fixture root-patch)
 printf '\n[patch.crates-io]\nclap = { path = "crates/bouncer-core" }\n' >> "$d/Cargo.toml"
 run_case "[patch.crates-io] in Cargo.toml fails" 1 "forbidden top-level tables: patch" "$d"
 
-# 17. Disabling overflow-checks in nested [profile.dev.package."*"] fails.
+# 17. Weakening [profile] (e.g. debug-assertions = false or overflow-checks = false) fails.
 d=$(make_bouncer_fixture nested-overflow)
-printf '\n[profile.dev.package."*"]\noverflow-checks = false\n' >> "$d/Cargo.toml"
-run_case "nested profile overflow-checks = false fails" 1 "overflow-checks may never be disabled" "$d"
+printf '\n[profile.test]\ndebug-assertions = false\n' >> "$d/Cargo.toml"
+run_case "weakened [profile.test] debug-assertions = false fails" 1 "[profile] section does not match judge policy" "$d"
 
 # 18. Non-member Cargo.toml outside crates/* fails.
 d=$(make_bouncer_fixture hidden-crate)
@@ -264,4 +273,20 @@ d=$(make_bouncer_fixture disable-test-harness)
 printf '\n[[test]]\nname = "fake"\nharness = false\n' >> "$d/crates/bouncer-core/Cargo.toml"
 run_case "member crate [[test]] harness = false fails" 1 "[[test]][0].harness = false is not allowed" "$d"
 
-echo "compare tests: PASS (30/30)"
+d=$(make_bouncer_fixture disable-lib-harness)
+printf '\n[lib]\nharness = false\n' >> "$d/crates/bouncer-core/Cargo.toml"
+run_case "member crate [lib] harness = false fails" 1 "[lib].harness = false is not allowed" "$d"
+
+d=$(make_bouncer_fixture req-features)
+printf '\n[[test]]\nname = "gated"\nrequired-features = ["off"]\n' >> "$d/crates/bouncer-core/Cargo.toml"
+run_case "member crate required-features fails" 1 "required-features is not allowed" "$d"
+
+d=$(make_bouncer_fixture bad-crate-type)
+printf '\n[lib]\ncrate-type = ["cdylib"]\n' >> "$d/crates/bouncer-core/Cargo.toml"
+run_case "member crate non-rlib crate-type fails" 1 "must include 'lib' or 'rlib'" "$d"
+
+d=$(make_bouncer_fixture shadow-ignore)
+printf '*\n' > "$d/.ignore"
+run_case "shadow .ignore file fails" 1 "judge: UNKNOWN    .ignore" "$d"
+
+echo "compare tests: PASS (34/34)"

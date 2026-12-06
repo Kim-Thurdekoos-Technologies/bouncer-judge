@@ -15,12 +15,12 @@ from typing import Any
 SKIP_DIRS = frozenset({".git", "target", ".bouncer-dev", ".claude"})
 ALLOWED_ROOT_TABLES = frozenset({"workspace", "profile"})
 FORBIDDEN_ANYWHERE_NAMES = frozenset(
-    {".clippy.toml", ".rustfmt.toml", "typos.toml", ".typos.toml", "rust-toolchain"}
+    {".clippy.toml", ".rustfmt.toml", "typos.toml", ".typos.toml", ".ignore", "rust-toolchain"}
 )
 ROOT_ONLY_CONFIG_NAMES = frozenset({"clippy.toml", "rustfmt.toml"})
-FORBIDDEN_EXACT_PATHS = frozenset({"CODEOWNERS", "docs/CODEOWNERS"})
 FORBIDDEN_PACKAGE_FALSE_KEYS = ("autotests", "autolib", "autobins")
 FORBIDDEN_TARGET_FALSE_KEYS = ("test", "doctest", "harness")
+PROTECTED_ANCESTOR_DIRS = (".github", ".github/workflows", ".cargo", ".config", "scripts", "scripts/tests", "crates")
 
 
 def fail(msg: str) -> None:
@@ -38,20 +38,6 @@ def _walk_repo_files() -> list[Path]:
                 rel = rel[2:]
             found.append(Path(rel))
     return found
-
-
-def _check_profile_overflow_checks(node: Any, path: str) -> bool:
-    ok = True
-    if isinstance(node, dict):
-        for key, val in node.items():
-            sub = f"{path}.{key}"
-            if key == "overflow-checks" and val is not True:
-                fail(f"DIFFERENT  Cargo.toml  ({sub} is {val!r}, overflow-checks may never be disabled)")
-                ok = False
-            elif isinstance(val, dict):
-                if not _check_profile_overflow_checks(val, sub):
-                    ok = False
-    return ok
 
 
 def _check_dep_table_paths(
@@ -87,10 +73,10 @@ def _check_dep_table_paths(
 
 def check_shadow_configs() -> bool:
     ok = True
-    for rel in sorted(FORBIDDEN_EXACT_PATHS):
-        p = Path(rel)
-        if p.exists() or p.is_symlink():
-            fail(f"UNKNOWN    {rel}  (shadow config file is not allowed)")
+    for anc in PROTECTED_ANCESTOR_DIRS:
+        p = Path(anc)
+        if p.is_symlink():
+            fail(f"SYMLINK    {anc}  (protected ancestor directory may not be a symbolic link)")
             ok = False
 
     for rel_file in _walk_repo_files():
@@ -102,9 +88,29 @@ def check_shadow_configs() -> bool:
         elif name in ROOT_ONLY_CONFIG_NAMES and rel_str != name:
             fail(f"UNKNOWN    {rel_str}  (non-root shadow config file is not allowed)")
             ok = False
+        elif name == "CODEOWNERS" and rel_str != ".github/CODEOWNERS":
+            fail(f"UNKNOWN    {rel_str}  (shadow CODEOWNERS file outside .github/CODEOWNERS is not allowed)")
+            ok = False
 
     if ok:
         print("judge: same       shadow-config check (none present)")
+    return ok
+
+
+def _check_target_table(entry: dict[str, Any], *, manifest: Path, label: str, is_lib: bool) -> bool:
+    ok = True
+    for flag in FORBIDDEN_TARGET_FALSE_KEYS:
+        if flag in entry and entry[flag] is False:
+            fail(f"DIFFERENT  {manifest}  ({label}.{flag} = false is not allowed)")
+            ok = False
+    if "required-features" in entry:
+        fail(f"DIFFERENT  {manifest}  ({label}.required-features is not allowed without exemption)")
+        ok = False
+    if is_lib and "crate-type" in entry:
+        ctypes = entry["crate-type"]
+        if not isinstance(ctypes, list) or not ({"lib", "rlib"} & set(ctypes)):
+            fail(f"DIFFERENT  {manifest}  ([lib].crate-type must include 'lib' or 'rlib')")
+            ok = False
     return ok
 
 
@@ -165,20 +171,10 @@ def check_cargo_policy(judge_dir: Path) -> bool:
         fail("DIFFERENT  Cargo.toml  ([workspace.lints] does not match judge policy)")
         ok = False
 
-    profile_table = root_data.get("profile", {})
-    profile_release = profile_table.get("release") if isinstance(profile_table, dict) else None
-    if not isinstance(profile_release, dict):
-        fail("DIFFERENT  Cargo.toml  (missing [profile.release] table)")
+    # Exact-lock the entire [profile] section (prevents overflow-checks/debug-assertions weakening).
+    if root_data.get("profile") != policy["profile"]:
+        fail("DIFFERENT  Cargo.toml  ([profile] section does not match judge policy)")
         ok = False
-    else:
-        for key, want in policy["profile_release"].items():
-            got = profile_release.get(key)
-            if got != want:
-                fail(f"DIFFERENT  Cargo.toml  ([profile.release].{key} is {got!r}, expected {want!r})")
-                ok = False
-    if isinstance(profile_table, dict):
-        if not _check_profile_overflow_checks(profile_table, "profile"):
-            ok = False
 
     crates_dir = Path("crates")
     if crates_dir.is_symlink() or not crates_dir.is_dir():
@@ -209,7 +205,7 @@ def check_cargo_policy(judge_dir: Path) -> bool:
         ok = False
 
     if ok:
-        print("judge: same       Cargo.toml (virtual root, workspace lints, package & profile policy)")
+        print("judge: same       Cargo.toml (virtual root, workspace lints, package & exact profile policy)")
 
     for manifest in crate_manifests:
         if manifest.is_symlink() or manifest.parent.is_symlink():
@@ -242,21 +238,17 @@ def check_cargo_policy(judge_dir: Path) -> bool:
                     crate_ok = False
         lib_tbl = crate_data.get("lib")
         if isinstance(lib_tbl, dict):
-            for flag in FORBIDDEN_TARGET_FALSE_KEYS:
-                if flag in lib_tbl and lib_tbl[flag] is False:
-                    fail(f"DIFFERENT  {manifest}  ([lib].{flag} = false is not allowed)")
-                    crate_ok = False
-        for array_tbl in ("bin", "test"):
+            if not _check_target_table(lib_tbl, manifest=manifest, label="[lib]", is_lib=True):
+                crate_ok = False
+        for array_tbl in ("bin", "test", "bench", "example"):
             entries = crate_data.get(array_tbl)
             if isinstance(entries, list):
                 for idx, entry in enumerate(entries):
                     if isinstance(entry, dict):
-                        for flag in FORBIDDEN_TARGET_FALSE_KEYS:
-                            if flag in entry and entry[flag] is False:
-                                fail(
-                                    f"DIFFERENT  {manifest}  ([[{array_tbl}]][{idx}].{flag} = false is not allowed)"
-                                )
-                                crate_ok = False
+                        if not _check_target_table(
+                            entry, manifest=manifest, label=f"[[{array_tbl}]][{idx}]", is_lib=False
+                        ):
+                            crate_ok = False
         for forbidden_tbl in ("profile", "patch", "replace"):
             if forbidden_tbl in crate_data:
                 fail(f"DIFFERENT  {manifest}  (member crate must not declare [{forbidden_tbl}])")

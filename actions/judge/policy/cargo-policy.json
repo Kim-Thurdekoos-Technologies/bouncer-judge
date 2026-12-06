@@ -35,7 +35,20 @@
       "missing_errors_doc": "allow"
     }
   },
-  "profile_release": {
-    "overflow-checks": true
+  "profile": {
+    "dev": {
+      "debug": "line-tables-only",
+      "package": {
+        "*": {
+          "debug": false
+        }
+      }
+    },
+    "release": {
+      "overflow-checks": true,
+      "lto": "thin",
+      "codegen-units": 1,
+      "strip": "debuginfo"
+    }
   }
 }
