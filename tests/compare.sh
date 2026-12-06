@@ -232,10 +232,36 @@ run_case "root shadow .clippy.toml fails" 1 "judge: UNKNOWN    .clippy.toml" "$d
 
 d=$(make_bouncer_fixture crate-shadow-clippy)
 printf 'cognitive-complexity-threshold = 999\n' > "$d/crates/bouncer-core/clippy.toml"
-run_case "per-crate shadow clippy.toml fails" 1 "per-crate shadow config is not allowed" "$d"
+run_case "per-crate shadow clippy.toml fails" 1 "non-root shadow config file is not allowed" "$d"
+
+d=$(make_bouncer_fixture nested-shadow-rustfmt)
+mkdir -p "$d/crates/bouncer-core/src"
+printf 'disable_all_formatting = true\n' > "$d/crates/bouncer-core/src/rustfmt.toml"
+run_case "nested shadow rustfmt.toml fails" 1 "non-root shadow config file is not allowed" "$d"
+
+d=$(make_bouncer_fixture crate-dot-clippy)
+printf 'cognitive-complexity-threshold = 999\n' > "$d/crates/bouncer-core/.clippy.toml"
+run_case "per-crate hidden .clippy.toml fails" 1 "shadow config file is not allowed" "$d"
 
 d=$(make_bouncer_fixture shadow-codeowners)
 printf '* @athurdekoos-bot\n' > "$d/CODEOWNERS"
 run_case "root shadow CODEOWNERS fails" 1 "judge: UNKNOWN    CODEOWNERS" "$d"
 
-echo "compare tests: PASS (25/25)"
+# 22. Member crate disabling tests, doctests, or autotests fails.
+d=$(make_bouncer_fixture disable-doctest)
+printf '\n[lib]\ndoctest = false\n' >> "$d/crates/bouncer-core/Cargo.toml"
+run_case "member crate [lib] doctest = false fails" 1 "[lib].doctest = false is not allowed" "$d"
+
+d=$(make_bouncer_fixture disable-autotests)
+python3 - "$d/crates/bouncer-core/Cargo.toml" <<'PY'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text().replace('publish.workspace = true', 'publish.workspace = true\nautotests = false'))
+PY
+run_case "member crate autotests = false fails" 1 "package.autotests = false is not allowed" "$d"
+
+d=$(make_bouncer_fixture disable-test-harness)
+printf '\n[[test]]\nname = "fake"\nharness = false\n' >> "$d/crates/bouncer-core/Cargo.toml"
+run_case "member crate [[test]] harness = false fails" 1 "[[test]][0].harness = false is not allowed" "$d"
+
+echo "compare tests: PASS (30/30)"

@@ -14,18 +14,13 @@ from typing import Any
 
 SKIP_DIRS = frozenset({".git", "target", ".bouncer-dev", ".claude"})
 ALLOWED_ROOT_TABLES = frozenset({"workspace", "profile"})
-FORBIDDEN_SHADOW_FILES = (
-    "CODEOWNERS",
-    "docs/CODEOWNERS",
-    ".clippy.toml",
-    ".rustfmt.toml",
-    "typos.toml",
-    ".typos.toml",
-    "rust-toolchain",
+FORBIDDEN_ANYWHERE_NAMES = frozenset(
+    {".clippy.toml", ".rustfmt.toml", "typos.toml", ".typos.toml", "rust-toolchain"}
 )
-FORBIDDEN_CRATE_SHADOW_NAMES = frozenset(
-    {"clippy.toml", ".clippy.toml", "rustfmt.toml", ".rustfmt.toml"}
-)
+ROOT_ONLY_CONFIG_NAMES = frozenset({"clippy.toml", "rustfmt.toml"})
+FORBIDDEN_EXACT_PATHS = frozenset({"CODEOWNERS", "docs/CODEOWNERS"})
+FORBIDDEN_PACKAGE_FALSE_KEYS = ("autotests", "autolib", "autobins")
+FORBIDDEN_TARGET_FALSE_KEYS = ("test", "doctest", "harness")
 
 
 def fail(msg: str) -> None:
@@ -38,8 +33,10 @@ def _walk_repo_files() -> list[Path]:
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
         root_path = Path(root)
         for name in sorted(files):
-            rel = (root_path / name)
-            found.append(Path(rel.as_posix().lstrip("./")))
+            rel = (root_path / name).as_posix()
+            if rel.startswith("./"):
+                rel = rel[2:]
+            found.append(Path(rel))
     return found
 
 
@@ -90,21 +87,21 @@ def _check_dep_table_paths(
 
 def check_shadow_configs() -> bool:
     ok = True
-    for rel in FORBIDDEN_SHADOW_FILES:
+    for rel in sorted(FORBIDDEN_EXACT_PATHS):
         p = Path(rel)
         if p.exists() or p.is_symlink():
             fail(f"UNKNOWN    {rel}  (shadow config file is not allowed)")
             ok = False
 
-    crates_dir = Path("crates")
-    if crates_dir.is_dir() and not crates_dir.is_symlink():
-        for entry in sorted(crates_dir.iterdir()):
-            if entry.is_dir() and not entry.is_symlink():
-                for bad_name in sorted(FORBIDDEN_CRATE_SHADOW_NAMES):
-                    cand = entry / bad_name
-                    if cand.exists() or cand.is_symlink():
-                        fail(f"UNKNOWN    {cand.as_posix()}  (per-crate shadow config is not allowed)")
-                        ok = False
+    for rel_file in _walk_repo_files():
+        rel_str = rel_file.as_posix()
+        name = rel_file.name
+        if name in FORBIDDEN_ANYWHERE_NAMES:
+            fail(f"UNKNOWN    {rel_str}  (shadow config file is not allowed)")
+            ok = False
+        elif name in ROOT_ONLY_CONFIG_NAMES and rel_str != name:
+            fail(f"UNKNOWN    {rel_str}  (non-root shadow config file is not allowed)")
+            ok = False
 
     if ok:
         print("judge: same       shadow-config check (none present)")
@@ -239,6 +236,27 @@ def check_cargo_policy(judge_dir: Path) -> bool:
                 if pkg.get(field) != {"workspace": True}:
                     fail(f"DIFFERENT  {manifest}  (package.{field} must inherit workspace = true)")
                     crate_ok = False
+            for flag in FORBIDDEN_PACKAGE_FALSE_KEYS:
+                if flag in pkg and pkg[flag] is False:
+                    fail(f"DIFFERENT  {manifest}  (package.{flag} = false is not allowed)")
+                    crate_ok = False
+        lib_tbl = crate_data.get("lib")
+        if isinstance(lib_tbl, dict):
+            for flag in FORBIDDEN_TARGET_FALSE_KEYS:
+                if flag in lib_tbl and lib_tbl[flag] is False:
+                    fail(f"DIFFERENT  {manifest}  ([lib].{flag} = false is not allowed)")
+                    crate_ok = False
+        for array_tbl in ("bin", "test"):
+            entries = crate_data.get(array_tbl)
+            if isinstance(entries, list):
+                for idx, entry in enumerate(entries):
+                    if isinstance(entry, dict):
+                        for flag in FORBIDDEN_TARGET_FALSE_KEYS:
+                            if flag in entry and entry[flag] is False:
+                                fail(
+                                    f"DIFFERENT  {manifest}  ([[{array_tbl}]][{idx}].{flag} = false is not allowed)"
+                                )
+                                crate_ok = False
         for forbidden_tbl in ("profile", "patch", "replace"):
             if forbidden_tbl in crate_data:
                 fail(f"DIFFERENT  {manifest}  (member crate must not declare [{forbidden_tbl}])")
