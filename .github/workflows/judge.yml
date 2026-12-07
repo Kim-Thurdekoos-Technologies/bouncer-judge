@@ -26,7 +26,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: The check files must be the judge's copies
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@4702aed958c1d72b1af35ebfba486361bcb9b509
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@3342eb63e13c10d84b45f01247e8bd95de46f3bf
       - name: Install the toolchain named in rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -36,12 +36,13 @@ jobs:
       - name: Download every dependency named in Cargo.lock
         run: cargo fetch --locked
       - name: Enforce mixed-PR, epic-completeness, and deleted/ignored test guards
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@4702aed958c1d72b1af35ebfba486361bcb9b509
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@3342eb63e13c10d84b45f01247e8bd95de46f3bf
         with:
           event-name: ${{ github.event_name }}
           repository: ${{ github.repository }}
           base-sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           pr-number: ${{ github.event.pull_request.number }}
+          pr-head-sha: ${{ github.event.pull_request.head.sha }}
       # --force: a result file inside the change is never taken as a pass.
       - name: Run the checks
         run: scripts/ci.sh --force
@@ -90,9 +91,10 @@ jobs:
         run: cargo fetch --locked
       - name: Collect isolated slice test evidence
         id: collect
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-worker@4702aed958c1d72b1af35ebfba486361bcb9b509
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-worker@3342eb63e13c10d84b45f01247e8bd95de46f3bf
         with:
           base-sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          pr-head-sha: ${{ github.event.pull_request.head.sha }}
           run-id: ${{ github.run_id }}
           run-attempt: ${{ github.run_attempt }}
           output-dir: ${{ runner.temp }}/slice-worker-out
@@ -121,7 +123,7 @@ jobs:
           name: slice-worker-evidence
           path: ${{ runner.temp }}/slice-worker-in
       - name: Verify slice provenance, authorization, and strength
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-verdict@4702aed958c1d72b1af35ebfba486361bcb9b509
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-verdict@3342eb63e13c10d84b45f01247e8bd95de46f3bf
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
