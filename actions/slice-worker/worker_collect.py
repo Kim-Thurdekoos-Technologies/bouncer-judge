@@ -529,11 +529,51 @@ def _discover_selectors_from_main(repo: Path, main_ref: str, slice_path: str) ->
     return selectors
 
 
+def resolve_effective_base(repo: Path, base_sha: str, pr_head_sha: str) -> tuple[str, str]:
+    """On pull_request synthetic merge commits, resolve (HEAD^1, HEAD^2); else (base_sha, HEAD)."""
+    if not base_sha or re.fullmatch(r"0+", base_sha) or not pr_head_sha:
+        return base_sha, "HEAD"
+    p1_proc = subprocess.run(
+        ["git", "rev-parse", "--verify", "HEAD^1^{commit}"],
+        cwd=str(repo),
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    p2_proc = subprocess.run(
+        ["git", "rev-parse", "--verify", "HEAD^2^{commit}"],
+        cwd=str(repo),
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    p3_proc = subprocess.run(
+        ["git", "rev-parse", "--verify", "HEAD^3^{commit}"],
+        cwd=str(repo),
+        check=False,
+        capture_output=True,
+    )
+    if p1_proc.returncode != 0 or p2_proc.returncode != 0 or p3_proc.returncode == 0:
+        return base_sha, "HEAD"
+    p1 = p1_proc.stdout.strip()
+    p2 = p2_proc.stdout.strip()
+    if p2 != pr_head_sha:
+        return base_sha, "HEAD"
+    anc = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", base_sha, p1],
+        cwd=str(repo),
+        check=False,
+        capture_output=True,
+    )
+    return (p1, p2) if anc.returncode == 0 else (base_sha, "HEAD")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate-dir", default=".")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--base-sha", default="")
+    parser.add_argument("--pr-head-sha", default="")
     parser.add_argument("--run-id", default="0")
     parser.add_argument("--run-attempt", type=int, default=1)
     parser.add_argument("--main-ref", default="origin/main")
@@ -545,7 +585,7 @@ def main() -> int:
 
     candidate_tree = _git(repo, "rev-parse", "HEAD^{tree}").strip()
     head_sha = _git(repo, "rev-parse", "HEAD").strip()
-    base_sha = args.base_sha.strip()
+    base_sha, log_tip = resolve_effective_base(repo, args.base_sha.strip(), args.pr_head_sha.strip())
 
     changed_paths: list[str] = []
     deleted_paths: list[str] = []
@@ -569,7 +609,7 @@ def main() -> int:
                 if status == "D":
                     deleted_paths.append(path)
                 i += 2
-        msgs_raw = _git(repo, "log", "-z", "--format=%B", f"{base_sha}..HEAD")
+        msgs_raw = _git(repo, "log", "-z", "--format=%B", f"{base_sha}..{log_tip}")
         commit_messages = [m.strip() for m in msgs_raw.split("\0") if m.strip()]
 
     planning_only = bool(changed_paths) and all(

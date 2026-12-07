@@ -9,6 +9,7 @@ event_name=${JUDGE_EVENT_NAME:-}
 repository=${JUDGE_REPOSITORY:-}
 base_sha=${JUDGE_BASE_SHA:-}
 pr_number=${JUDGE_PR_NUMBER:-}
+pr_head_sha=${JUDGE_PR_HEAD_SHA:-}
 
 if [ -z "$base_sha" ] || [[ "$base_sha" =~ ^0+$ ]]; then
   if [ "$event_name" = pull_request ] || [ "$event_name" = merge_group ]; then
@@ -24,10 +25,12 @@ if ! git rev-parse --verify "${base_sha}^{commit}" > /dev/null 2>&1; then
   exit 1
 fi
 
+effective_base=$("$here/resolve-base.sh" "$event_name" "$base_sha" "$pr_head_sha")
+
 if [ "$event_name" = pull_request ]; then
-  python3 "$here/check-mixed-pr.py" --base "$base_sha" --head HEAD
+  python3 "$here/check-mixed-pr.py" --base "$effective_base" --head HEAD
   python3 "$here/check-epic-completeness.py" \
-    --base "$base_sha" \
+    --base "$effective_base" \
     --head HEAD \
     --repository "$repository" \
     --pr "$pr_number" \
@@ -46,7 +49,7 @@ cargo nextest list --workspace --all-targets --locked --message-format json > "$
 cargo test --workspace --doc --locked -- --list > "$tmp/head-doctests.txt"
 cargo test --workspace --doc --locked -- --list --ignored > "$tmp/head-ignored-doctests.txt"
 
-git worktree add --detach --quiet "$base_wt" "$base_sha"
+git worktree add --detach --quiet "$base_wt" "$effective_base"
 (
   cd "$base_wt"
   cargo fetch --locked > /dev/null
@@ -64,4 +67,4 @@ python3 "$here/check-test-ledger.py" \
   --head-ignored-doctests "$tmp/head-ignored-doctests.txt" \
   --exceptions "$here/policy/test-exceptions.json" \
   --pr "$pr_number" \
-  --base-sha "$base_sha"
+  --base-sha "$effective_base"
