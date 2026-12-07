@@ -8,6 +8,16 @@
     "shell-bouncer"
   ],
   "epics": {
+    "advisory-grading-matrix": {
+      "plan_revision": "2026-12-06-system-one-and-hook-plans",
+      "approved_by": "athurdekoos",
+      "slices": [
+        "issues/advisory-grading-matrix/01-prune-and-fence-row-evidence.md",
+        "issues/advisory-grading-matrix/02-parallel-semantic-slice-checks.md",
+        "issues/advisory-grading-matrix/03-triage-mutants-and-rank-review.md",
+        "issues/advisory-grading-matrix/04-emit-nonblocking-advisory-report.md"
+      ]
+    },
     "judge-advisory-review-lane": {
       "plan_revision": "2026-12-06-post-stage5-judge-gaps",
       "approved_by": "athurdekoos",
@@ -54,6 +64,15 @@
         "issues/judge-pipeline-layering/02-parallelize-isolated-ci-lanes.md",
         "issues/judge-pipeline-layering/03-extend-test-ledger-to-shell-tests.md",
         "issues/judge-pipeline-layering/04-pin-layered-judge-and-verify.md"
+      ]
+    },
+    "trim-agent-hooks": {
+      "plan_revision": "2026-12-06-system-one-and-hook-plans",
+      "approved_by": "athurdekoos",
+      "slices": [
+        "issues/trim-agent-hooks/01-drop-issue-guard.md",
+        "issues/trim-agent-hooks/02-unify-agent-hook-scripts.md",
+        "issues/trim-agent-hooks/03-scope-review-guard-limits.md"
       ]
     },
     "workflow-secret-hardening": {
