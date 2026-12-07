@@ -6,10 +6,26 @@
   "judge_pin_updates": [
     {
       "repository": "Kim-Thurdekoos-Technologies/bouncer",
-      "target_judge_revision": "4c46bc1bf9f1576223991c8ed905dc221fca4cd0",
+      "target_judge_revision": "8d16cbb6c8820e3f9600b49aa69228e4ec3fa70f",
       "approved_by": "athurdekoos",
       "approval_credential": "maintainer",
-      "reason": "Wire cargo-mutants@27.1.0 and exact cargo-nextest filterset matching in slice-worker for Stage 5 Rust pilot #115 (bouncer#187)"
+      "reason": "Add maintainer blob-bound pr_overrides and record override for bouncer#207 (.agents/hooks/worktree-guard.sh)"
+    }
+  ],
+  "pr_overrides": [
+    {
+      "repository": "Kim-Thurdekoos-Technologies/bouncer",
+      "pr_number": 207,
+      "changed_paths": [
+        ".agents/hooks/worktree-guard.sh"
+      ],
+      "deleted_paths": [],
+      "file_blob_shas": {
+        ".agents/hooks/worktree-guard.sh": "cf004d1af885b46e85c125dba4f3e2030b68303f"
+      },
+      "approved_by": "athurdekoos",
+      "approval_credential": "maintainer",
+      "reason": "Fix Antigravity Workspace:share subagent worktree handling and guard external linked worktrees in .agents/hooks/worktree-guard.sh (bouncer#207)"
     }
   ]
 }
