@@ -133,20 +133,24 @@ grep -v '^workspace = true$' "$d/crates/bouncer-core/Cargo.toml" \
 mv "$d/crates/bouncer-core/Cargo.toml.new" "$d/crates/bouncer-core/Cargo.toml"
 run_case "missing crate lint inheritance fails" 1 "must set [lints] workspace = true" "$d"
 
-# 5. Emptying scripts/tests/guards.sh fails.
-d=$(make_bouncer_fixture empty-guards-test)
-: > "$d/scripts/tests/guards.sh"
-run_case "emptied scripts/tests/guards.sh fails" 1 "judge: DIFFERENT  scripts/tests/guards.sh" "$d"
+# 5. Editing unlocked helper scripts and script tests passes (governed by owner review + mixed-PR).
+d=$(make_bouncer_fixture unlocked-helpers)
+mkdir -p "$d/scripts/tests"
+printf '#!/usr/bin/env bash\necho ok\n' > "$d/scripts/tests/guards.sh"
+printf '#!/usr/bin/env bash\necho ok\n' > "$d/scripts/tests/extra.sh"
+printf '#!/usr/bin/env bash\necho ok\n' > "$d/scripts/issue-sync.sh"
+printf '#!/usr/bin/env bash\necho ok\n' > "$d/scripts/project-board-sync.sh"
+run_case "unlocked helper scripts and script tests pass" 0 "judge: PASS" "$d"
 
-# 6. Changing scripts/issue-check.sh fails.
+# 6. Changing scripts/issue-check.sh still fails.
 d=$(make_bouncer_fixture tamper-issue-check)
 printf '#!/usr/bin/env bash\nexit 0\n' > "$d/scripts/issue-check.sh"
 run_case "modified scripts/issue-check.sh fails" 1 "judge: DIFFERENT  scripts/issue-check.sh" "$d"
 
-# 7. Changing scripts/issue-sync.sh fails.
-d=$(make_bouncer_fixture tamper-issue-sync)
-printf '\n# tamper\n' >> "$d/scripts/issue-sync.sh"
-run_case "modified scripts/issue-sync.sh fails" 1 "judge: DIFFERENT  scripts/issue-sync.sh" "$d"
+# 7. Changing scripts/ci.sh still fails.
+d=$(make_bouncer_fixture tamper-ci-sh)
+printf '\n# tamper\n' >> "$d/scripts/ci.sh"
+run_case "modified scripts/ci.sh fails" 1 "judge: DIFFERENT  scripts/ci.sh" "$d"
 
 # 8. Changing .github/workflows/ci.yml while still calling the judge fails.
 d=$(make_bouncer_fixture tamper-ci-yml)
@@ -171,7 +175,7 @@ d=$(make_bouncer_fixture missing)
 rm "$d/deny.toml"
 run_case "missing deny.toml fails" 1 "judge: MISSING    deny.toml" "$d"
 
-# 12. Extra files in .cargo/, .config/, and scripts/tests/ fail.
+# 12. Extra files in .cargo/ and .config/ fail.
 d=$(make_bouncer_fixture extra-cargo)
 printf '# extra\n' > "$d/.cargo/extra.toml"
 run_case "extra .cargo file fails" 1 "judge: UNKNOWN    .cargo/extra.toml" "$d"
@@ -179,10 +183,6 @@ run_case "extra .cargo file fails" 1 "judge: UNKNOWN    .cargo/extra.toml" "$d"
 d=$(make_bouncer_fixture extra-config)
 printf '# extra\n' > "$d/.config/extra.toml"
 run_case "extra .config file fails" 1 "judge: UNKNOWN    .config/extra.toml" "$d"
-
-d=$(make_bouncer_fixture extra-script-test)
-printf '#!/usr/bin/env bash\n' > "$d/scripts/tests/extra.sh"
-run_case "extra scripts/tests file fails" 1 "judge: UNKNOWN    scripts/tests/extra.sh" "$d"
 
 # 13. Symlink replacing a protected file fails.
 d=$(make_bouncer_fixture symlink-file)
@@ -289,4 +289,4 @@ d=$(make_bouncer_fixture shadow-ignore)
 printf '*\n' > "$d/.ignore"
 run_case "shadow .ignore file fails" 1 "judge: UNKNOWN    .ignore" "$d"
 
-echo "compare tests: PASS (34/34)"
+echo "compare tests: PASS (33/33)"

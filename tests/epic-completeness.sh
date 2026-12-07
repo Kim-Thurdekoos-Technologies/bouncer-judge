@@ -106,8 +106,8 @@ cat > "$d/policy.json" <<'EOF'
 EOF
 run_case "repair completing existing partial epic passes" 0 "repaired existing epic" "$d" "$base" "12" "$d/policy.json"
 
-# 4. New epic with absent approved list fails and names missing list.
-d=$(make_repo absent-list)
+# 4. Unregistered new epic with at least one slice passes via GitHub owner-review gate.
+d=$(make_repo unregistered-new)
 base=$(git -C "$d" rev-parse HEAD)
 mkdir -p "$d/issues/beta"
 printf '# Beta\n' > "$d/issues/beta/epic.md"
@@ -117,7 +117,19 @@ git -C "$d" commit -qm "add beta"
 cat > "$d/policy.json" <<'EOF'
 {"schema_version":1,"disallowed_approvers":["bouncer-builder"],"epics":{},"exceptions":[]}
 EOF
-run_case "new epic with absent approved list fails" 1 "approved slice list is absent" "$d" "$base" "13" "$d/policy.json"
+run_case "unregistered new epic with slices passes via owner-review gate" 0 "owner-review gate" "$d" "$base" "13" "$d/policy.json"
+
+# 4b. Unregistered new epic with zero slices fails.
+d_empty=$(make_repo unregistered-empty)
+base_empty=$(git -C "$d_empty" rev-parse HEAD)
+mkdir -p "$d_empty/issues/empty-epic"
+printf '# Empty\n' > "$d_empty/issues/empty-epic/epic.md"
+git -C "$d_empty" add issues/empty-epic
+git -C "$d_empty" commit -qm "add empty epic"
+cat > "$d_empty/policy.json" <<'EOF'
+{"schema_version":1,"disallowed_approvers":["bouncer-builder"],"epics":{},"exceptions":[]}
+EOF
+run_case "unregistered new epic with zero slices fails" 1 "new epic has no slice files" "$d_empty" "$base_empty" "14" "$d_empty/policy.json"
 
 # 5. New epic with empty approved list fails.
 cat > "$d/policy-empty.json" <<'EOF'
@@ -235,4 +247,4 @@ cat > "$d/policy-builder-cred.json" <<EOF
 EOF
 run_case "exception via builder credential fails" 1 "builder/untrusted credential" "$d" "$base" "20" "$d/policy-builder-cred.json"
 
-echo "epic-completeness tests: PASS (11/11)"
+echo "epic-completeness tests: PASS (12/12)"

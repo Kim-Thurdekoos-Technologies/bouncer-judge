@@ -39,6 +39,8 @@ SELECTOR_LINE_RE = re.compile(r"^  `[^`]*[^` \t][^`]*`( +`[^`]*[^` \t][^`]*`)*[ 
 BACKTICK_SPAN_RE = re.compile(r"`([^`]*)`")
 PLANNING_RE = re.compile(r"^issues/[a-z0-9][a-z0-9-]*/(epic|[0-9]{2}-[a-z0-9][a-z0-9-]*)\.md$")
 DOCS_RE = re.compile(r"^(docs/.*|README\.md)$")
+PRODUCT_RE = re.compile(r"^(crates/.*|Cargo\.toml|Cargo\.lock|.*\.rs)$")
+CUTOVER_SLICE_PATH = "issues/done-when-activation/04-pin-caller-workflow.md"
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 DEFAULT_MUTANTS_TIMEOUT_SECONDS = 300
@@ -558,6 +560,8 @@ def main() -> int:
             path = tokens[i + 1]
             if status.startswith("R") or status.startswith("C"):
                 if i + 2 < len(tokens):
+                    if status.startswith("R"):
+                        changed_paths.append(path)
                     changed_paths.append(tokens[i + 2])
                 i += 3
             else:
@@ -571,12 +575,18 @@ def main() -> int:
     planning_only = bool(changed_paths) and all(
         PLANNING_RE.match(p) or p == "PLAN.md" or DOCS_RE.match(p) for p in changed_paths
     )
-    classification_hint = "planning" if planning_only else "implementation"
+    touches_product = any(PRODUCT_RE.match(p) for p in changed_paths)
+    if planning_only:
+        classification_hint = "planning"
+    elif touches_product:
+        classification_hint = "implementation"
+    else:
+        classification_hint = "governance"
 
     selectors: list[str] = []
     if not planning_only:
         slices = sorted({m.group(1) for msg in commit_messages for m in CLOSES_SLICE_RE.finditer(msg)})
-        if len(slices) == 1:
+        if len(slices) == 1 and (touches_product or slices[0] == CUTOVER_SLICE_PATH):
             selectors = _discover_selectors_from_main(repo, args.main_ref, slices[0])
 
     res = collect_worker_evidence(

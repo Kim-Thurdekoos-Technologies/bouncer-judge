@@ -26,9 +26,9 @@ while IFS= read -r path; do
   fi
 done < <(cd "$copies" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)
 
-# These folders govern cargo, test execution, and tooling tests. Any extra file or symlink
+# These folders govern cargo and test execution. Any extra file or symlink
 # that the judge has no copy of is refused.
-for dir in .cargo .config scripts/tests; do
+for dir in .cargo .config; do
   [ -d "$dir" ] || continue
   if [ -L "$dir" ]; then
     echo "judge: SYMLINK    $dir  (a protected folder may not be a symbolic link)"

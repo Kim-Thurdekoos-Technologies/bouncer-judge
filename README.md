@@ -10,17 +10,25 @@ used by a change, start with that revision of Bouncer's caller and follow both p
 Bouncer calls the judge on pull requests, pushes to `main`, and merge-group events. Two jobs
 check the candidate checkout on GitHub-hosted ARM64 Linux runners with read-only contents access.
 
-- **judge / checks** compares all protected files under `actions/judge/files/` (the core CI
-  config/scripts plus `scripts/issue-check.sh`, `scripts/issue-sync.sh`, and `scripts/tests/*`),
-  verifies `Cargo.toml` workspace lints/package/release policy and member crate `[lints] workspace = true`
-  inheritance, and verifies `.github/workflows/ci.yml` against the judge caller template. The
-  comparator rejects symlinks and reports `MISSING`, `DIFFERENT`, or `UNKNOWN` for extra files
-  under `.cargo/`, `.config/`, or `scripts/tests/`. Once the comparison passes, the job installs
-  the toolchain, fetches locked dependencies, runs the PR guards (`actions/pr-guards/` — rejecting
-  mixed planning+implementation PRs and detecting any deleted or newly `#[ignore]`d Rust tests or
-  doctests against base unless exempted by Mia in `actions/pr-guards/policy/test-exceptions.json`),
-  and runs `scripts/ci.sh --force` in Bouncer. On failure, inspect the first failed step. For a CI
-  failure, the status step prints the failing commands and log tails.
+- **judge / checks** compares the core protected files under `actions/judge/files/` (Rust/CI
+  config, `CODEOWNERS`, `scripts/ci.sh`, `scripts/status.sh`, `scripts/tree-hash.sh`, and
+  `scripts/issue-check.sh`), verifies `Cargo.toml` workspace lints/package/profile policy and
+  member crate `[lints] workspace = true` inheritance, and verifies `.github/workflows/ci.yml`
+  against the judge caller template. The comparator rejects symlinks and reports `MISSING`,
+  `DIFFERENT`, or `UNKNOWN` for extra files under `.cargo/` or `.config/`. Developer helper
+  scripts and `scripts/tests/*` stay unlocked so tooling fixes ship with their own tests in one
+  PR. Once the comparison passes, the job installs the toolchain, fetches locked dependencies,
+  runs the PR guards (`actions/pr-guards/` — keeping product, planning, and governance lanes
+  separate, checking epic completeness, and detecting deleted or newly `#[ignore]`d Rust tests
+  or doctests against base unless exempted by Mia in `actions/pr-guards/policy/test-exceptions.json`),
+  and runs `scripts/ci.sh --force` in Bouncer.
+- **judge / slice-worker** & **judge / slice-verdict** enforce the strict deterministic slice
+  contract (`approved-to-build` on `main`, frozen `Done when` selectors, and `cargo-mutants`
+  strength verification) on product PRs (`crates/`, `Cargo.toml`, `Cargo.lock`, `*.rs`), while
+  planning-only and governance/docs/tooling PRs use GitHub's native owner-review gate
+  (`bouncer-require-owner-review`) without requiring per-PR approval commits in `bouncer-judge`.
+  Rare product-PR overrides use a native `@athurdekoos` `APPROVED` review containing
+  `Override-slice: <reason>` on the exact head commit.
 - **judge / workflows** runs zizmor against the candidate's workflow files. Its findings appear
   in that job's log.
 - **judge / verdict** is the check required on Bouncer's `main`. It passes only when both jobs
@@ -34,7 +42,7 @@ From the judge checkout, check shell syntax, compare the protected copies with t
 run the judge test suite.
 
 ```sh
-for script in actions/judge/compare.sh actions/judge/files/scripts/*.sh actions/judge/files/scripts/tests/*.sh tests/*.sh; do
+for script in actions/judge/compare.sh actions/judge/files/scripts/*.sh tests/*.sh; do
   bash -n "$script" || exit 1
 done
 python3 -m py_compile actions/judge/check-policy.py
@@ -72,7 +80,8 @@ commits, and the `self-check` workflow passing. The reusable workflow runs in Bo
 ## Scope of the verdict
 
 The pinned CI script runs Bouncer's tests, including tests of the red/green helper and issue
-tooling. The comparator protects the core config/scripts, issue scripts, tooling tests,
-`Cargo.toml` lints and release safety settings, member crate lint inheritance, and the caller
-workflow template. No AI model blocks merges; planned judge checks are strictly deterministic.
+tooling. The comparator protects the core Cargo/CI config, `CODEOWNERS`, `scripts/ci.sh`,
+`scripts/status.sh`, `scripts/tree-hash.sh`, `scripts/issue-check.sh`, `Cargo.toml` lints and
+profile safety settings, member crate lint inheritance, and the caller workflow template. No AI
+model blocks merges; judge checks are strictly deterministic.
 [Judge coverage backlog](https://github.com/Kim-Thurdekoos-Technologies/bouncer/issues/34) · [Deterministic slice contract](https://github.com/Kim-Thurdekoos-Technologies/bouncer/blob/main/docs/done-when-contract.md) · [Slice judgment epic](https://github.com/Kim-Thurdekoos-Technologies/bouncer/issues/60)

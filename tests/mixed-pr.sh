@@ -56,13 +56,13 @@ printf 'adr\n' >> "$d/docs/note.md"
 git -C "$d" commit -qam "plan"
 run_case "planning + docs passes" 0 "planning-only" "$d" "$base"
 
-# 2. Implementation-only PR (+ docs) passes.
-d=$(make_repo impl-only)
+# 2. Product-only PR (+ docs) passes.
+d=$(make_repo prod-only)
 base=$(git -C "$d" rev-parse HEAD)
 printf '// code\n' >> "$d/crates/bouncer-core/src/lib.rs"
 printf 'doc\n' >> "$d/docs/note.md"
-git -C "$d" commit -qam "impl"
-run_case "implementation + docs passes" 0 "implementation" "$d" "$base"
+git -C "$d" commit -qam "prod"
+run_case "product + docs passes" 0 "product" "$d" "$base"
 
 # 3. Docs-only PR passes.
 d=$(make_repo docs-only)
@@ -70,6 +70,24 @@ base=$(git -C "$d" rev-parse HEAD)
 printf 'doc\n' >> "$d/docs/note.md"
 git -C "$d" commit -qam "docs"
 run_case "docs-only passes" 0 "docs-only" "$d" "$base"
+
+# 3b. Coherent governance PR (docs + AGENTS.md + scripts) passes.
+d=$(make_repo gov-only)
+base=$(git -C "$d" rev-parse HEAD)
+printf 'doc\n' >> "$d/docs/note.md"
+printf 'echo ok\n' >> "$d/scripts/tool.sh"
+printf '# Rules\n' > "$d/AGENTS.md"
+git -C "$d" add AGENTS.md
+git -C "$d" commit -qam "governance"
+run_case "governance + docs passes" 0 "governance" "$d" "$base"
+
+# 3c. Mixed product + governance/scripts fails.
+d=$(make_repo mixed-prod-gov)
+base=$(git -C "$d" rev-parse HEAD)
+printf '// code\n' >> "$d/crates/bouncer-core/src/lib.rs"
+printf 'echo ok\n' >> "$d/scripts/tool.sh"
+git -C "$d" commit -qam "mixed-prod-gov"
+run_case "mixed crates + scripts fails" 1 "judge: FAIL" "$d" "$base"
 
 # 4. Mixed issues/ + crates/ fails.
 d=$(make_repo mixed-crate)
@@ -103,4 +121,4 @@ printf '# dep\n' >> "$d/Cargo.toml"
 git -C "$d" commit -qam "mixed-cargo"
 run_case "mixed issues + Cargo.toml fails" 1 "judge: FAIL" "$d" "$base"
 
-echo "mixed-pr tests: PASS (7/7)"
+echo "mixed-pr tests: PASS (9/9)"
