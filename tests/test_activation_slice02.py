@@ -684,6 +684,106 @@ class ActivationSlice02Tests(unittest.TestCase):
             with self.assertRaises(VerdictError):
                 run_privileged_verdict(evidence_path=ev_path, context=with_slice)
 
+    def test_planning_approval_blob_binding_survives_main_merge_and_rejects_tamper(self) -> None:
+        epic_path = "issues/demo-epic/epic.md"
+        slice_path = "issues/demo-epic/01-first.md"
+        epic_blob = "a" * 40
+        slice_blob = "b" * 40
+        other_blob = "c" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cand = root / "candidate"
+            out_dir = root / "worker_out"
+            (cand / "issues" / "demo-epic").mkdir(parents=True)
+            (cand / epic_path).write_text("# Demo\n", encoding="utf-8")
+            (cand / slice_path).write_text("# First\n", encoding="utf-8")
+
+            col = collect_worker_evidence(
+                candidate_dir=cand,
+                output_dir=out_dir,
+                candidate_tree=TREE_SHA,
+                head_sha=SHA_HEAD,
+                base_sha=SHA_BASE,
+                run_id="99030",
+                run_attempt=1,
+                selectors=[],
+                changed_paths=[epic_path, slice_path],
+            )
+            ev_path = out_dir / "worker-evidence.json"
+
+            appr_entry = {
+                "repository": "Kim-Thurdekoos-Technologies/bouncer",
+                "pr_number": 213,
+                "changed_paths": [epic_path, slice_path],
+                "deleted_paths": [],
+                "file_blob_shas": {epic_path: epic_blob, slice_path: slice_blob},
+                "approved_by": "athurdekoos",
+                "approval_credential": "maintainer",
+            }
+            base_ctx = {
+                "event_name": "pull_request",
+                "repository": "Kim-Thurdekoos-Technologies/bouncer",
+                "pr_number": 213,
+                "head_sha": SHA_HEAD,
+                "main_sha": SHA_MAIN,
+                "authoritative_tree": TREE_SHA,
+                "run_id": "99030",
+                "run_attempt": 1,
+                "expected_evidence_sha256": col["evidence_sha256"],
+                "changed_paths": [epic_path, slice_path],
+                "deleted_paths": [],
+                "changed_file_blobs": {epic_path: epic_blob, slice_path: slice_blob},
+                "commit_messages": ["Plan demo-epic"],
+                "main_files": {},
+                "issue_metadata": {},
+                "judge_policy": {
+                    "planning_approvals": [appr_entry],
+                    "pr_assignments": [],
+                    "completed_slices": [],
+                },
+                "controls_path": str(POLICY_DIR / "controls.json"),
+                "pinned_controls_version": "2026-12-06-v2",
+            }
+
+            ok = run_privileged_verdict(evidence_path=ev_path, context=base_ctx)
+            self.assertEqual(ok["overall_status"], "PASS")
+            self.assertEqual(ok["items"][0]["test_names"], ["planning::approved"])
+
+            # Post-merge push event resolves the same blob-bound planning approval.
+            ok_push = run_privileged_verdict(evidence_path=ev_path, context=dict(base_ctx, event_name="push"))
+            self.assertEqual(ok_push["overall_status"], "PASS")
+
+            # 1-byte tamper (blob mismatch) fails closed.
+            bad_blob = dict(base_ctx, changed_file_blobs={epic_path: epic_blob, slice_path: other_blob})
+            with self.assertRaises(VerdictError):
+                run_privileged_verdict(evidence_path=ev_path, context=bad_blob)
+
+            # Missing changed_file_blobs fails closed.
+            with self.assertRaises(VerdictError):
+                run_privileged_verdict(evidence_path=ev_path, context=dict(base_ctx, changed_file_blobs=None))
+
+            # Extra planning file fails closed.
+            extra_path = "issues/demo-epic/02-extra.md"
+            extra_ctx = dict(
+                base_ctx,
+                changed_paths=[epic_path, slice_path, extra_path],
+                changed_file_blobs={epic_path: epic_blob, slice_path: slice_blob, extra_path: other_blob},
+            )
+            with self.assertRaises(VerdictError):
+                run_privileged_verdict(evidence_path=ev_path, context=extra_ctx)
+
+            # Bot actor fails closed.
+            bot_ctx = dict(
+                base_ctx,
+                judge_policy={
+                    "planning_approvals": [dict(appr_entry, approved_by="athurdekoos-bot")],
+                    "pr_assignments": [],
+                    "completed_slices": [],
+                },
+            )
+            with self.assertRaises(VerdictError):
+                run_privileged_verdict(evidence_path=ev_path, context=bot_ctx)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

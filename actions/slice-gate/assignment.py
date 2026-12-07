@@ -111,29 +111,68 @@ def resolve_pr_assignment(
 
     if classification == "planning":
         approvals = judge_policy.get("planning_approvals", [])
+        if not isinstance(approvals, list):
+            raise AssignmentError("judge_policy.planning_approvals must be a list")
         for appr in approvals:
+            if not isinstance(appr, dict):
+                continue
+            if appr.get("repository") != repository or appr.get("pr_number") != pr_number:
+                continue
+            appr_paths = appr.get("changed_paths")
+            appr_deleted = appr.get("deleted_paths", [])
             if (
-                appr.get("repository") == repository
-                and appr.get("pr_number") == pr_number
-                and appr.get("head_sha") == head_sha
-                and sorted(appr.get("changed_paths", [])) == sorted(changed_paths)
+                not isinstance(appr_paths, list)
+                or not appr_paths
+                or not all(isinstance(p, str) and p.strip() for p in appr_paths)
+                or sorted(set(appr_paths)) != sorted(set(changed_paths))
             ):
-                _verify_maintainer_actor(
-                    str(appr.get("approved_by", "")),
-                    str(appr.get("approval_credential", "")),
-                )
-                return ResolvedAssignment(
-                    event_name=event_name,
-                    pr_number=pr_number,
-                    classification="planning",
-                    slice_path=None,
-                    planning_sha=head_sha,
-                    authorization_source=f"planning-approval:{appr['approved_by']}",
-                    contract=None,
-                )
+                continue
+            if (
+                not isinstance(appr_deleted, list)
+                or not all(isinstance(p, str) and p.strip() for p in appr_deleted)
+                or sorted(set(appr_deleted)) != sorted(set(deleted_paths))
+            ):
+                continue
+
+            has_head = bool(str(appr.get("head_sha", "")).strip())
+            has_blobs = "file_blob_shas" in appr and appr.get("file_blob_shas") is not None
+            if not has_head and not has_blobs:
+                continue
+            if has_head and str(appr.get("head_sha", "")).strip() != head_sha:
+                continue
+            if has_blobs:
+                appr_blobs = appr.get("file_blob_shas")
+                expected_blob_paths = sorted(set(appr_paths) - set(appr_deleted))
+                if not isinstance(appr_blobs, dict) or sorted(appr_blobs.keys()) != expected_blob_paths:
+                    continue
+                if not isinstance(changed_file_blobs, dict) or sorted(changed_file_blobs.keys()) != expected_blob_paths:
+                    continue
+                blobs_ok = True
+                for path in expected_blob_paths:
+                    want_sha = str(appr_blobs[path]).strip().lower()
+                    got_sha = str(changed_file_blobs[path]).strip().lower()
+                    if not HEX40_RE.match(want_sha) or not HEX40_RE.match(got_sha) or got_sha != want_sha:
+                        blobs_ok = False
+                        break
+                if not blobs_ok:
+                    continue
+
+            _verify_maintainer_actor(
+                str(appr.get("approved_by", "")),
+                str(appr.get("approval_credential", "")),
+            )
+            return ResolvedAssignment(
+                event_name=event_name,
+                pr_number=pr_number,
+                classification="planning",
+                slice_path=None,
+                planning_sha=head_sha,
+                authorization_source=f"planning-approval:{appr['approved_by']}",
+                contract=None,
+            )
         raise AssignmentError(
             f"planning-only PR #{pr_number} lacks protected maintainer approval bound to "
-            f"head {head_sha} and exact changed paths"
+            f"head {head_sha} or exact file blob SHAs and changed paths"
         )
 
     if classification == "retirement":
