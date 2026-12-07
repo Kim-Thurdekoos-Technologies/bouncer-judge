@@ -3,6 +3,80 @@
   "planning_approvals": [
     {
       "repository": "Kim-Thurdekoos-Technologies/bouncer",
+      "pr_number": 203,
+      "changed_paths": [
+        "issues/trim-agent-hooks/01-drop-issue-guard.md",
+        "issues/trim-agent-hooks/02-unify-agent-hook-scripts.md",
+        "issues/trim-agent-hooks/03-scope-review-guard-limits.md",
+        "issues/trim-agent-hooks/epic.md"
+      ],
+      "deleted_paths": [],
+      "file_blob_shas": {
+        "issues/trim-agent-hooks/01-drop-issue-guard.md": "83d51ae9b03e7a3a50001249a3c09a6cfeefc86a",
+        "issues/trim-agent-hooks/02-unify-agent-hook-scripts.md": "f5353c39465c6bd4e515a9a37ec783b17d5c506b",
+        "issues/trim-agent-hooks/03-scope-review-guard-limits.md": "a0ad9c26f3e098b067f2e81d49ce10262fd6475d",
+        "issues/trim-agent-hooks/epic.md": "94144cc898cc2fd9606913d3467943441d7b9c11"
+      },
+      "approved_by": "athurdekoos",
+      "approval_credential": "maintainer",
+      "reason": "Approve trim-agent-hooks epic and slices 01 to 03 (bouncer#203)"
+    },
+    {
+      "repository": "Kim-Thurdekoos-Technologies/bouncer",
+      "pr_number": 209,
+      "changed_paths": [
+        "issues/privacy-and-model-layer/06-stateless-classifier-harness.md",
+        "issues/privacy-and-model-layer/epic.md"
+      ],
+      "deleted_paths": [],
+      "file_blob_shas": {
+        "issues/privacy-and-model-layer/06-stateless-classifier-harness.md": "8a744ad8fdd7b5d57648ee91a72d586c98d381ea",
+        "issues/privacy-and-model-layer/epic.md": "dd8d169d73899f66bed04e9fd72fb4e040079b91"
+      },
+      "approved_by": "athurdekoos",
+      "approval_credential": "maintainer",
+      "reason": "Approve stateless System-One classifier harness amendment in privacy-and-model-layer (bouncer#209)"
+    },
+    {
+      "repository": "Kim-Thurdekoos-Technologies/bouncer",
+      "pr_number": 211,
+      "changed_paths": [
+        "issues/advisory-grading-matrix/01-prune-and-fence-row-evidence.md",
+        "issues/advisory-grading-matrix/02-parallel-semantic-slice-checks.md",
+        "issues/advisory-grading-matrix/03-triage-mutants-and-rank-review.md",
+        "issues/advisory-grading-matrix/04-emit-nonblocking-advisory-report.md",
+        "issues/advisory-grading-matrix/epic.md"
+      ],
+      "deleted_paths": [],
+      "file_blob_shas": {
+        "issues/advisory-grading-matrix/01-prune-and-fence-row-evidence.md": "21e53655ad7582f52017228427681414f0bc3fac",
+        "issues/advisory-grading-matrix/02-parallel-semantic-slice-checks.md": "0427f0b66b54d4c9120a254bb8be4afab4fa12a7",
+        "issues/advisory-grading-matrix/03-triage-mutants-and-rank-review.md": "eb789a95ca7e7ebdd1ddfeb7dcb66a3d50013d48",
+        "issues/advisory-grading-matrix/04-emit-nonblocking-advisory-report.md": "3b36baa71f85a820960c05e59e4a0f0abdc25a06",
+        "issues/advisory-grading-matrix/epic.md": "2a8eae118e8ae81f9fed87fc6db6357d7af2e163"
+      },
+      "approved_by": "athurdekoos",
+      "approval_credential": "maintainer",
+      "reason": "Approve non-blocking System-One advisory-grading-matrix epic and slices 01 to 04 (bouncer#211)"
+    },
+    {
+      "repository": "Kim-Thurdekoos-Technologies/bouncer",
+      "pr_number": 212,
+      "changed_paths": [
+        "issues/proposal-grader-review-submit/08-pruned-fenced-rubric-packets.md",
+        "issues/proposal-grader-review-submit/epic.md"
+      ],
+      "deleted_paths": [],
+      "file_blob_shas": {
+        "issues/proposal-grader-review-submit/08-pruned-fenced-rubric-packets.md": "7560fd6121813d05e3c21f0e44d4ba68b36b1414",
+        "issues/proposal-grader-review-submit/epic.md": "9649d35619e5d3ef5633cff2731f087336bf31fa"
+      },
+      "approved_by": "athurdekoos",
+      "approval_credential": "maintainer",
+      "reason": "Approve pruned fenced System-One rubric packets amendment in proposal-grader-review-submit (bouncer#212)"
+    },
+    {
+      "repository": "Kim-Thurdekoos-Technologies/bouncer",
       "pr_number": 213,
       "changed_paths": [
         "issues/workflow-secret-hardening/01-move-project-board-secret-off-pr.md",
@@ -136,7 +210,7 @@
       "target_judge_revision": "f041b4c2914610f873f3c8b5a0417a3db17077e0",
       "approved_by": "athurdekoos",
       "approval_credential": "maintainer",
-      "reason": "Support blob-bound planning_approvals and approve bouncer#213-#218 post-Stage-5 judge gap epics"
+      "reason": "Support blob-bound planning_approvals and approve bouncer#203, #209-#218 (planning epics, System-One amendments, and ADR 0005 acceptance override)"
     }
   ],
   "pr_overrides": [
@@ -153,6 +227,22 @@
       "approved_by": "athurdekoos",
       "approval_credential": "maintainer",
       "reason": "Fix Antigravity Workspace:share subagent worktree handling and guard external linked worktrees in .agents/hooks/worktree-guard.sh (bouncer#207)"
+    },
+    {
+      "repository": "Kim-Thurdekoos-Technologies/bouncer",
+      "pr_number": 210,
+      "changed_paths": [
+        "docs/adr/0005-builder-identity-and-judge-enforcement.md",
+        "docs/adr/README.md"
+      ],
+      "deleted_paths": [],
+      "file_blob_shas": {
+        "docs/adr/0005-builder-identity-and-judge-enforcement.md": "1afda0425a11b7d45166d62f32d5c62234d1c452",
+        "docs/adr/README.md": "270cec819fcf7438f8488166f6919257cf0916fa"
+      },
+      "approved_by": "athurdekoos",
+      "approval_credential": "maintainer",
+      "reason": "Mark ADR 0005 as Accepted on Mia's instruction and update docs/adr/README.md (bouncer#210)"
     }
   ]
 }
