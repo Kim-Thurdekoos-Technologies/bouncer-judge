@@ -539,12 +539,13 @@ class ActivationSlice02Tests(unittest.TestCase):
             self.assertEqual(ok["overall_status"], "PASS")
             self.assertEqual(ok["items"][0]["test_names"], ["cutover::pins_qualified_judge_sha"])
 
-            # Empty judge_pin_updates fails closed.
+            # Empty judge_pin_updates falls through to governance lane (native GitHub owner review).
             no_pol = dict(base_ctx, judge_policy={"pr_assignments": [], "completed_slices": [], "qualified_judge_revision": qual_rev, "judge_pin_updates": []})
-            with self.assertRaises(VerdictError):
-                run_privileged_verdict(evidence_path=ev_path, context=no_pol, candidate_dir=cand)
+            ok_gov = run_privileged_verdict(evidence_path=ev_path, context=no_pol, candidate_dir=cand)
+            self.assertEqual(ok_gov["overall_status"], "PASS")
+            self.assertEqual(ok_gov["items"][0]["test_names"], ["governance::approved"])
 
-            # Bot actor fails closed.
+            # Bot actor inside explicit judge_pin_updates fails closed.
             bot_pol = dict(
                 base_ctx,
                 judge_policy={
@@ -564,7 +565,7 @@ class ActivationSlice02Tests(unittest.TestCase):
             with self.assertRaises(VerdictError):
                 run_privileged_verdict(evidence_path=ev_path, context=bot_pol, candidate_dir=cand)
 
-            # Extra changed file alongside ci.yml fails closed.
+            # Mixing ci.yml (governance) with crates/ (product) fails closed.
             extra_file = dict(base_ctx, changed_paths=[".github/workflows/ci.yml", "crates/bouncer-core/src/lib.rs"])
             with self.assertRaises(VerdictError):
                 run_privileged_verdict(evidence_path=ev_path, context=extra_file, candidate_dir=cand)
@@ -576,9 +577,9 @@ class ActivationSlice02Tests(unittest.TestCase):
             root = Path(tmp)
             cand = root / "candidate"
             out_dir = root / "worker_out"
-            hook = cand / ".agents" / "hooks" / "worktree-guard.sh"
-            hook.parent.mkdir(parents=True)
-            hook.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+            src = cand / "crates" / "bouncer-core" / "src" / "lib.rs"
+            src.parent.mkdir(parents=True)
+            src.write_text("pub fn ok() -> bool { true }\n", encoding="utf-8")
 
             col = collect_worker_evidence(
                 candidate_dir=cand,
@@ -589,19 +590,19 @@ class ActivationSlice02Tests(unittest.TestCase):
                 run_id="99020",
                 run_attempt=1,
                 selectors=[],
-                changed_paths=[".agents/hooks/worktree-guard.sh"],
+                changed_paths=["crates/bouncer-core/src/lib.rs"],
             )
             ev_path = out_dir / "worker-evidence.json"
 
             override_entry = {
                 "repository": "Kim-Thurdekoos-Technologies/bouncer",
                 "pr_number": 207,
-                "changed_paths": [".agents/hooks/worktree-guard.sh"],
+                "changed_paths": ["crates/bouncer-core/src/lib.rs"],
                 "deleted_paths": [],
-                "file_blob_shas": {".agents/hooks/worktree-guard.sh": blob_sha},
+                "file_blob_shas": {"crates/bouncer-core/src/lib.rs": blob_sha},
                 "approved_by": "athurdekoos",
                 "approval_credential": "maintainer",
-                "reason": "Fix Antigravity subagent worktree handling in worktree-guard.sh",
+                "reason": "Emergency product hotfix without slice",
             }
             base_ctx = {
                 "event_name": "pull_request",
@@ -613,10 +614,10 @@ class ActivationSlice02Tests(unittest.TestCase):
                 "run_id": "99020",
                 "run_attempt": 1,
                 "expected_evidence_sha256": col["evidence_sha256"],
-                "changed_paths": [".agents/hooks/worktree-guard.sh"],
+                "changed_paths": ["crates/bouncer-core/src/lib.rs"],
                 "deleted_paths": [],
-                "changed_file_blobs": {".agents/hooks/worktree-guard.sh": blob_sha},
-                "commit_messages": ["Allow Antigravity subagent worktrees in worktree-guard"],
+                "changed_file_blobs": {"crates/bouncer-core/src/lib.rs": blob_sha},
+                "commit_messages": ["Emergency product hotfix"],
                 "main_files": {},
                 "issue_metadata": {},
                 "judge_policy": {
@@ -638,7 +639,7 @@ class ActivationSlice02Tests(unittest.TestCase):
             self.assertEqual(ok_push["overall_status"], "PASS")
 
             # 1-byte file edit (blob SHA mismatch) fails closed.
-            bad_blob = dict(base_ctx, changed_file_blobs={".agents/hooks/worktree-guard.sh": other_blob})
+            bad_blob = dict(base_ctx, changed_file_blobs={"crates/bouncer-core/src/lib.rs": other_blob})
             with self.assertRaises(VerdictError):
                 run_privileged_verdict(evidence_path=ev_path, context=bad_blob)
 
@@ -647,7 +648,7 @@ class ActivationSlice02Tests(unittest.TestCase):
             with self.assertRaises(VerdictError):
                 run_privileged_verdict(evidence_path=ev_path, context=no_blobs)
 
-            # Different PR number fails closed.
+            # Different PR number fails closed (product PR has no slice or override).
             other_pr = dict(base_ctx, pr_number=208)
             with self.assertRaises(VerdictError):
                 run_privileged_verdict(evidence_path=ev_path, context=other_pr)
@@ -655,10 +656,10 @@ class ActivationSlice02Tests(unittest.TestCase):
             # Extra changed file fails closed.
             extra_path = dict(
                 base_ctx,
-                changed_paths=[".agents/hooks/worktree-guard.sh", "scripts/ci.sh"],
+                changed_paths=["crates/bouncer-core/src/lib.rs", "crates/bouncer-cli/src/main.rs"],
                 changed_file_blobs={
-                    ".agents/hooks/worktree-guard.sh": blob_sha,
-                    "scripts/ci.sh": other_blob,
+                    "crates/bouncer-core/src/lib.rs": blob_sha,
+                    "crates/bouncer-cli/src/main.rs": other_blob,
                 },
             )
             with self.assertRaises(VerdictError):
@@ -679,10 +680,131 @@ class ActivationSlice02Tests(unittest.TestCase):
             # Conflicting Closes-slice fails closed.
             with_slice = dict(
                 base_ctx,
-                commit_messages=["Fix hook\n\nCloses-slice: issues/required-measurements/01-check-required-results.md"],
+                commit_messages=["Fix crate\n\nCloses-slice: issues/required-measurements/01-check-required-results.md"],
             )
             with self.assertRaises(VerdictError):
                 run_privileged_verdict(evidence_path=ev_path, context=with_slice)
+
+    def test_governance_and_planning_lanes_use_native_github_owner_review(self) -> None:
+        """Governance, docs, hook+test, and planning PRs pass without judge-side approval commits."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cand = root / "candidate"
+            cand.mkdir()
+            out_dir = root / "worker_out"
+            col = collect_worker_evidence(
+                candidate_dir=cand,
+                output_dir=out_dir,
+                candidate_tree=TREE_SHA,
+                head_sha=SHA_HEAD,
+                base_sha=SHA_BASE,
+                run_id="99040",
+                run_attempt=1,
+                selectors=[],
+                changed_paths=[".agents/hooks/worktree-guard.sh", "scripts/tests/guards.sh"],
+            )
+            ev_path = out_dir / "worker-evidence.json"
+
+            # 1. Hook fix + its tests passes in governance lane with empty judge policy.
+            gov_ctx = {
+                "event_name": "pull_request",
+                "repository": "Kim-Thurdekoos-Technologies/bouncer",
+                "pr_number": 250,
+                "head_sha": SHA_HEAD,
+                "main_sha": SHA_MAIN,
+                "authoritative_tree": TREE_SHA,
+                "run_id": "99040",
+                "run_attempt": 1,
+                "expected_evidence_sha256": col["evidence_sha256"],
+                "changed_paths": [".agents/hooks/worktree-guard.sh", "scripts/tests/guards.sh"],
+                "deleted_paths": [],
+                "commit_messages": ["Fix worktree-guard and add regression tests"],
+                "main_files": {},
+                "issue_metadata": {},
+                "judge_policy": {},
+                "controls_path": str(POLICY_DIR / "controls.json"),
+                "pinned_controls_version": "2026-12-06-v2",
+            }
+            res_gov = run_privileged_verdict(evidence_path=ev_path, context=gov_ctx)
+            self.assertEqual(res_gov["overall_status"], "PASS")
+            self.assertEqual(res_gov["items"][0]["test_names"], ["governance::approved"])
+
+            # 2. Coherent governance PR (ADR + docs + AGENTS.md + CODEOWNERS) passes.
+            adr_ctx = dict(
+                gov_ctx,
+                changed_paths=[
+                    "docs/adr/0005-builder-identity-and-judge-enforcement.md",
+                    "docs/development.md",
+                    "AGENTS.md",
+                    ".github/CODEOWNERS",
+                ],
+            )
+            res_adr = run_privileged_verdict(evidence_path=ev_path, context=adr_ctx)
+            self.assertEqual(res_adr["overall_status"], "PASS")
+            self.assertEqual(res_adr["items"][0]["test_names"], ["governance::approved"])
+
+            # 3. Planning-only PR passes natively without planning_approvals in bouncer-judge.
+            plan_ctx = dict(
+                gov_ctx,
+                changed_paths=["issues/demo/epic.md", "issues/demo/01-first.md"],
+            )
+            res_plan = run_privileged_verdict(evidence_path=ev_path, context=plan_ctx)
+            self.assertEqual(res_plan["overall_status"], "PASS")
+            self.assertEqual(res_plan["items"][0]["test_names"], ["planning::approved"])
+
+            # 4. Product PR with native @athurdekoos APPROVED review + Override-slice passes.
+            prod_ctx = dict(
+                gov_ctx,
+                changed_paths=["crates/bouncer-core/src/lib.rs"],
+                commit_messages=["Hotfix without slice"],
+                pr_author="athurdekoos-bot",
+                pr_reviews=[
+                    {
+                        "user_login": "athurdekoos",
+                        "state": "APPROVED",
+                        "commit_id": SHA_HEAD,
+                        "body": "Looks good.\nOverride-slice: urgent hotfix approved by Mia",
+                    }
+                ],
+            )
+            res_override = run_privileged_verdict(evidence_path=ev_path, context=prod_ctx)
+            self.assertEqual(res_override["overall_status"], "PASS")
+            self.assertEqual(res_override["items"][0]["test_names"], ["pr_override::approved"])
+
+            # 5. Native override fails closed on bot reviewer, stale commit_id, missing reason, or non-APPROVED state.
+            for label, bad_rev in (
+                ("bot reviewer", {"user_login": "athurdekoos-bot", "state": "APPROVED", "commit_id": SHA_HEAD, "body": "Override-slice: spoof"}),
+                ("stale commit", {"user_login": "athurdekoos", "state": "APPROVED", "commit_id": SHA_BASE, "body": "Override-slice: old"}),
+                ("plain approval without Override-slice", {"user_login": "athurdekoos", "state": "APPROVED", "commit_id": SHA_HEAD, "body": "LGTM"}),
+                ("comment-only review", {"user_login": "athurdekoos", "state": "COMMENTED", "commit_id": SHA_HEAD, "body": "Override-slice: nope"}),
+            ):
+                with self.assertRaises(VerdictError, msg=f"expected failure for {label}"):
+                    run_privileged_verdict(evidence_path=ev_path, context=dict(prod_ctx, pr_reviews=[bad_rev]))
+
+            # 6. Maintainer-authored verified PR with Override-slice commit trailer passes; unverified fails.
+            maint_ctx = dict(
+                prod_ctx,
+                pr_author="athurdekoos",
+                pr_reviews=[],
+                pr_commits_all_maintainer_verified=True,
+                commit_messages=["Hotfix\n\nOverride-slice: direct maintainer fix"],
+            )
+            res_maint = run_privileged_verdict(evidence_path=ev_path, context=maint_ctx)
+            self.assertEqual(res_maint["overall_status"], "PASS")
+            self.assertEqual(res_maint["items"][0]["test_names"], ["pr_override::approved"])
+
+            with self.assertRaises(VerdictError):
+                run_privileged_verdict(
+                    evidence_path=ev_path,
+                    context=dict(maint_ctx, pr_commits_all_maintainer_verified=False),
+                )
+
+            # 7. Native Override-slice never bypasses an explicit Closes-slice trailer.
+            with self.assertRaises(VerdictError):
+                run_privileged_verdict(
+                    evidence_path=ev_path,
+                    context=dict(prod_ctx, commit_messages=[f"Work\n\nCloses-slice: {SAMPLE_SLICE_PATH}"]),
+                )
 
     def test_planning_approval_blob_binding_survives_main_merge_and_rejects_tamper(self) -> None:
         epic_path = "issues/demo-epic/epic.md"

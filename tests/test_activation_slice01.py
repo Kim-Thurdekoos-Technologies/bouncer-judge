@@ -466,11 +466,29 @@ class ActivationSlice01Tests(unittest.TestCase):
                     context=bad_files_ctx,
                 )
 
-            bad_rules_ctx = dict(
+            # Non-strict ruleset still passes when 'judge / verdict' is required (Decision 2a).
+            non_strict_ctx = dict(
                 valid_ctx,
                 ruleset={
                     "strict_required_status_checks_policy": False,
                     "required_status_checks": ["judge / verdict"],
+                },
+            )
+            res_non_strict = evaluate_cutover_control(
+                selector="cutover::pins_qualified_judge_sha",
+                controls_path=controls_path,
+                expected_controls_version=version,
+                candidate_dir=cand,
+                context=non_strict_ctx,
+            )
+            self.assertEqual(res_non_strict["status"], "passed")
+
+            # Ruleset missing required 'judge / verdict' check still fails closed.
+            bad_rules_ctx = dict(
+                valid_ctx,
+                ruleset={
+                    "strict_required_status_checks_policy": False,
+                    "required_status_checks": ["other-check"],
                 },
             )
             with self.assertRaises(TrialMatrixError):

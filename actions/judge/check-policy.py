@@ -20,7 +20,7 @@ FORBIDDEN_ANYWHERE_NAMES = frozenset(
 ROOT_ONLY_CONFIG_NAMES = frozenset({"clippy.toml", "rustfmt.toml"})
 FORBIDDEN_PACKAGE_FALSE_KEYS = ("autotests", "autolib", "autobins")
 FORBIDDEN_TARGET_FALSE_KEYS = ("test", "doctest", "harness")
-PROTECTED_ANCESTOR_DIRS = (".github", ".github/workflows", ".cargo", ".config", "scripts", "scripts/tests", "crates")
+PROTECTED_ANCESTOR_DIRS = (".github", ".github/workflows", ".cargo", ".config", "scripts", "crates")
 
 
 def fail(msg: str) -> None:

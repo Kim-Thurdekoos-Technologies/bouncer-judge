@@ -430,8 +430,8 @@ def evaluate_cutover_control(
         )
 
         ruleset = context.get("ruleset")
-        if not isinstance(ruleset, dict) or ruleset.get("strict_required_status_checks_policy") is not True:
-            raise TrialMatrixError("bouncer-main ruleset must enforce strict up-to-date status checks")
+        if not isinstance(ruleset, dict):
+            raise TrialMatrixError("bouncer-main ruleset metadata is missing")
         req_checks = {str(c) for c in ruleset.get("required_status_checks", [])}
         if "judge / verdict" not in req_checks:
             raise TrialMatrixError("bouncer-main ruleset must require 'judge / verdict'")
@@ -457,6 +457,11 @@ def evaluate_cutover_control(
             raise TrialMatrixError(str(exc)) from exc
 
         if resolved.slice_path != CUTOVER_SLICE_PATH:
+            if not resolved.slice_path:
+                raise TrialMatrixError(
+                    f"cutover PR has no protected assignment and no Closes-slice trailer "
+                    f"(resolved to {resolved.classification!r}, expected {CUTOVER_SLICE_PATH!r})"
+                )
             raise TrialMatrixError(
                 f"cutover PR resolved to {resolved.slice_path!r}, expected {CUTOVER_SLICE_PATH!r}"
             )

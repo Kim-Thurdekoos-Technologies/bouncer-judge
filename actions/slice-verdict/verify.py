@@ -27,7 +27,7 @@ POLICY_DIR = SLICE_GATE_DIR / "policy"
 if str(SLICE_GATE_DIR) not in sys.path:
     sys.path.insert(0, str(SLICE_GATE_DIR))
 
-from assignment import AssignmentError, resolve_pr_assignment  # noqa: E402
+from assignment import AssignmentError, allowed_maintainers, resolve_pr_assignment  # noqa: E402
 from collector import (  # noqa: E402
     DEFAULT_MAX_ITEM_BYTES,
     DEFAULT_MAX_STREAM_BYTES,
@@ -123,11 +123,14 @@ def _verify_one_pr(
             issue_metadata=dict(pr_ctx["issue_metadata"]),
             judge_policy=dict(pr_ctx["judge_policy"]),
             changed_file_blobs=pr_ctx.get("changed_file_blobs"),
+            pr_author=str(pr_ctx.get("pr_author", "")),
+            pr_reviews=pr_ctx.get("pr_reviews"),
+            pr_commits_all_maintainer_verified=bool(pr_ctx.get("pr_commits_all_maintainer_verified", False)),
         )
     except (AssignmentError, KeyError, TypeError, ValueError) as exc:
         raise VerdictError(f"assignment failed for PR #{pr_ctx.get('pr_number')}: {exc}") from exc
 
-    if resolved.classification in ("planning", "retirement", "pr_override"):
+    if resolved.classification in ("planning", "retirement", "pr_override", "governance"):
         return [
             {
                 "item": 0,
@@ -497,12 +500,21 @@ def _load_live_context(args: argparse.Namespace, ev_path: Path) -> dict[str, Any
     if len(ci_m) == 1:
         called_workflow_sha = ci_m[0]
 
-    # Fetch authoritative changed_paths, deleted_paths, and commit_messages per constituent PR
+    # Fetch authoritative changed_paths, deleted_paths, reviews, and commit_messages per constituent PR
     # directly from GitHub API (never trusting worker-authored path or commit lists).
+    maintainers = allowed_maintainers(judge_policy)
     constituent_prs: list[dict[str, Any]] = []
     for pr_num in pr_numbers:
         pr_files = _gh_api_paginated(f"/repos/{repo}/pulls/{pr_num}/files", token)
-        changed = sorted({str(f["filename"]) for f in pr_files if isinstance(f, dict) and f.get("filename")})
+        changed_set: set[str] = set()
+        for f in pr_files:
+            if not isinstance(f, dict):
+                continue
+            if f.get("filename"):
+                changed_set.add(str(f["filename"]))
+            if f.get("previous_filename"):
+                changed_set.add(str(f["previous_filename"]))
+        changed = sorted(changed_set)
         deleted = sorted(
             {
                 str(f["filename"])
@@ -526,6 +538,28 @@ def _load_live_context(args: argparse.Namespace, ev_path: Path) -> dict[str, Any
         ]
         pr_obj = _gh_api_json(f"/repos/{repo}/pulls/{pr_num}", token)
         pr_head = str((pr_obj.get("head") or {}).get("sha", head_sha)) if isinstance(pr_obj, dict) else head_sha
+        pr_author = str((pr_obj.get("user") or {}).get("login", "")) if isinstance(pr_obj, dict) else ""
+        pr_reviews_raw = _gh_api_paginated(f"/repos/{repo}/pulls/{pr_num}/reviews", token)
+        pr_reviews = [
+            {
+                "user_login": str((r.get("user") or {}).get("login", "")),
+                "state": str(r.get("state", "")),
+                "commit_id": str(r.get("commit_id", "")),
+                "body": str(r.get("body") or ""),
+            }
+            for r in pr_reviews_raw
+            if isinstance(r, dict)
+        ]
+        all_maintainer_verified = bool(pr_commits) and all(
+            isinstance(c, dict)
+            and bool(((c.get("commit") or {}).get("verification") or {}).get("verified"))
+            and str((c.get("author") or {}).get("login", "")).strip().lower() in maintainers
+            and (
+                str((c.get("committer") or {}).get("login", "")).strip().lower() in maintainers
+                or str((c.get("committer") or {}).get("login", "")).strip().lower() == "web-flow"
+            )
+            for c in pr_commits
+        )
         constituent_prs.append(
             {
                 "event_name": event_name,
@@ -537,6 +571,9 @@ def _load_live_context(args: argparse.Namespace, ev_path: Path) -> dict[str, Any
                 "deleted_paths": deleted,
                 "changed_file_blobs": file_blobs,
                 "commit_messages": [m for m in msgs if m],
+                "pr_author": pr_author,
+                "pr_reviews": pr_reviews,
+                "pr_commits_all_maintainer_verified": all_maintainer_verified,
                 "main_files": main_files,
                 "main_slice_markdowns": {k: v for k, v in main_files.items() if SLICE_PATH_RE.match(k)},
                 "issue_metadata": issue_metadata,

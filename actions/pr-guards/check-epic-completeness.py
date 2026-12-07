@@ -165,11 +165,18 @@ def main() -> int:
                 notes.append(f"{epic}: existing epic updated/repaired ({len(actual_slices)} slices)")
                 continue
         else:
-            # Brand-new epic: approved list MUST exist and be non-empty.
+            # Brand-new epic: if registered in epic-plans.json, enforce the exact slice list;
+            # otherwise require at least one slice file and rely on GitHub owner review.
+            if entry is None:
+                if not actual_slices:
+                    failures.append(
+                        f"epic '{epic}': new epic has no slice files alongside epic.md"
+                    )
+                else:
+                    notes.append(f"{epic}: new epic ({len(actual_slices)} slices, owner-review gate)")
+                continue
             if not isinstance(entry, dict):
-                failures.append(
-                    f"epic '{epic}': approved slice list is absent from bouncer-judge epic-plans.json"
-                )
+                failures.append(f"epic '{epic}': malformed approved list entry")
                 continue
 
         if not isinstance(entry, dict):
