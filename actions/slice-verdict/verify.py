@@ -122,11 +122,12 @@ def _verify_one_pr(
             main_files=dict(pr_ctx["main_files"]),
             issue_metadata=dict(pr_ctx["issue_metadata"]),
             judge_policy=dict(pr_ctx["judge_policy"]),
+            changed_file_blobs=pr_ctx.get("changed_file_blobs"),
         )
     except (AssignmentError, KeyError, TypeError, ValueError) as exc:
         raise VerdictError(f"assignment failed for PR #{pr_ctx.get('pr_number')}: {exc}") from exc
 
-    if resolved.classification in ("planning", "retirement"):
+    if resolved.classification in ("planning", "retirement", "pr_override"):
         return [
             {
                 "item": 0,
@@ -509,6 +510,14 @@ def _load_live_context(args: argparse.Namespace, ev_path: Path) -> dict[str, Any
                 if isinstance(f, dict) and f.get("status") == "removed" and f.get("filename")
             }
         )
+        file_blobs = {
+            str(f["filename"]): str(f.get("sha", "")).strip().lower()
+            for f in pr_files
+            if isinstance(f, dict)
+            and f.get("filename")
+            and f.get("status") in ("added", "modified")
+            and f.get("sha")
+        }
         pr_commits = _gh_api_paginated(f"/repos/{repo}/pulls/{pr_num}/commits", token)
         msgs = [
             str((c.get("commit") or {}).get("message", "")).strip()
@@ -526,6 +535,7 @@ def _load_live_context(args: argparse.Namespace, ev_path: Path) -> dict[str, Any
                 "main_sha": main_sha,
                 "changed_paths": changed,
                 "deleted_paths": deleted,
+                "changed_file_blobs": file_blobs,
                 "commit_messages": [m for m in msgs if m],
                 "main_files": main_files,
                 "main_slice_markdowns": {k: v for k, v in main_files.items() if SLICE_PATH_RE.match(k)},

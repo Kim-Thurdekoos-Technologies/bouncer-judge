@@ -569,6 +569,121 @@ class ActivationSlice02Tests(unittest.TestCase):
             with self.assertRaises(VerdictError):
                 run_privileged_verdict(evidence_path=ev_path, context=extra_file, candidate_dir=cand)
 
+    def test_pr_override_requires_exact_maintainer_blob_binding(self) -> None:
+        blob_sha = "cf004d1af885b46e85c125dba4f3e2030b68303f"
+        other_blob = "0" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cand = root / "candidate"
+            out_dir = root / "worker_out"
+            hook = cand / ".agents" / "hooks" / "worktree-guard.sh"
+            hook.parent.mkdir(parents=True)
+            hook.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+
+            col = collect_worker_evidence(
+                candidate_dir=cand,
+                output_dir=out_dir,
+                candidate_tree=TREE_SHA,
+                head_sha=SHA_HEAD,
+                base_sha=SHA_BASE,
+                run_id="99020",
+                run_attempt=1,
+                selectors=[],
+                changed_paths=[".agents/hooks/worktree-guard.sh"],
+            )
+            ev_path = out_dir / "worker-evidence.json"
+
+            override_entry = {
+                "repository": "Kim-Thurdekoos-Technologies/bouncer",
+                "pr_number": 207,
+                "changed_paths": [".agents/hooks/worktree-guard.sh"],
+                "deleted_paths": [],
+                "file_blob_shas": {".agents/hooks/worktree-guard.sh": blob_sha},
+                "approved_by": "athurdekoos",
+                "approval_credential": "maintainer",
+                "reason": "Fix Antigravity subagent worktree handling in worktree-guard.sh",
+            }
+            base_ctx = {
+                "event_name": "pull_request",
+                "repository": "Kim-Thurdekoos-Technologies/bouncer",
+                "pr_number": 207,
+                "head_sha": SHA_HEAD,
+                "main_sha": SHA_MAIN,
+                "authoritative_tree": TREE_SHA,
+                "run_id": "99020",
+                "run_attempt": 1,
+                "expected_evidence_sha256": col["evidence_sha256"],
+                "changed_paths": [".agents/hooks/worktree-guard.sh"],
+                "deleted_paths": [],
+                "changed_file_blobs": {".agents/hooks/worktree-guard.sh": blob_sha},
+                "commit_messages": ["Allow Antigravity subagent worktrees in worktree-guard"],
+                "main_files": {},
+                "issue_metadata": {},
+                "judge_policy": {
+                    "pr_assignments": [],
+                    "completed_slices": [],
+                    "pr_overrides": [override_entry],
+                },
+                "controls_path": str(POLICY_DIR / "controls.json"),
+                "pinned_controls_version": "2026-12-06-v2",
+            }
+
+            ok = run_privileged_verdict(evidence_path=ev_path, context=base_ctx)
+            self.assertEqual(ok["overall_status"], "PASS")
+            self.assertEqual(ok["items"][0]["test_names"], ["pr_override::approved"])
+
+            # Post-merge push event resolves the same approved PR override.
+            push_ctx = dict(base_ctx, event_name="push")
+            ok_push = run_privileged_verdict(evidence_path=ev_path, context=push_ctx)
+            self.assertEqual(ok_push["overall_status"], "PASS")
+
+            # 1-byte file edit (blob SHA mismatch) fails closed.
+            bad_blob = dict(base_ctx, changed_file_blobs={".agents/hooks/worktree-guard.sh": other_blob})
+            with self.assertRaises(VerdictError):
+                run_privileged_verdict(evidence_path=ev_path, context=bad_blob)
+
+            # Missing changed_file_blobs fails closed.
+            no_blobs = dict(base_ctx, changed_file_blobs=None)
+            with self.assertRaises(VerdictError):
+                run_privileged_verdict(evidence_path=ev_path, context=no_blobs)
+
+            # Different PR number fails closed.
+            other_pr = dict(base_ctx, pr_number=208)
+            with self.assertRaises(VerdictError):
+                run_privileged_verdict(evidence_path=ev_path, context=other_pr)
+
+            # Extra changed file fails closed.
+            extra_path = dict(
+                base_ctx,
+                changed_paths=[".agents/hooks/worktree-guard.sh", "scripts/ci.sh"],
+                changed_file_blobs={
+                    ".agents/hooks/worktree-guard.sh": blob_sha,
+                    "scripts/ci.sh": other_blob,
+                },
+            )
+            with self.assertRaises(VerdictError):
+                run_privileged_verdict(evidence_path=ev_path, context=extra_path)
+
+            # Bot actor fails closed.
+            bot_entry = dict(override_entry, approved_by="athurdekoos-bot")
+            bot_ctx = dict(base_ctx, judge_policy={"pr_assignments": [], "completed_slices": [], "pr_overrides": [bot_entry]})
+            with self.assertRaises(VerdictError):
+                run_privileged_verdict(evidence_path=ev_path, context=bot_ctx)
+
+            # Missing reason fails closed.
+            no_reason = dict(override_entry, reason="   ")
+            no_reason_ctx = dict(base_ctx, judge_policy={"pr_assignments": [], "completed_slices": [], "pr_overrides": [no_reason]})
+            with self.assertRaises(VerdictError):
+                run_privileged_verdict(evidence_path=ev_path, context=no_reason_ctx)
+
+            # Conflicting Closes-slice fails closed.
+            with_slice = dict(
+                base_ctx,
+                commit_messages=["Fix hook\n\nCloses-slice: issues/required-measurements/01-check-required-results.md"],
+            )
+            with self.assertRaises(VerdictError):
+                run_privileged_verdict(evidence_path=ev_path, context=with_slice)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

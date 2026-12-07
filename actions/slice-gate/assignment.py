@@ -14,6 +14,7 @@ PLANNING_ISSUE_RE = re.compile(
 SLICE_PATH_RE = re.compile(r"^issues/[a-z0-9][a-z0-9-]*/[0-9]{2}-[a-z0-9][a-z0-9-]*\.md$")
 CLOSES_SLICE_RE = re.compile(r"^Closes-slice:\s*(\S+)\s*$", re.MULTILINE)
 DOCS_ONLY_RE = re.compile(r"^(docs/.*|README\.md)$")
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 DISALLOWED_ACTORS = frozenset(
     {"athurdekoos-bot", "bouncer-builder", "shared-builder", "claude-bouncer", "shell-bouncer"}
@@ -28,7 +29,7 @@ class AssignmentError(ValueError):
 class ResolvedAssignment:
     event_name: str
     pr_number: int
-    classification: str  # "implementation" | "planning" | "retirement"
+    classification: str  # "implementation" | "planning" | "retirement" | "judge_pin_update" | "pr_override"
     slice_path: str | None
     planning_sha: str | None
     authorization_source: str
@@ -100,6 +101,7 @@ def resolve_pr_assignment(
     main_files: dict[str, str],
     issue_metadata: dict[str, dict[str, Any]],
     judge_policy: dict[str, Any],
+    changed_file_blobs: dict[str, str] | None = None,
 ) -> ResolvedAssignment:
     """Resolve and verify authorization for one constituent PR."""
     if event_name not in ("pull_request", "merge_group", "push"):
@@ -208,6 +210,95 @@ def resolve_pr_assignment(
                     authorization_source=f"judge-pin-update:{upd['approved_by']}",
                     contract=None,
                 )
+
+    # Maintainer PR override path: authorizes a specific implementation/tooling PR without a
+    # slice file when Mia records a pr_overrides entry in private bouncer-judge policy bound to
+    # exact repository, PR number, changed paths, deleted paths, and 40-hex git blob SHAs.
+    raw_pr_overrides = judge_policy.get("pr_overrides")
+    if raw_pr_overrides is not None:
+        if not isinstance(raw_pr_overrides, list):
+            raise AssignmentError("judge_policy.pr_overrides must be a list")
+        matched_pr_overrides = [
+            ov
+            for ov in raw_pr_overrides
+            if isinstance(ov, dict)
+            and ov.get("repository") == repository
+            and ov.get("pr_number") == pr_number
+        ]
+        if len(matched_pr_overrides) > 1:
+            raise AssignmentError(
+                f"PR #{pr_number} matches multiple pr_overrides entries in bouncer-judge policy"
+            )
+        if len(matched_pr_overrides) == 1:
+            ov = matched_pr_overrides[0]
+            _verify_maintainer_actor(
+                str(ov.get("approved_by", "")),
+                str(ov.get("approval_credential", "")),
+            )
+            if not str(ov.get("reason", "")).strip():
+                raise AssignmentError(f"pr_overrides entry for PR #{pr_number} requires a non-empty reason")
+            if requested_slices:
+                raise AssignmentError(
+                    f"pr_overrides entry for PR #{pr_number} cannot bypass explicit Closes-slice: {requested_slices}"
+                )
+            ov_paths = ov.get("changed_paths")
+            ov_deleted = ov.get("deleted_paths", [])
+            ov_blobs = ov.get("file_blob_shas")
+            if (
+                not isinstance(ov_paths, list)
+                or not ov_paths
+                or not all(isinstance(p, str) and p.strip() for p in ov_paths)
+            ):
+                raise AssignmentError(f"pr_overrides entry for PR #{pr_number} has invalid changed_paths")
+            if not isinstance(ov_deleted, list) or not all(isinstance(p, str) and p.strip() for p in ov_deleted):
+                raise AssignmentError(f"pr_overrides entry for PR #{pr_number} has invalid deleted_paths")
+            if not set(ov_deleted).issubset(set(ov_paths)):
+                raise AssignmentError(
+                    f"pr_overrides entry for PR #{pr_number} lists deleted_paths outside changed_paths"
+                )
+            if any(PLANNING_ISSUE_RE.match(p) or p == "PLAN.md" for p in ov_paths):
+                raise AssignmentError(
+                    f"pr_overrides entry for PR #{pr_number} may not authorize planning paths"
+                )
+            if sorted(set(changed_paths)) != sorted(set(ov_paths)):
+                raise AssignmentError(
+                    f"PR #{pr_number} changed_paths {sorted(set(changed_paths))} != "
+                    f"approved pr_overrides paths {sorted(set(ov_paths))}"
+                )
+            if sorted(set(deleted_paths)) != sorted(set(ov_deleted)):
+                raise AssignmentError(
+                    f"PR #{pr_number} deleted_paths {sorted(set(deleted_paths))} != "
+                    f"approved pr_overrides deleted_paths {sorted(set(ov_deleted))}"
+                )
+            expected_blob_paths = sorted(set(ov_paths) - set(ov_deleted))
+            if not isinstance(ov_blobs, dict) or sorted(ov_blobs.keys()) != expected_blob_paths:
+                raise AssignmentError(
+                    f"pr_overrides entry for PR #{pr_number} file_blob_shas keys must match non-deleted paths"
+                )
+            if not isinstance(changed_file_blobs, dict) or sorted(changed_file_blobs.keys()) != expected_blob_paths:
+                raise AssignmentError(
+                    f"PR #{pr_number} missing authoritative file blob SHAs for pr_overrides verification"
+                )
+            for path in expected_blob_paths:
+                want_sha = str(ov_blobs[path]).strip().lower()
+                got_sha = str(changed_file_blobs[path]).strip().lower()
+                if not HEX40_RE.match(want_sha) or not HEX40_RE.match(got_sha):
+                    raise AssignmentError(
+                        f"pr_overrides entry for PR #{pr_number} has invalid 40-hex blob SHA for {path!r}"
+                    )
+                if got_sha != want_sha:
+                    raise AssignmentError(
+                        f"PR #{pr_number} blob SHA mismatch for {path!r}: got {got_sha}, expected {want_sha}"
+                    )
+            return ResolvedAssignment(
+                event_name=event_name,
+                pr_number=pr_number,
+                classification="pr_override",
+                slice_path=None,
+                planning_sha=main_sha,
+                authorization_source=f"pr-override:{ov['approved_by']}",
+                contract=None,
+            )
 
     # Implementation PR path: check explicit Mia-owned override first, then GitHub-native
     # approved-to-build authorization on the frozen main slice (J5).
@@ -325,6 +416,7 @@ def resolve_event_assignments(
                 main_files=main_files,
                 issue_metadata=issue_metadata,
                 judge_policy=judge_policy,
+                changed_file_blobs=pr.get("changed_file_blobs"),
             )
         )
     return results
