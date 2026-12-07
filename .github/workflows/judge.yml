@@ -121,7 +121,7 @@ jobs:
           name: slice-worker-evidence
           path: ${{ runner.temp }}/slice-worker-in
       - name: Verify slice provenance, authorization, and strength
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-verdict@9d211da549f7e25186b555dafcb3003754df4e74
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-verdict@a77036906826779c9d424db152de47e7f009542f
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
