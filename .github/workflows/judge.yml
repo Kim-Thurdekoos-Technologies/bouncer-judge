@@ -36,7 +36,7 @@ jobs:
       - name: Download every dependency named in Cargo.lock
         run: cargo fetch --locked
       - name: Enforce mixed-PR, epic-completeness, and deleted/ignored test guards
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@7cbc588b9c250b7e130b260c0707eb9cb8c51e9d
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@6ad508c90d478507d91bc137e06f0eb67dc000ee
         with:
           event-name: ${{ github.event_name }}
           repository: ${{ github.repository }}
@@ -121,7 +121,7 @@ jobs:
           name: slice-worker-evidence
           path: ${{ runner.temp }}/slice-worker-in
       - name: Verify slice provenance, authorization, and strength
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-verdict@a77036906826779c9d424db152de47e7f009542f
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-verdict@6ad508c90d478507d91bc137e06f0eb67dc000ee
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
