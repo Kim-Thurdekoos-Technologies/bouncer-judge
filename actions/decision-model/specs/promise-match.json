@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "spec_id": "promise-match-v1",
+  "category_slot": "promise-match",
+  "lifecycle": "shadow",
+  "calibrated_model": "glide_ro27",
+  "phase": "post_deterministic_ci",
+  "deterministic_preconditions": [
+    "deterministic_ci_checks_green",
+    "slice_verdict_passed",
+    "candidate_tree_verified"
+  ],
+  "why_not_deterministic": "Verifying whether verified test names and diff behavior semantically establish each natural-language Done when criterion requires judgment beyond static rules.",
+  "short_circuit_when": [
+    {
+      "condition": "deterministic_prerequisites_failed",
+      "verdict": "block"
+    },
+    {
+      "condition": "done_when_criteria_empty",
+      "verdict": "block"
+    }
+  ],
+  "state_slice": {
+    "include": [
+      "policy",
+      "slice_contract",
+      "verified_evidence",
+      "diff"
+    ],
+    "untrusted_fields": [],
+    "max_packet_tokens": 12000
+  },
+  "policy": {
+    "rubric": "Approve a Done when criterion only when verified_evidence and diff establish that the required behavior is implemented and directly exercised by verified checks. Do not infer compliance from unverified prose, stubbed assertions, or unrelated checks. When evidence is missing or ambiguous, return an uncertain probability near 0.50 rather than guessing.",
+    "positive_example": "Criterion requires rejecting invalid tokens; diff adds token validation and verified_evidence lists a verified check exercising invalid token rejection.",
+    "negative_example": "Criterion requires rejecting invalid tokens; diff only adds a comment and verified_evidence lists an unrelated formatting check.",
+    "thresholds": {
+      "block_max": 0.15,
+      "pass_min": 0.85
+    },
+    "verdict_map": {
+      "true": "pass",
+      "false": "block",
+      "unsure": "unsure"
+    }
+  },
+  "shape": "per_item_noul",
+  "questions": [
+    {
+      "id": "criterion_established",
+      "type": "noul",
+      "instructions": "Does the verified test evidence establish this approved Done when criterion: {criterion}",
+      "true_means": "Verified evidence and diff clearly establish that this specific Done when criterion is implemented and exercised.",
+      "false_means": "Verified evidence or diff omits, contradicts, or fails to substantiate this specific Done when criterion.",
+      "thresholds": {
+        "block_max": 0.15,
+        "pass_min": 0.85
+      },
+      "verdict_map": {
+        "true": "pass",
+        "false": "block",
+        "unsure": "unsure"
+      }
+    }
+  ],
+  "tree": null,
+  "aggregation": "strict_and",
+  "lineage": {
+    "parent_hashes": [],
+    "author": "bouncer-judge"
+  },
+  "control_refs": [
+    "evals/controls/promise-match.json"
+  ]
+}

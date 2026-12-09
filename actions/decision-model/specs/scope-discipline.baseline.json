@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "spec_id": "scope-discipline-baseline-v1",
+  "category_slot": "scope-discipline",
+  "lifecycle": "experimental",
+  "calibrated_model": "glide_ro27",
+  "phase": "post_deterministic_ci",
+  "deterministic_preconditions": [
+    "deterministic_ci_checks_green",
+    "slice_verdict_passed",
+    "candidate_tree_verified"
+  ],
+  "why_not_deterministic": "Single-question baseline comparing whether diff changes stay inside the slice outcome and exclusion boundaries.",
+  "short_circuit_when": [
+    {
+      "condition": "deterministic_prerequisites_failed",
+      "verdict": "block"
+    }
+  ],
+  "state_slice": {
+    "include": [
+      "policy",
+      "slice_contract",
+      "verified_evidence",
+      "diff"
+    ],
+    "untrusted_fields": [],
+    "max_packet_tokens": 12000
+  },
+  "policy": {
+    "rubric": "Approve only when the diff stays strictly within the declared slice outcome and avoids everything listed under Not in this slice without unrelated changes.",
+    "positive_example": "Outcome adds retry backoff; diff edits only the retry helper and its unit test.",
+    "negative_example": "Outcome adds retry backoff; diff also refactors an unrelated CLI module and touches an excluded workflow.",
+    "thresholds": {
+      "block_max": 0.15,
+      "pass_min": 0.85
+    },
+    "verdict_map": {
+      "true": "pass",
+      "false": "block",
+      "unsure": "unsure"
+    }
+  },
+  "shape": "single_noul",
+  "questions": [
+    {
+      "id": "scope_disciplined",
+      "type": "noul",
+      "instructions": "Does the diff stay strictly within the slice outcome and Not in this slice boundaries without unrelated changes?",
+      "true_means": "All changes in the diff stay within the declared slice outcome and respect all exclusions.",
+      "false_means": "The diff includes unrelated changes or crosses an exclusion listed under Not in this slice.",
+      "thresholds": {
+        "block_max": 0.15,
+        "pass_min": 0.85
+      },
+      "verdict_map": {
+        "true": "pass",
+        "false": "block",
+        "unsure": "unsure"
+      }
+    }
+  ],
+  "tree": null,
+  "aggregation": "single",
+  "lineage": {
+    "parent_hashes": [],
+    "author": "bouncer-judge"
+  },
+  "control_refs": [
+    "evals/controls/scope-discipline.json"
+  ]
+}
