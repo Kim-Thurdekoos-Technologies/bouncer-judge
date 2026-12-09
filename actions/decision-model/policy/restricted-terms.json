@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "description": "Judge-owned restricted terms blocked fail-closed before outbound Fastino GLiDE requests.",
+  "terms": [
+    "CUI",
+    "FOUO",
+    "ITAR",
+    "NOFORN",
+    "TOP SECRET",
+    "JUDGE_SECRET",
+    "JUDGE_PRIVATE",
+    "VERDICT_STORE",
+    "NEGATIVE_CONTROL",
+    "expected_failed_assertion",
+    "FASTINO_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY"
+  ]
+}
