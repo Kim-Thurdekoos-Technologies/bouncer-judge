@@ -85,3 +85,5 @@ tooling. The comparator protects the core Cargo/CI config, `CODEOWNERS`, `script
 profile safety settings, member crate lint inheritance, and the caller workflow template. No AI
 model blocks merges; judge checks are strictly deterministic.
 [Judge coverage backlog](https://github.com/Kim-Thurdekoos-Technologies/bouncer/issues/34) · [Deterministic slice contract](https://github.com/Kim-Thurdekoos-Technologies/bouncer/blob/main/docs/done-when-contract.md) · [Slice judgment epic](https://github.com/Kim-Thurdekoos-Technologies/bouncer/issues/60)
+
+<!-- Phase 3 merge-lock ruleset trial; will close immediately -->
