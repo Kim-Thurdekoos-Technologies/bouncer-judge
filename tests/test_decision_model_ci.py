@@ -661,6 +661,158 @@ class DecisionModelCITests(unittest.TestCase):
         )
         self.assertEqual(anc_proc.returncode, 0, f"pinned SHA {pinned_sha} is not an ancestor of HEAD")
 
+    def test_load_cli_inputs_diverged_git_repo_null_fields_and_merge_group(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+
+            def _git(*cmd: str) -> str:
+                proc = subprocess.run(
+                    [
+                        "git", "-C", str(repo),
+                        "-c", "commit.gpgsign=false",
+                        "-c", "user.name=Test",
+                        "-c", "user.email=test@example.com",
+                        *cmd,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                return proc.stdout.strip()
+
+            _git("init", "-b", "main")
+            (repo / "crates" / "core" / "src").mkdir(parents=True)
+            (repo / "issues" / "retry").mkdir(parents=True)
+            (repo / "crates" / "core" / "src" / "lib.rs").write_text("pub fn ok() -> bool { true }\n", encoding="utf-8")
+            (repo / "issues" / "retry" / "01-backoff.md").write_text(SAMPLE_CONTRACT, encoding="utf-8")
+            _git("add", ".")
+            _git("commit", "-m", "initial commit on main")
+            fork_sha = _git("rev-parse", "HEAD")
+
+            # Advance main with a diverged commit that MUST NOT leak into PR diff_files.
+            (repo / "crates" / "core" / "src" / "main_only.rs").write_text("pub fn landed_on_main() {}\n", encoding="utf-8")
+            _git("add", ".")
+            _git("commit", "-m", "diverged commit on main")
+            base_sha = _git("rev-parse", "HEAD")
+
+            # Create PR branch from fork_sha (before diverged main commit).
+            _git("checkout", "-b", "feat/retry", fork_sha)
+            (repo / "crates" / "core" / "src" / "retry.rs").write_text("pub fn backoff_ms(n: u32) -> u64 { 100 << n }\n", encoding="utf-8")
+            _git("add", ".")
+            _git("commit", "-m", "Add retry backoff\n\nImplements exponential backoff.\n\nCloses-slice: issues/retry/01-backoff.md")
+            head_sha = _git("rev-parse", "HEAD")
+
+            ev_file = Path(tmp) / "evidence.json"
+            ev_file.write_text(json.dumps({"overall_status": "PASS", "candidate_tree": TREE_SHA, "run_id": "82099"}), encoding="utf-8")
+
+            # 1) Normal pull_request event via GITHUB_EVENT_PATH: three-dot diff excludes main_only.rs.
+            pr_event_path = Path(tmp) / "event-pr.json"
+            pr_event_path.write_text(
+                json.dumps(
+                    {
+                        "repository": {"full_name": REPO_NAME},
+                        "pull_request": {
+                            "number": 42,
+                            "title": "Add retry backoff",
+                            "body": "Implements bounded exponential retry backoff.",
+                            "base": {"sha": base_sha},
+                            "head": {"sha": head_sha},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            args = run_ci._parse_args(["--evidence-file", str(ev_file)])
+            ctx = run_ci._load_cli_inputs(args, repo_dir=repo, env={"GITHUB_EVENT_PATH": str(pr_event_path)})
+            self.assertEqual(ctx["repository"], REPO_NAME)
+            self.assertEqual(ctx["pr_number"], 42)
+            self.assertEqual(ctx["pr_title"], "Add retry backoff")
+            self.assertEqual(ctx["pr_body"], "Implements bounded exponential retry backoff.")
+            self.assertIn("crates/core/src/retry.rs", ctx["diff_files"])
+            self.assertNotIn("crates/core/src/main_only.rs", ctx["diff_files"])
+            self.assertEqual(ctx["done_when_criteria"], list(SAMPLE_CRITERIA))
+            self.assertIn("Retry backoff", ctx["slice_contract"])
+
+            # 2) pull_request event with explicit null title/body MUST coerce to "" (never "None").
+            null_event_path = Path(tmp) / "event-null.json"
+            null_event_path.write_text(
+                json.dumps(
+                    {
+                        "repository": {"full_name": REPO_NAME},
+                        "pull_request": {
+                            "number": 43,
+                            "title": None,
+                            "body": None,
+                            "base": {"sha": base_sha},
+                            "head": {"sha": head_sha},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ctx_null = run_ci._load_cli_inputs(args, repo_dir=repo, env={"GITHUB_EVENT_PATH": str(null_event_path)})
+            self.assertEqual(ctx_null["pr_title"], "")
+            self.assertEqual(ctx_null["pr_body"], "")
+            self.assertNotEqual(ctx_null["pr_body"], "None")
+            self.assertEqual(ctx_null["done_when_criteria"], list(SAMPLE_CRITERIA))
+
+            # 3) merge_group event WITH mocked GitHub commits/{head_sha}/pulls lookup.
+            mg_event_path = Path(tmp) / "event-mg.json"
+            mg_event_path.write_text(
+                json.dumps(
+                    {
+                        "repository": {"full_name": REPO_NAME},
+                        "merge_group": {"base_sha": base_sha, "head_sha": head_sha},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            get_calls: list[str] = []
+
+            def _ok_pulls(url: str, headers: Mapping[str, str], timeout: float) -> client_mod.TransportResponse:
+                get_calls.append(url)
+                body = json.dumps([{"number": 77, "title": "API PR Title", "body": "API PR Body"}]).encode("utf-8")
+                return client_mod.TransportResponse(status=200, headers=(), body=body)
+
+            ctx_mg_api = run_ci._load_cli_inputs(
+                args,
+                repo_dir=repo,
+                env={"GITHUB_EVENT_PATH": str(mg_event_path), "GITHUB_TOKEN": FAKE_GH_TOKEN},
+                github_get_transport=_ok_pulls,
+            )
+            self.assertEqual(get_calls, [f"https://api.github.com/repos/{REPO_NAME}/commits/{head_sha}/pulls"])
+            self.assertEqual(ctx_mg_api["pr_number"], 77)
+            self.assertEqual(ctx_mg_api["pr_title"], "API PR Title")
+            self.assertEqual(ctx_mg_api["pr_body"], "API PR Body")
+            self.assertIn("crates/core/src/retry.rs", ctx_mg_api["diff_files"])
+            self.assertNotIn("crates/core/src/main_only.rs", ctx_mg_api["diff_files"])
+            self.assertEqual(ctx_mg_api["done_when_criteria"], list(SAMPLE_CRITERIA))
+
+            # 3b) Redirect on commits/{head_sha}/pulls MUST be refused fail-closed.
+            def _redir_pulls(url: str, headers: Mapping[str, str], timeout: float) -> client_mod.TransportResponse:
+                return client_mod.TransportResponse(status=302, headers=(("Location", "https://evil.example"),), body=b"")
+
+            with self.assertRaises(run_ci.GithubPublishError) as ctx_red:
+                run_ci._load_cli_inputs(
+                    args,
+                    repo_dir=repo,
+                    env={"GITHUB_EVENT_PATH": str(mg_event_path), "GITHUB_TOKEN": FAKE_GH_TOKEN},
+                    github_get_transport=_redir_pulls,
+                )
+            self.assertEqual(ctx_red.exception.error_code, "redirect_refused")
+
+            # 4) merge_group event WITHOUT API lookup falls back to commit subject/messages & resolves Closes-slice.
+            ctx_mg_fb = run_ci._load_cli_inputs(
+                args,
+                repo_dir=repo,
+                env={"GITHUB_EVENT_PATH": str(mg_event_path)},
+            )
+            self.assertEqual(ctx_mg_fb["pr_title"], "Add retry backoff")
+            self.assertIn("Closes-slice: issues/retry/01-backoff.md", ctx_mg_fb["pr_body"])
+            self.assertNotIn("crates/core/src/main_only.rs", ctx_mg_fb["diff_files"])
+            self.assertEqual(ctx_mg_fb["done_when_criteria"], list(SAMPLE_CRITERIA))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -52,6 +52,7 @@ _ALLOWED_RETENTION = frozenset({"not-stored", "zero", "stored", "unconfirmed", "
 
 PathLike = Union[str, Path]
 GithubTransportFn = Callable[[str, bytes, Mapping[str, str], float], client_mod.TransportResponse]
+GithubGetTransportFn = Callable[[str, Mapping[str, str], float], client_mod.TransportResponse]
 
 
 class PublicIsolationError(ValueError):
@@ -237,6 +238,71 @@ def _github_urllib_transport(url: str, body: bytes, headers: Mapping[str, str], 
         return client_mod.TransportResponse(status=int(exc.code), headers=tuple(exc.headers.items()) if exc.headers else (), body=exc.read() or b"")
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise GithubPublishError("GitHub Checks API transport failed", error_code="github_transport_error") from exc
+
+
+def _github_urllib_get_transport(url: str, headers: Mapping[str, str], timeout: float) -> client_mod.TransportResponse:
+    req = urllib.request.Request(url, headers=dict(headers), method="GET")
+    try:
+        with urllib.request.build_opener(_NoRedirectHandler()).open(req, timeout=timeout) as resp:
+            status = int(getattr(resp, "status", resp.getcode()))
+            if 300 <= status < 400:
+                raise GithubPublishError(f"GitHub API HTTP {status} redirect refused", error_code="redirect_refused", http_status=status)
+            return client_mod.TransportResponse(status=status, headers=tuple(resp.headers.items()), body=resp.read())
+    except GithubPublishError:
+        raise
+    except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            raise GithubPublishError(f"GitHub API HTTP {exc.code} redirect refused", error_code="redirect_refused", http_status=exc.code) from exc
+        return client_mod.TransportResponse(status=int(exc.code), headers=tuple(exc.headers.items()) if exc.headers else (), body=exc.read() or b"")
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise GithubPublishError("GitHub API GET transport failed", error_code="github_transport_error") from exc
+
+
+def _fetch_commit_pr_metadata(
+    repository: str,
+    head_sha: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    transport: GithubGetTransportFn | None = None,
+    timeout_seconds: float = 15.0,
+) -> tuple[str, str, int] | None:
+    """Resolve PR (title, body, number) for a commit SHA on merge_group events without following redirects."""
+    try:
+        repo, sha = _validate_repo_and_sha(repository, head_sha)
+    except GithubPublishError:
+        return None
+    raw_tok = (os.environ if env is None else env).get(GITHUB_TOKEN_ENV_VAR, "")
+    token = raw_tok.strip() if isinstance(raw_tok, str) else ""
+    if not token:
+        return None
+    url = f"{GITHUB_API_BASE}/repos/{repo}/commits/{sha}/pulls"
+    headers = {
+        "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": GITHUB_API_VERSION, "User-Agent": "bouncer-judge-decision-model",
+    }
+    fetch = transport or _github_urllib_get_transport
+    try:
+        resp = fetch(url, headers, float(timeout_seconds))
+    except GithubPublishError as exc:
+        if exc.error_code == "redirect_refused":
+            raise
+        return None
+    if 300 <= resp.status < 400:
+        raise GithubPublishError(f"GitHub API HTTP {resp.status} redirect refused", error_code="redirect_refused", http_status=resp.status)
+    if not (200 <= resp.status < 300):
+        return None
+    try:
+        data = json.loads(resp.body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, list) or not data or not isinstance(data[0], Mapping):
+        return None
+    first = data[0]
+    try:
+        pr_num = int(first.get("number") or 0)
+    except (TypeError, ValueError):
+        pr_num = 0
+    return str(first.get("title") or ""), str(first.get("body") or ""), pr_num
 
 
 def publish_check_runs(
@@ -474,9 +540,17 @@ def run_ci_checks(
     }
 
 
-def _load_cli_inputs(args: argparse.Namespace) -> dict[str, Any]:
+def _load_cli_inputs(
+    args: argparse.Namespace,
+    *,
+    repo_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    github_get_transport: GithubGetTransportFn | None = None,
+) -> dict[str, Any]:
+    env_map = os.environ if env is None else env
+    cwd = repo_dir if repo_dir is not None else Path.cwd()
     event_data: dict[str, Any] = {}
-    ev_path = args.event_json or os.environ.get("GITHUB_EVENT_PATH", "")
+    ev_path = args.event_json or env_map.get("GITHUB_EVENT_PATH", "")
     if ev_path and os.path.lexists(ev_path):
         try:
             parsed = json.loads(_read_regular_text(ev_path))
@@ -485,9 +559,14 @@ def _load_cli_inputs(args: argparse.Namespace) -> dict[str, Any]:
             event_data = {}
 
     pr_obj = event_data.get("pull_request") if isinstance(event_data.get("pull_request"), dict) else {}
-    repo = args.repository or os.environ.get("GITHUB_REPOSITORY", "") or str((event_data.get("repository") or {}).get("full_name", ""))
-    head_sha = args.head_sha or str((pr_obj.get("head") or {}).get("sha", "")) or os.environ.get("GITHUB_SHA", "")
-    base_sha = args.base_sha or str((pr_obj.get("base") or {}).get("sha", ""))
+    mg_obj = event_data.get("merge_group") if isinstance(event_data.get("merge_group"), dict) else {}
+    repo_obj = event_data.get("repository") if isinstance(event_data.get("repository"), dict) else {}
+    pr_head = pr_obj.get("head") if isinstance(pr_obj.get("head"), dict) else {}
+    pr_base = pr_obj.get("base") if isinstance(pr_obj.get("base"), dict) else {}
+
+    repo = args.repository or env_map.get("GITHUB_REPOSITORY", "") or str(repo_obj.get("full_name") or "")
+    head_sha = args.head_sha or str(pr_head.get("sha") or "") or str(mg_obj.get("head_sha") or "") or env_map.get("GITHUB_SHA", "")
+    base_sha = args.base_sha or str(pr_base.get("sha") or "") or str(mg_obj.get("base_sha") or "")
     try:
         pr_number = int(args.pr_number or pr_obj.get("number") or 0)
     except ValueError:
@@ -501,6 +580,8 @@ def _load_cli_inputs(args: argparse.Namespace) -> dict[str, Any]:
             evidence = None
 
     commit_messages: list[str] = []
+    if _SHA40_RE.fullmatch(base_sha) and _SHA40_RE.fullmatch(head_sha):
+        commit_messages = [m.strip() for m in _git_readonly(cwd, ["log", "--format=%B%x1e", f"{base_sha}..{head_sha}"]).split("\x1e") if m.strip()]
     diff_files: dict[str, str] = {}
     if args.diff_file:
         raw_d = _read_regular_text(args.diff_file)
@@ -515,8 +596,23 @@ def _load_cli_inputs(args: argparse.Namespace) -> dict[str, Any]:
         else:
             diff_files = _parse_unified_diff(raw_d)
     elif _SHA40_RE.fullmatch(base_sha) and _SHA40_RE.fullmatch(head_sha):
-        diff_files = _parse_unified_diff(_git_readonly(Path.cwd(), ["diff", "--no-ext-diff", "--no-textconv", "--unified=3", base_sha, head_sha]))
-        commit_messages = [m.strip() for m in _git_readonly(Path.cwd(), ["log", "--format=%B%x1e", f"{base_sha}..{head_sha}"]).split("\x1e") if m.strip()]
+        diff_files = _parse_unified_diff(_git_readonly(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--unified=3", f"{base_sha}...{head_sha}"]))
+
+    if pr_obj:
+        pr_title = str(pr_obj.get("title") or "")
+        pr_body = str(pr_obj.get("body") or "")
+    else:
+        fetched = _fetch_commit_pr_metadata(repo, head_sha, env=env_map, transport=github_get_transport)
+        if fetched is not None:
+            pr_title, pr_body, fetched_num = fetched
+            if pr_number == 0 and fetched_num > 0:
+                pr_number = fetched_num
+        elif commit_messages:
+            first_lines = [ln.strip() for ln in commit_messages[0].splitlines() if ln.strip()]
+            pr_title = first_lines[0] if first_lines else ""
+            pr_body = "\n\n".join(commit_messages)
+        else:
+            pr_title, pr_body = "", ""
 
     slice_contract, done_when = "", []
     if args.contract_file:
@@ -526,14 +622,14 @@ def _load_cli_inputs(args: argparse.Namespace) -> dict[str, Any]:
         except json.JSONDecodeError:
             pc = None
         if isinstance(pc, dict):
-            slice_contract = str(pc.get("slice_contract", ""))
+            slice_contract = str(pc.get("slice_contract") or "")
             done_when = [str(x) for x in pc.get("done_when_criteria", [])] if isinstance(pc.get("done_when_criteria"), list) else []
         else:
             slice_contract, done_when = raw_c, _parse_done_when_criteria(raw_c)
     elif _SHA40_RE.fullmatch(base_sha):
-        m_slice = re.search(r"(?im)^Closes-slice:\s*(\S+)\s*$", "\n".join(commit_messages + [str(pr_obj.get("body", ""))]))
+        m_slice = re.search(r"(?im)^Closes-slice:\s*(\S+)\s*$", "\n".join(commit_messages + [pr_body]))
         if m_slice and _SLICE_PATH_RE.fullmatch(m_slice.group(1)):
-            slice_contract = _git_readonly(Path.cwd(), ["show", f"{base_sha}:{m_slice.group(1)}"])
+            slice_contract = _git_readonly(cwd, ["show", f"{base_sha}:{m_slice.group(1)}"])
             done_when = _parse_done_when_criteria(slice_contract)
 
     mutants: list[dict[str, Any]] = []
@@ -544,7 +640,7 @@ def _load_cli_inputs(args: argparse.Namespace) -> dict[str, Any]:
 
     return {
         "repository": repo, "head_sha": head_sha, "base_sha": base_sha, "pr_number": pr_number,
-        "pr_title": str(pr_obj.get("title", "")), "pr_body": str(pr_obj.get("body", "")),
+        "pr_title": pr_title, "pr_body": pr_body,
         "evidence": evidence, "diff_files": diff_files, "commit_messages": commit_messages,
         "slice_contract": slice_contract, "done_when_criteria": done_when, "mutants": mutants,
     }
