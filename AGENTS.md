@@ -10,7 +10,9 @@ comparators, PR guards, deterministic slice-gate policy, and decision-model eval
 Changes to `bouncer`'s caller pin (`.github/workflows/ci.yml`) happen separately in `bouncer`
 after a `bouncer-judge` PR merges; this sandbox cannot access `bouncer`.
 
-**White room.** Never open Stage Manager's code or `proj-mgmt` (not mounted in this sandbox).
+For decision-model checks (`decision-model / *`), see `docs/decision-model-design-principles.md`
+(PR `#87`) and `docs/RFD-decision-model.md` (PR `#88`); before those PRs merge, local copies sit in
+the main checkout's gitignored `.judge-dev/` directory.
 
 ## Commands
 
@@ -27,9 +29,10 @@ after a `bouncer-judge` PR merges; this sandbox cannot access `bouncer`.
 
 ## Issues and workflow
 
-- Track work with **native GitHub Issues** (`gh issue list`). Builders have read-only issue access
-  and never create or edit issues or labels. Reference the issue in commits/PRs (for example
-  `Fixes #30`).
+- Track work with **native GitHub Issues** (`gh issue list --label ready`). Builders have read-only
+  issue access and never create or edit issues or labels. Every `slice` labeled `ready` is
+  self-contained inside `bouncer-judge` (cross-repo `bouncer` SHA pins stay on parent `epic`
+  Coordinator Rollout Checklists). Reference the issue in commits/PRs (for example `Fixes #30`).
 - **Work in your own worktree**, created via `just agent <name>`. Never edit the `main` checkout or
   another agent's worktree. `scripts/guard.sh` and the edit hooks enforce this.
 - **Keep changes small and tested** (one clear purpose, ~400 lines max). Every new behavior comes
@@ -50,8 +53,9 @@ after a `bouncer-judge` PR merges; this sandbox cannot access `bouncer`.
 ## Secrets and live evals
 
 - Never commit `.env` files, API keys, or tokens. `.githooks/pre-commit` and `just check` run `gitleaks`.
-- Live decision-model API keys stay **container-only** outside git in `~/.config/bouncer-judge/eval.env`
-  (mode `0600`). `just check` must always stay deterministic and offline; only `just eval --live` reads `eval.env`.
+- Live Fastino GLiDE API keys (`FASTINO_API_KEY=fast_sk_...`) stay **container-only** outside git
+  in `~/.config/bouncer-judge/eval.env` (mode `0600`). `just check` must always stay deterministic
+  and offline; only `just eval --live` reads `eval.env`.
 
 ## Merge review
 
