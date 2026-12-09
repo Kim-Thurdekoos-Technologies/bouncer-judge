@@ -675,7 +675,17 @@ def _parse_control_file(raw: Any, *, source: Path, tier: str) -> tuple[str, str,
         raw_levels = item.get("levels", ())
         if isinstance(raw_levels, (str, bytes)) or not isinstance(raw_levels, Sequence):
             raise ControlLoadError(f"{source}: case {cid!r} levels must be a list of strings")
-        levels = tuple(str(x) for x in raw_levels)
+        if any(not isinstance(x, str) or not x.strip() for x in raw_levels):
+            raise ControlLoadError(f"{source}: case {cid!r} levels entries must be non-empty strings")
+        levels = tuple(x.strip() for x in raw_levels)
+        if len(set(levels)) != len(levels):
+            raise ControlLoadError(f"{source}: case {cid!r} levels must be unique")
+        if qtype == "score" and len(levels) < 2:
+            raise ControlLoadError(f"{source}: score case {cid!r} requires at least 2 levels")
+        if exp_lvl is not None and exp_lvl >= len(levels):
+            raise ControlLoadError(
+                f"{source}: case {cid!r} expected_level_index={exp_lvl} out of range for {len(levels)} levels"
+            )
 
         parsed.append(
             ControlCase(
@@ -776,7 +786,7 @@ def _replay_client(
     answers: Mapping[str, Any],
     *,
     serving_model: str = client_mod.PINNED_SERVING_MODEL,
-    retention: str = "not-stored",
+    retention: str | None = "not-stored",
     request_id: str = "req-cal-replay",
 ) -> client_mod.FastinoClient:
     def _transport(url: str, body: bytes, headers: Mapping[str, str], timeout: float) -> client_mod.TransportResponse:
@@ -789,9 +799,12 @@ def _replay_client(
                 "usage": {"input_tokens": 200, "output_tokens": 0},
             }
         ).encode("utf-8")
+        resp_headers: list[tuple[str, str]] = [("X-Request-Id", request_id)]
+        if retention is not None:
+            resp_headers.insert(0, ("X-Fastino-Data-Retention", retention))
         return client_mod.TransportResponse(
             status=200,
-            headers=(("X-Fastino-Data-Retention", retention), ("X-Request-Id", request_id)),
+            headers=tuple(resp_headers),
             body=payload,
         )
 
@@ -815,7 +828,8 @@ def _evaluate_noul_case(
     if mode == "offline":
         serving = str(case.replay.get("serving_model", client_mod.PINNED_SERVING_MODEL))
         answers = case.replay.get("answers", {})
-        cli = _replay_client(answers, serving_model=serving, request_id=f"replay-{case.case_id}")
+        ret = case.replay.get("retention", "not-stored")
+        cli = _replay_client(answers, serving_model=serving, retention=ret, request_id=f"replay-{case.case_id}")
     else:
         assert live_client is not None
         cli = live_client
@@ -832,7 +846,11 @@ def _evaluate_noul_case(
         thresholds_path=thresholds_path,
         specs_dir=specs_dir,
     )
-    if res.error_code is not None and res.exit_code in (2, 3, 4, 5):
+    if res.exit_code == 5:
+        raise client_mod.RetentionHardStopError(
+            "stored" if res.error_code == "request_was_stored" else (res.retention or None)
+        )
+    if res.error_code is not None and res.exit_code in (2, 3, 4):
         return CaseEvaluation(
             case_id=case.case_id,
             category=case.category,
@@ -922,7 +940,8 @@ def _evaluate_choice_case(
 
     if mode == "offline":
         serving = str(case.replay.get("serving_model", client_mod.PINNED_SERVING_MODEL))
-        cli_orig = _replay_client(case.replay.get("answers", {}), serving_model=serving, request_id=f"replay-{case.case_id}")
+        ret = case.replay.get("retention", "not-stored")
+        cli_orig = _replay_client(case.replay.get("answers", {}), serving_model=serving, retention=ret, request_id=f"replay-{case.case_id}")
         shuf_ans = case.replay.get("shuffled_answers")
         if not isinstance(shuf_ans, Mapping) or not shuf_ans:
             return CaseEvaluation(
@@ -947,7 +966,8 @@ def _evaluate_choice_case(
                 diagnostic="offline choice replay requires explicit non-empty shuffled_answers",
             )
         shuf_serving = str(case.replay.get("shuffled_serving_model", serving))
-        cli_shuf = _replay_client(shuf_ans, serving_model=shuf_serving, request_id=f"replay-{case.case_id}-shuf")
+        shuf_ret = case.replay.get("shuffled_retention", ret)
+        cli_shuf = _replay_client(shuf_ans, serving_model=shuf_serving, retention=shuf_ret, request_id=f"replay-{case.case_id}-shuf")
     else:
         assert live_client is not None
         cli_orig = live_client
@@ -964,7 +984,11 @@ def _evaluate_choice_case(
         thresholds_path=thresholds_path,
         spec_path=spec_path,
     )
-    if res_orig.error_code is not None and res_orig.exit_code in (2, 3, 4, 5):
+    if res_orig.exit_code == 5:
+        raise client_mod.RetentionHardStopError(
+            "stored" if res_orig.error_code == "request_was_stored" else (res_orig.retention or None)
+        )
+    if res_orig.error_code is not None and res_orig.exit_code in (2, 3, 4):
         return CaseEvaluation(
             case_id=case.case_id,
             category=case.category,
@@ -995,7 +1019,11 @@ def _evaluate_choice_case(
         thresholds_path=thresholds_path,
         spec_path=spec_path,
     )
-    if res_shuf.error_code is not None and res_shuf.exit_code in (2, 3, 4, 5):
+    if res_shuf.exit_code == 5:
+        raise client_mod.RetentionHardStopError(
+            "stored" if res_shuf.error_code == "request_was_stored" else (res_shuf.retention or None)
+        )
+    if res_shuf.error_code is not None and res_shuf.exit_code in (2, 3, 4):
         return CaseEvaluation(
             case_id=case.case_id,
             category=case.category,
@@ -1128,7 +1156,8 @@ def _evaluate_score_case(
     instr = str(case.input_data.get("instructions", "Rate the severity level."))
     if mode == "offline":
         serving = str(case.replay.get("serving_model", client_mod.PINNED_SERVING_MODEL))
-        cli = _replay_client(case.replay.get("answers", {}), serving_model=serving, request_id=f"replay-{case.case_id}")
+        ret = case.replay.get("retention", "not-stored")
+        cli = _replay_client(case.replay.get("answers", {}), serving_model=serving, retention=ret, request_id=f"replay-{case.case_id}")
     else:
         assert live_client is not None
         cli = live_client
@@ -1139,6 +1168,8 @@ def _evaluate_score_case(
             store=False,
             require_pinned_model=True,
         )
+    except client_mod.RetentionHardStopError:
+        raise
     except Exception as exc:  # noqa: BLE001
         return CaseEvaluation(
             case_id=case.case_id, category=case.category, tier=case.tier, split=case.split, kind=case.kind,
@@ -1147,6 +1178,8 @@ def _evaluate_score_case(
             confident=False, correct=False, packet_hash="", probability=None, probabilities={},
             error_code=getattr(exc, "error_code", "score_eval_error"), diagnostic=str(exc),
         )
+    if resp.retention not in client_mod.ALLOWED_RETENTION_VALUES:
+        raise client_mod.RetentionHardStopError(resp.retention)
     ans = resp.answers.get(qid)
     raw_probs = ans.get("probabilities") if isinstance(ans, Mapping) else None
     if not isinstance(raw_probs, Mapping) or set(raw_probs.keys()) != set(levels):

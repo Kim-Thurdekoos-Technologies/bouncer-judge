@@ -742,6 +742,133 @@ class CalibrationMathAndHarnessTests(unittest.TestCase):
             self.assertFalse(err_json["ok"])
             self.assertEqual(err_json["error"], "missing_api_key")
 
+    def test_round2_exit5_retention_hard_stop_aborts_immediately_across_all_question_types(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 1. noul suite: 10 cases; first live call returns retention="stored" -> stops at 1 call.
+            noul_dir = base / "noul"
+            noul_dir.mkdir()
+            (noul_dir / "promise-match.json").write_text(
+                (REPO_ROOT / "evals" / "controls" / "promise-match.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            cli_noul, calls_noul = _stub_client_sequence([
+                {"retention": "stored", "answers": {}},
+                {"retention": "not-stored", "answers": {}},
+            ])
+            with self.assertRaises(client.RetentionHardStopError) as ctx_noul:
+                calibration.evaluate_calibration(mode="live", controls_dir=noul_dir, live_client=cli_noul)
+            self.assertEqual(ctx_noul.exception.exit_code, 5)
+            self.assertEqual(len(calls_noul), 1)
+
+            # 2. choice suite: canonical call hits missing retention -> stops at 1 call (no shuffle, no case 2).
+            choice_dir = base / "choice"
+            choice_dir.mkdir()
+            (choice_dir / "mutant-triage.json").write_text(
+                (REPO_ROOT / "evals" / "controls" / "mutant-triage.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            valid_choice = _choice_answer(
+                "equivalent_mutant",
+                {"real_test_gap": 0.02, "equivalent_mutant": 0.94, "unreachable_code": 0.02, "uncertain": 0.02},
+            )
+            cli_c1, calls_c1 = _stub_client_sequence([
+                {"retention": None, "answers": valid_choice},
+                {"retention": "not-stored", "answers": valid_choice},
+            ])
+            with self.assertRaises(client.RetentionHardStopError) as ctx_c1:
+                calibration.evaluate_calibration(mode="live", controls_dir=choice_dir, live_client=cli_c1)
+            self.assertEqual(ctx_c1.exception.exit_code, 5)
+            self.assertEqual(len(calls_c1), 1)
+
+            # 2b. choice suite: canonical passes, shuffled call hits retention="stored" -> stops at 2 calls.
+            cli_c2, calls_c2 = _stub_client_sequence([
+                {"retention": "not-stored", "answers": valid_choice},
+                {"retention": "stored", "answers": valid_choice},
+                {"retention": "not-stored", "answers": valid_choice},
+            ])
+            with self.assertRaises(client.RetentionHardStopError) as ctx_c2:
+                calibration.evaluate_calibration(mode="live", controls_dir=choice_dir, live_client=cli_c2)
+            self.assertEqual(ctx_c2.exception.exit_code, 5)
+            self.assertEqual(len(calls_c2), 2)
+
+            # 3. score suite: 2 cases; first call hits retention="stored" -> stops at 1 call.
+            score_dir = base / "score"
+            score_dir.mkdir()
+            score_suite = {
+                "schema_version": 1,
+                "category": "blast-radius",
+                "spec_ref": "actions/decision-model/specs/mutant-triage.json",
+                "calibrated_model": "glide_ro27",
+                "cases": [
+                    {
+                        "case_id": "sc-1",
+                        "split": "tuning",
+                        "kind": "true_positive",
+                        "question_type": "score",
+                        "expected_band": "pass",
+                        "expected_level_index": 0,
+                        "levels": ["low", "med", "high"],
+                        "input": {"question_id": "risk", "state": "s1", "instructions": "Rate risk."},
+                        "replay": {"serving_model": "glide_ro27", "answers": {"risk": {"type": "score", "probabilities": {"low": 0.9, "med": 0.05, "high": 0.05}}}},
+                    },
+                    {
+                        "case_id": "sc-2",
+                        "split": "held_out",
+                        "kind": "true_positive",
+                        "question_type": "score",
+                        "expected_band": "pass",
+                        "expected_level_index": 0,
+                        "levels": ["low", "med", "high"],
+                        "input": {"question_id": "risk", "state": "s2", "instructions": "Rate risk."},
+                        "replay": {"serving_model": "glide_ro27", "answers": {"risk": {"type": "score", "probabilities": {"low": 0.9, "med": 0.05, "high": 0.05}}}},
+                    },
+                ],
+            }
+            (score_dir / "score.json").write_text(json.dumps(score_suite), encoding="utf-8")
+            cli_sc, calls_sc = _stub_client_sequence([
+                {"retention": "stored", "answers": {"risk": {"type": "score", "probabilities": {"low": 0.9, "med": 0.05, "high": 0.05}}}},
+                {"retention": "not-stored", "answers": {"risk": {"type": "score", "probabilities": {"low": 0.9, "med": 0.05, "high": 0.05}}}},
+            ])
+            with self.assertRaises(client.RetentionHardStopError) as ctx_sc:
+                calibration.evaluate_calibration(mode="live", controls_dir=score_dir, live_client=cli_sc)
+            self.assertEqual(ctx_sc.exception.exit_code, 5)
+            self.assertEqual(len(calls_sc), 1)
+
+            # 4. calibration.main CLI exits 5 cleanly with RETENTION UNCONFIRMED — HARD STOP JSON on stderr.
+            cli_ret_dir = base / "cli-ret5"
+            cli_ret_dir.mkdir()
+            bad_ret_raw = json.loads((REPO_ROOT / "evals" / "controls" / "mutant-triage.json").read_text(encoding="utf-8"))
+            bad_ret_raw["cases"][0]["replay"]["retention"] = "stored"
+            (cli_ret_dir / "mutant-triage.json").write_text(json.dumps(bad_ret_raw), encoding="utf-8")
+            proc5 = subprocess.run(
+                [sys.executable, "-B", str(DM_DIR / "calibration.py"), "--offline", "--controls-dir", str(cli_ret_dir)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc5.returncode, 5, proc5.stdout + proc5.stderr)
+            self.assertNotIn("Traceback", proc5.stderr)
+            err5 = json.loads(proc5.stderr)
+            self.assertFalse(err5["ok"])
+            self.assertEqual(err5["error"], "request_was_stored")
+            self.assertIn("RETENTION UNCONFIRMED — HARD STOP", err5["detail"])
+
+            # 5. _parse_control_file rejects invalid score levels & out-of-range expected_level_index.
+            for label, mut_fn in [
+                ("oob_index", lambda c: c.update({"expected_level_index": 3})),
+                ("dup_levels", lambda c: c.update({"levels": ["low", "low"]})),
+                ("empty_level", lambda c: c.update({"levels": ["low", "  "]})),
+                ("single_level", lambda c: c.update({"levels": ["low"]})),
+            ]:
+                with self.subTest(bad_score_schema=label):
+                    bad_sc = json.loads(json.dumps(score_suite))
+                    mut_fn(bad_sc["cases"][0])
+                    bad_dir = base / f"bad-sc-{label}"
+                    bad_dir.mkdir()
+                    (bad_dir / "score.json").write_text(json.dumps(bad_sc), encoding="utf-8")
+                    with self.assertRaises(calibration.ControlLoadError):
+                        calibration.load_control_bank(bad_dir)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
