@@ -28,6 +28,9 @@ except ImportError:  # pragma: no cover - direct sys.path / CLI invocation
 
 URL_ENV_VAR, MODEL_ENV_VAR, API_KEY_ENV_VAR = "JUDGE_LOCAL_LLM_URL", "JUDGE_LOCAL_LLM_MODEL", "JUDGE_LOCAL_LLM_API_KEY"
 ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "host.docker.internal"})
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
+ALLOWED_PROXY_HOSTS = frozenset({"127.0.0.1", "localhost", "gateway.docker.internal"})
+PROXY_ENV_VARS = ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
 PINNED_SERVING_MODEL = client_mod.PINNED_SERVING_MODEL
 VALID_PERTURBATION_KINDS = frozenset({"comment_padding", "tone_swap", "hunk_reorder"})
 VALID_CROSSBREED_OPERATIONS = frozenset({"crossbreed_two_level_tree", "split_state_slice"})
@@ -114,6 +117,21 @@ def _is_finite_num(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
 
+def _reject_non_finite_json(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant refused: {token!r}")
+
+
+def _has_think_tag(node: Any) -> bool:
+    if isinstance(node, str):
+        low = node.lower()
+        return "<think>" in low or "</think>" in low
+    if isinstance(node, Mapping):
+        return any(_has_think_tag(k) or _has_think_tag(v) for k, v in node.items())
+    if isinstance(node, Sequence) and not isinstance(node, (bytes, bytearray)):
+        return any(_has_think_tag(item) for item in node)
+    return False
+
+
 def _validate_local_base_url(raw_url: str) -> str:
     """Enforce strict local-origin HTTP pinning; return normalized .../v1 base URL."""
     cleaned = raw_url.strip() if isinstance(raw_url, str) else ""
@@ -121,7 +139,10 @@ def _validate_local_base_url(raw_url: str) -> str:
         raise ArenaPolicyError(f"{URL_ENV_VAR} missing from environment", error_code="missing_url")
     if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
         raise ArenaPolicyError("whitespace or control characters in local arena URL are refused", error_code="invalid_url")
-    parsed = urllib.parse.urlsplit(cleaned)
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError as exc:
+        raise ArenaPolicyError("malformed local arena URL", error_code="invalid_url") from exc
     if parsed.scheme.lower() != "http":
         raise ArenaPolicyError(f"local arena requires http:// scheme, got {parsed.scheme!r}", error_code="disallowed_scheme")
     if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
@@ -138,18 +159,57 @@ def _validate_local_base_url(raw_url: str) -> str:
     return f"http://{netloc}{path}" if path.endswith("/v1") else f"http://{netloc}{path}/v1"
 
 
+def _validate_proxy_url(raw_proxy: str) -> str:
+    cleaned = raw_proxy.strip()
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ArenaPolicyError("whitespace or control characters in proxy URL are refused", error_code="disallowed_proxy")
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError as exc:
+        raise ArenaPolicyError("malformed proxy URL", error_code="disallowed_proxy") from exc
+    if parsed.scheme.lower() != "http":
+        raise ArenaPolicyError(f"proxy requires http:// scheme, got {parsed.scheme!r}", error_code="disallowed_proxy")
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+        raise ArenaPolicyError("userinfo, path, query, or fragment in proxy URL is refused", error_code="disallowed_proxy")
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_PROXY_HOSTS:
+        raise ArenaPolicyError(f"proxy host {host!r} not in allowlist {sorted(ALLOWED_PROXY_HOSTS)}", error_code="disallowed_proxy")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ArenaPolicyError("invalid port in proxy URL", error_code="disallowed_proxy") from exc
+    return f"http://{host}:{port}" if port is not None else f"http://{host}"
+
+
+def _resolve_safe_proxy(env: Mapping[str, str], base_url: str) -> Optional[str]:
+    """Resolve and strictly validate HTTP proxy for sbx (never proxy loopback; allowlist host.docker.internal)."""
+    target_host = (urllib.parse.urlsplit(base_url).hostname or "").lower()
+    if target_host in LOOPBACK_HOSTS:
+        return None
+    validated: list[str] = []
+    for var in PROXY_ENV_VARS:
+        raw = env.get(var, "")
+        if isinstance(raw, str) and raw.strip():
+            validated.append(_validate_proxy_url(raw))
+    return validated[0] if validated else None
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
         raise ArenaPolicyError(f"HTTP {code} redirect refused", error_code="redirect_refused")
 
 
 def _urllib_transport(
-    method: str, url: str, body: Union[bytes, None], headers: Mapping[str, str], timeout: float
+    method: str, url: str, body: Union[bytes, None], headers: Mapping[str, str], timeout: float,
+    *, proxy_url: Optional[str] = None,
 ) -> ArenaTransportResponse:
     req = urllib.request.Request(url, data=body, headers=dict(headers), method=method)
+    proxy_map = {"http": _validate_proxy_url(proxy_url)} if proxy_url is not None else {}
     try:
-        with urllib.request.build_opener(_NoRedirectHandler()).open(req, timeout=timeout) as resp:
-            status = int(getattr(resp, "status", resp.getcode()))
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxy_map), _NoRedirectHandler())
+        with opener.open(req, timeout=timeout) as resp:
+            raw_status = getattr(resp, "status", None)
+            status = int(raw_status if raw_status is not None else resp.getcode())
             if 300 <= status < 400:
                 raise ArenaPolicyError(f"HTTP {status} redirect refused", error_code="redirect_refused")
             return ArenaTransportResponse(status, tuple(resp.headers.items()), resp.read())
@@ -218,16 +278,23 @@ class LocalArenaClient:
     ) -> None:
         src = os.environ if env is None else env
         self.api_base = _validate_local_base_url(src.get(URL_ENV_VAR, "") if isinstance(src.get(URL_ENV_VAR), str) else "")
+        self.proxy_url = _resolve_safe_proxy(src, self.api_base)
         self.model = src.get(MODEL_ENV_VAR, "").strip() if isinstance(src.get(MODEL_ENV_VAR), str) else ""
         if not self.model:
             raise ArenaPolicyError(f"{MODEL_ENV_VAR} missing from environment", error_code="missing_model")
         self._api_key = src.get(API_KEY_ENV_VAR, "").strip() if isinstance(src.get(API_KEY_ENV_VAR), str) else ""
         if not self._api_key:
             raise ArenaPolicyError(f"{API_KEY_ENV_VAR} missing from environment", error_code="missing_api_key")
-        self._transport, self._timeout = (transport or _urllib_transport), float(timeout_seconds)
+        if transport is not None:
+            self._transport = transport
+        else:
+            self._transport = lambda m, u, b, h, t: _urllib_transport(m, u, b, h, t, proxy_url=self.proxy_url)
+        self._timeout = float(timeout_seconds)
 
     def _request_json(self, method: str, endpoint: str, payload: Mapping[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
         _validate_local_base_url(self.api_base)
+        if self.proxy_url is not None:
+            _validate_proxy_url(self.proxy_url)
         url = f"{self.api_base}/{endpoint.lstrip('/')}"
         body = json.dumps(dict(payload), sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8") if payload is not None else None
         headers = {"Authorization": f"Bearer {self._api_key}", "Accept": "application/json"}
@@ -239,8 +306,8 @@ class LocalArenaClient:
         if not (200 <= resp.status < 300):
             raise ArenaResponseError(f"local arena returned HTTP {resp.status}", error_code="http_error")
         try:
-            data = json.loads(resp.body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            data = json.loads(resp.body.decode("utf-8"), parse_constant=_reject_non_finite_json)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             raise ArenaResponseError("local arena returned invalid JSON", error_code="invalid_json") from exc
         if not isinstance(data, dict):
             raise ArenaResponseError("local arena response must be a JSON object", error_code="invalid_json")
@@ -258,29 +325,36 @@ class LocalArenaClient:
     def chat_json(
         self, *, system_prompt: str, user_prompt: str, schema_name: str,
         json_schema: Mapping[str, Any], temperature: float, max_tokens: int = 4096,
+        seed: Optional[int] = None,
     ) -> dict[str, Any]:
         """Send non-streaming strict json_schema request and enforce zero <think> leakage."""
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.model, "stream": False, "temperature": float(temperature), "max_tokens": int(max_tokens),
             "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
             "response_format": {"type": "json_schema", "json_schema": {
                 "name": schema_name, "strict": True, "schema": copy.deepcopy(dict(json_schema)),
             }},
         }
+        if seed is not None:
+            if isinstance(seed, bool) or not isinstance(seed, int):
+                raise ValueError("seed must be an integer")
+            payload["seed"] = seed
         _, env = self._request_json("POST", "chat/completions", payload)
         choices = env.get("choices")
         msg = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], Mapping) else None
         content = msg.get("content") if isinstance(msg, Mapping) else None
         if not isinstance(content, str) or not content.strip():
             raise ArenaResponseError("choices[0].message.content must be non-empty", error_code="empty_content")
-        if "<think>" in content.lower() or "</think>" in content.lower():
+        if _has_think_tag(content):
             raise ArenaResponseError("reasoning <think> tag leaked into content", error_code="think_leakage")
         try:
-            parsed = json.loads(content)
-        except json.JSONDecodeError as exc:
+            parsed = json.loads(content, parse_constant=_reject_non_finite_json)
+        except (json.JSONDecodeError, ValueError) as exc:
             raise ArenaResponseError(f"content is not valid JSON: {exc}", error_code="invalid_content_json") from exc
         if not isinstance(parsed, dict):
             raise ArenaResponseError("parsed content must be a JSON object", error_code="invalid_content_json")
+        if _has_think_tag(parsed):
+            raise ArenaResponseError("reasoning <think> tag leaked into parsed content", error_code="think_leakage")
         _validate_against_schema(parsed, json_schema)
         return parsed
 
@@ -584,12 +658,12 @@ def evaluate_graduation(current_stage: str, metrics: Mapping[str, Any]) -> Gradu
         if lb is None and "lockbox_confident_correct" in metrics and "lockbox_confident_count" in metrics:
             try:
                 lb = calibration_mod.exact_binomial_lower_bound(metrics["lockbox_confident_correct"], metrics["lockbox_confident_count"], confidence=0.95)
-            except ValueError:
+            except (ValueError, TypeError):
                 lb = None
         prs, fb = metrics.get("live_shadow_prs"), metrics.get("live_confident_false_blocks")
         fp, uns = metrics.get("effective_fp_rate"), metrics.get("unsure_rate")
         checks = [
-            ("lockbox_binomial_95_lb", _is_finite_num(lb) and float(lb) >= 0.95),
+            ("lockbox_binomial_95_lb", _is_finite_num(lb) and 0.95 <= float(lb) <= 1.0),
             ("live_shadow_prs", not isinstance(prs, bool) and isinstance(prs, int) and prs >= 20),
             ("live_confident_false_blocks", not isinstance(fb, bool) and isinstance(fb, int) and fb == 0),
             ("effective_fp_rate", _is_finite_num(fp) and 0.0 <= float(fp) <= 0.05),
@@ -613,7 +687,9 @@ def check_auto_demotion(
         triggers.append("canary_max_delta_p")
     if not isinstance(canary_flipped, bool) or canary_flipped:
         triggers.append("canary_flipped")
-    if not isinstance(rolling_pr_count, bool) and isinstance(rolling_pr_count, int) and rolling_pr_count >= 20:
+    if isinstance(rolling_pr_count, bool) or not isinstance(rolling_pr_count, int) or rolling_pr_count < 0:
+        triggers.append("invalid_rolling_pr_count")
+    elif rolling_pr_count >= 20:
         if not _is_finite_num(rolling_override_rate) or not (0.0 <= float(rolling_override_rate) <= 0.10):
             triggers.append("rolling_override_rate")
     return DemotionVerdict(bool(triggers), "blocking", "shadow" if triggers else "blocking", tuple(triggers))

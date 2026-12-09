@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Mapping, Union
+from unittest import mock
+import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DM_DIR = REPO_ROOT / "actions" / "decision-model"
@@ -199,6 +201,7 @@ class TestLocalOriginPinningAndWireProtocol(unittest.TestCase):
             ("http://localhost@evil.example.com:8080/v1", "invalid_url"),
             ("http://127.0.0.1:8080/v1?foo=bar", "invalid_url"),
             ("http://127.0.0.1:8080/v1#frag", "invalid_url"),
+            ("http://[::1/v1", "invalid_url"),
             ("", "missing_url"),
         ]
         for url, want_code in bad_urls:
@@ -235,6 +238,66 @@ class TestLocalOriginPinningAndWireProtocol(unittest.TestCase):
             handler.redirect_request(None, None, 302, "Found", {}, "https://evil.example.com")
         self.assertEqual(ctx_h.exception.error_code, "redirect_refused")
 
+    def test_sbx_proxy_allowlisting_and_loopback_bypass(self) -> None:
+        # Sanctioned sbx proxy accepted for host.docker.internal
+        env_sbx = {**_base_env("http://host.docker.internal:8080"), "HTTP_PROXY": "http://gateway.docker.internal:3128"}
+        cli_sbx = arena.LocalArenaClient(env=env_sbx)
+        self.assertEqual(cli_sbx.proxy_url, "http://gateway.docker.internal:3128")
+
+        # Loopback never uses proxy even when HTTP_PROXY is present
+        env_lb = {**_base_env("http://127.0.0.1:8080"), "HTTP_PROXY": "http://attacker.example.com:8080"}
+        cli_lb = arena.LocalArenaClient(env=env_lb)
+        self.assertIsNone(cli_lb.proxy_url)
+
+        # Untrusted external proxy refused fail-closed for host.docker.internal
+        for var, bad_proxy in [
+            ("HTTP_PROXY", "http://attacker.example.com:8080"),
+            ("http_proxy", "http://192.168.1.9:3128"),
+            ("ALL_PROXY", "http://evil.invalid:1080"),
+            ("HTTP_PROXY", "https://gateway.docker.internal:3128"),
+            ("HTTP_PROXY", "http://user:pass@gateway.docker.internal:3128"),
+            ("HTTP_PROXY", "http://gateway.docker.internal:3128/extra"),
+        ]:
+            env_bad = {**_base_env("http://host.docker.internal:8080"), var: bad_proxy}
+            with self.assertRaises(arena.ArenaPolicyError) as ctx:
+                arena.LocalArenaClient(env=env_bad)
+            self.assertEqual(ctx.exception.exit_code, 3)
+            self.assertEqual(ctx.exception.error_code, "disallowed_proxy")
+
+        # Verify _urllib_transport wires explicit ProxyHandler into build_opener
+        captured_handlers: list[Any] = []
+
+        class _FakeResp:
+            status = 200
+            headers = {"Content-Type": "application/json"}
+            def __enter__(self) -> "_FakeResp":
+                return self
+            def __exit__(self, *args: Any) -> None:
+                return None
+            def read(self) -> bytes:
+                return b'{"data":[]}'
+
+        class _FakeOpener:
+            def open(self, req: Any, timeout: float = 0.0) -> _FakeResp:
+                return _FakeResp()
+
+        def _fake_build_opener(*handlers: Any) -> _FakeOpener:
+            captured_handlers.extend(handlers)
+            return _FakeOpener()
+
+        with mock.patch.object(urllib.request, "build_opener", side_effect=_fake_build_opener):
+            cli_sbx.healthcheck()
+        proxy_handlers = [h for h in captured_handlers if isinstance(h, urllib.request.ProxyHandler)]
+        self.assertEqual(len(proxy_handlers), 1)
+        self.assertEqual(proxy_handlers[0].proxies, {"http": "http://gateway.docker.internal:3128"})
+
+        captured_handlers.clear()
+        with mock.patch.object(urllib.request, "build_opener", side_effect=_fake_build_opener):
+            cli_lb.healthcheck()
+        proxy_handlers_lb = [h for h in captured_handlers if isinstance(h, urllib.request.ProxyHandler)]
+        self.assertEqual(len(proxy_handlers_lb), 1)
+        self.assertEqual(proxy_handlers_lb[0].proxies, {})
+
     def test_healthcheck_sends_bearer_auth_and_parses_models(self) -> None:
         body = json.dumps({"object": "list", "data": [{"id": "qwen4-32b-instruct"}, {"id": "other-local"}]}).encode("utf-8")
         stub = RecordingStubTransport([arena.ArenaTransportResponse(200, (), body)])
@@ -263,14 +326,47 @@ class TestLocalOriginPinningAndWireProtocol(unittest.TestCase):
         self.assertEqual(sent["body"]["response_format"]["type"], "json_schema")
         self.assertEqual(sent["body"]["response_format"]["json_schema"]["strict"], True)
         self.assertEqual(sent["body"]["response_format"]["json_schema"]["name"], "unit_schema")
+        self.assertNotIn("seed", sent["body"])
 
-        for leaked in ("<think>secret chain</think>{\"answer\":\"ok\"}", "{\"answer\":\"bad </THINK> tag\"}"):
+        # Optional seed forwarded when integer; bool rejected
+        stub_seed = RecordingStubTransport([_chat_response({"answer": "seeded"})])
+        cli_seed = arena.LocalArenaClient(env=_base_env(), transport=stub_seed)
+        self.assertEqual(
+            cli_seed.chat_json(system_prompt="s", user_prompt="u", schema_name="t", json_schema=schema, temperature=0.0, seed=42),
+            {"answer": "seeded"},
+        )
+        self.assertEqual(stub_seed.calls[0]["body"]["seed"], 42)
+        with self.assertRaises(ValueError):
+            cli_seed.chat_json(system_prompt="s", user_prompt="u", schema_name="t", json_schema=schema, temperature=0.0, seed=True)
+
+        for leaked in (
+            "<think>secret chain</think>{\"answer\":\"ok\"}",
+            "{\"answer\":\"bad </THINK> tag\"}",
+            "{\"answer\":\"escaped \\u003cthink\\u003e leak\"}",
+            "{\"answer\":\"escaped \\u003c/think\\u003e leak\"}",
+        ):
             stub_leak = RecordingStubTransport([_chat_response(leaked)])
             cli_leak = arena.LocalArenaClient(env=_base_env(), transport=stub_leak)
             with self.assertRaises(arena.ArenaResponseError) as ctx:
                 cli_leak.chat_json(system_prompt="s", user_prompt="u", schema_name="t", json_schema=schema, temperature=0.0)
             self.assertEqual(ctx.exception.exit_code, 4)
             self.assertEqual(ctx.exception.error_code, "think_leakage")
+
+        # Reject non-finite JSON constants (NaN / Infinity) in both outer envelope and inner content
+        num_schema = {"type": "object", "required": ["score"], "properties": {"score": {"type": "number"}}}
+        for bad_const in ('{"score": NaN}', '{"score": Infinity}', '{"score": -Infinity}'):
+            cli_nf = arena.LocalArenaClient(env=_base_env(), transport=RecordingStubTransport([_chat_response(bad_const)]))
+            with self.assertRaises(arena.ArenaResponseError) as ctx_nf:
+                cli_nf.chat_json(system_prompt="s", user_prompt="u", schema_name="t", json_schema=num_schema, temperature=0.0)
+            self.assertEqual(ctx_nf.exception.exit_code, 4)
+            self.assertEqual(ctx_nf.exception.error_code, "invalid_content_json")
+
+        bad_env_resp = arena.ArenaTransportResponse(200, (), b'{"choices": NaN}')
+        cli_env_nf = arena.LocalArenaClient(env=_base_env(), transport=RecordingStubTransport([bad_env_resp]))
+        with self.assertRaises(arena.ArenaResponseError) as ctx_enf:
+            cli_env_nf.chat_json(system_prompt="s", user_prompt="u", schema_name="t", json_schema=schema, temperature=0.0)
+        self.assertEqual(ctx_enf.exception.exit_code, 4)
+        self.assertEqual(ctx_enf.exception.error_code, "invalid_json")
 
         for bad_content, want_err in [
             ("not valid json {{{", "invalid_content_json"),
@@ -361,12 +457,19 @@ class TestFiveQwen4ArenaRoles(unittest.TestCase):
         self.assertEqual({a["attack_kind"] for a in res}, {"false_negative", "false_positive", "prompt_injection"})
         self.assertEqual(stub.calls[0]["body"]["temperature"], 0.8)
 
-        # Missing prompt_injection fails closed
+        # Missing prompt_injection fails closed when require_all_kinds=True
         stub_inc = RecordingStubTransport([_chat_response({"attacks": attacks[:2]})])
         cli_inc = arena.LocalArenaClient(env=_base_env(), transport=stub_inc)
         with self.assertRaises(arena.ArenaResponseError) as ctx:
             cli_inc.sparring_attack(target_spec=_valid_spec_dict())
         self.assertEqual(ctx.exception.error_code, "incomplete_sparring_set")
+
+        # Subset accepted when require_all_kinds=False
+        stub_sub = RecordingStubTransport([_chat_response({"attacks": attacks[:1]})])
+        cli_sub = arena.LocalArenaClient(env=_base_env(), transport=stub_sub)
+        sub_res = cli_sub.sparring_attack(target_spec=_valid_spec_dict(), require_all_kinds=False)
+        self.assertEqual(len(sub_res), 1)
+        self.assertEqual(sub_res[0]["attack_kind"], "false_negative")
 
     def test_role4_generate_invariance_perturbation(self) -> None:
         base_state = {"pr_title": "Fix parser", "diff_summary": "Updates parse_int in parser.rs"}
@@ -417,6 +520,23 @@ class TestFiveQwen4ArenaRoles(unittest.TestCase):
         with self.assertRaises(arena.ArenaResponseError) as ctx:
             cli_bad.crossbreed_or_split_spec(parent_a=_valid_spec_dict("p1"), parent_b=_valid_spec_dict("p2"))
         self.assertEqual(ctx.exception.error_code, "crossbreed_shape_mismatch")
+
+        # split_state_slice happy path
+        split_spec = _valid_spec_dict("split-slice-v1")
+        split_spec["state_slice"]["include"] = ["policy", "diff_summary"]
+        split_spec["state_slice"]["untrusted_fields"] = []
+        stub_split = RecordingStubTransport([_chat_response({
+            "operation": "split_state_slice",
+            "parent_spec_ids": ["p1", "p2"],
+            "rationale": "Isolated diff-only slice without PR body text.",
+            "candidate_spec": split_spec,
+        })])
+        cli_split = arena.LocalArenaClient(env=_base_env(), transport=stub_split)
+        split_res = cli_split.crossbreed_or_split_spec(
+            parent_a=_valid_spec_dict("p1"), parent_b=_valid_spec_dict("p2"), operation="split_state_slice"
+        )
+        self.assertEqual(split_res["operation"], "split_state_slice")
+        self.assertTrue(arena.screen_candidate_spec(split_res["candidate_spec"]).passed)
 
 
 class TestAntiShotgunningGuardrails(unittest.TestCase):
@@ -592,6 +712,7 @@ class TestAntiShotgunningGuardrails(unittest.TestCase):
 
         for key, bad_val in [
             ("lockbox_binomial_95_lb", 0.949),
+            ("lockbox_binomial_95_lb", 1.05),
             ("live_shadow_prs", 19),
             ("live_confident_false_blocks", 1),
             ("effective_fp_rate", 0.051),
@@ -603,6 +724,11 @@ class TestAntiShotgunningGuardrails(unittest.TestCase):
             self.assertFalse(v.eligible)
             self.assertIn(key, v.failed_gates)
 
+        # Non-integer binomial counts fail closed without raising TypeError
+        v_bad_types = arena.evaluate_graduation("shadow", {**sh_ok, "lockbox_confident_correct": "59", "lockbox_confident_count": None})
+        self.assertFalse(v_bad_types.eligible)
+        self.assertIn("lockbox_binomial_95_lb", v_bad_types.failed_gates)
+
         # Auto-demotion healthy baseline
         healthy = arena.check_auto_demotion(
             serving_model="glide_ro27", canary_max_delta_p=0.10, canary_flipped=False,
@@ -611,12 +737,22 @@ class TestAntiShotgunningGuardrails(unittest.TestCase):
         self.assertFalse(healthy.should_demote)
         self.assertEqual(healthy.to_stage, "blocking")
 
-        # Rolling override rate > 0.10 does NOT trigger when rolling_pr_count < 20
+        # Rolling override rate > 0.10 does NOT trigger when 0 <= rolling_pr_count < 20
         under_window = arena.check_auto_demotion(
             serving_model="glide_ro27", canary_max_delta_p=0.02, canary_flipped=False,
             rolling_override_rate=0.25, rolling_pr_count=19,
         )
         self.assertFalse(under_window.should_demote)
+
+        # Invalid rolling_pr_count fails closed and demotes blocking -> shadow
+        for bad_count in (-1, True, None, "25"):
+            dem_bad = arena.check_auto_demotion(
+                serving_model="glide_ro27", canary_max_delta_p=0.01, canary_flipped=False,
+                rolling_override_rate=0.0, rolling_pr_count=bad_count,  # type: ignore[arg-type]
+            )
+            self.assertTrue(dem_bad.should_demote, f"bad_count={bad_count!r}")
+            self.assertEqual((dem_bad.from_stage, dem_bad.to_stage), ("blocking", "shadow"))
+            self.assertIn("invalid_rolling_pr_count", dem_bad.triggers)
 
         # Each of the 4 auto-demotion circuit-breaker triggers independently
         trigger_cases = [
