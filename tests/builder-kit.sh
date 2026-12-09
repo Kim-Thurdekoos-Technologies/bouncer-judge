@@ -3,6 +3,7 @@
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
+while IFS= read -r v; do unset "$v"; done < <(git rev-parse --local-env-vars)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 

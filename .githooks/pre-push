@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Blocks pushes to main, refuses dirty working trees, and runs local checks before push.
 set -euo pipefail
+# Clear Git hook env vars (GIT_DIR, GIT_WORK_TREE, etc.) so tests creating temp repos stay isolated.
+while IFS= read -r v; do unset "$v"; done < <(git rev-parse --local-env-vars)
 top=$(git rev-parse --show-toplevel)
 cd "$top"
 
