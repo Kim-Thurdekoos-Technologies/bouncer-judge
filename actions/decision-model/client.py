@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import time
@@ -9,7 +10,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 try:
     from . import privacy
@@ -25,6 +26,8 @@ MAX_RETRIES = 2
 API_KEY_ENV_VAR = "FASTINO_API_KEY"
 API_KEY_PREFIX = "fast_sk_"
 RETENTION_HEADER = "X-Fastino-Data-Retention"
+
+HeadersLike = Mapping[str, str] | Sequence[tuple[str, str]]
 
 
 class DecisionModelError(RuntimeError):
@@ -79,7 +82,7 @@ class ModelDriftError(DecisionModelError):
 @dataclass(frozen=True)
 class TransportResponse:
     status: int
-    headers: Mapping[str, str]
+    headers: HeadersLike
     body: bytes
 
 
@@ -105,15 +108,39 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise RedirectRefusedError(code)
 
 
-def _header_ci(headers: Mapping[str, str], name: str) -> str | None:
+def _header_values_ci(headers: HeadersLike, name: str) -> list[str]:
     target = name.lower()
-    return next((str(v).strip() for k, v in headers.items() if str(k).lower() == target), None)
+    pairs = headers.items() if isinstance(headers, Mapping) else headers
+    out: list[str] = []
+    for k, v in pairs:
+        if str(k).lower() == target:
+            out.extend(part.strip() for part in str(v).split(","))
+    return out
 
 
-def _assert_pinned(endpoint: str | None, model: str | None) -> None:
-    if endpoint is not None and endpoint != PINNED_ENDPOINT:
+def _header_ci(headers: HeadersLike, name: str) -> str | None:
+    vals = [v for v in _header_values_ci(headers, name) if v]
+    return vals[0] if vals else None
+
+
+def _verify_retention_headers(headers: HeadersLike) -> tuple[str | None, str | None]:
+    """Return (confirmed_retention, error_code); fails closed on missing, invalid, or conflicting values."""
+    values = _header_values_ci(headers, RETENTION_HEADER)
+    if not values:
+        return None, "retention_unconfirmed"
+    normalized = [v.lower() for v in values]
+    for raw, norm in zip(values, normalized):
+        if norm not in ALLOWED_RETENTION_VALUES:
+            return raw, ("request_was_stored" if norm == "stored" else "retention_unconfirmed")
+    if len(set(normalized)) != 1:
+        return ",".join(values), "retention_unconfirmed"
+    return normalized[0], None
+
+
+def _assert_pinned(endpoint: str | None, model: str | None, *, allow_none: bool) -> None:
+    if (endpoint is not None or not allow_none) and endpoint != PINNED_ENDPOINT:
         raise WirePolicyError(f"endpoint override refused; pinned to {PINNED_ENDPOINT}", error_code="endpoint_override")
-    if model is not None and model != PINNED_REQUEST_MODEL:
+    if (model is not None or not allow_none) and model != PINNED_REQUEST_MODEL:
         raise WirePolicyError(f"model override refused; pinned to {PINNED_REQUEST_MODEL}", error_code="model_override")
 
 
@@ -124,14 +151,15 @@ def _urllib_transport(url: str, body: bytes, headers: Mapping[str, str], timeout
             status = int(getattr(resp, "status", resp.getcode()))
             if 300 <= status < 400:
                 raise RedirectRefusedError(status)
-            return TransportResponse(status=status, headers=dict(resp.headers.items()), body=resp.read())
+            return TransportResponse(status=status, headers=tuple(resp.headers.items()), body=resp.read())
     except RedirectRefusedError:
         raise
     except urllib.error.HTTPError as exc:
         if 300 <= exc.code < 400:
             raise RedirectRefusedError(exc.code) from exc
-        return TransportResponse(status=int(exc.code), headers=dict(exc.headers.items()) if exc.headers else {}, body=exc.read() or b"")
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        hdrs = tuple(exc.headers.items()) if exc.headers else ()
+        return TransportResponse(status=int(exc.code), headers=hdrs, body=exc.read() or b"")
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
         raise ApiTransportError("Fastino transport request failed", error_code="transport_error") from exc
 
 
@@ -145,7 +173,7 @@ class FastinoClient:
         sleep_fn: Callable[[float], None] = time.sleep,
         metadata_logger: Callable[[dict[str, Any]], None] | None = None, timeout_seconds: float = 30.0,
     ) -> None:
-        _assert_pinned(endpoint, model)
+        _assert_pinned(endpoint, model, allow_none=False)
         self._require_pinned_model = bool(require_pinned_model)
         self._env, self._policy_path = env, policy_path
         self._transport = transport or _urllib_transport
@@ -173,7 +201,7 @@ class FastinoClient:
         self, *, state: Any, questions: Mapping[str, Any], store: bool = False,
         endpoint: str | None = None, model: str | None = None, require_pinned_model: bool | None = None,
     ) -> DecisionResponse:
-        _assert_pinned(endpoint, model)
+        _assert_pinned(endpoint, model, allow_none=True)
         if store is not False:
             raise WirePolicyError("wire policy requires store=False", error_code="store_not_false")
         if state is None:
@@ -198,8 +226,8 @@ class FastinoClient:
             privacy.scan_outbound_bytes(body, policy_path=self._policy_path)
             try:
                 resp = self._transport(PINNED_ENDPOINT, body, headers, self._timeout)
-            except RedirectRefusedError as exc:
-                self._log(ok=False, error_code="redirect_refused", http_status=exc.http_status or 302, attempts=attempts, q_count=len(questions), req_bytes=len(body))
+            except ApiTransportError as exc:
+                self._log(ok=False, error_code=exc.error_code, http_status=exc.http_status or 0, attempts=attempts, q_count=len(questions), req_bytes=len(body))
                 raise
             if 300 <= resp.status < 400:
                 self._log(ok=False, error_code="redirect_refused", http_status=resp.status, attempts=attempts, q_count=len(questions), req_bytes=len(body))
@@ -214,21 +242,30 @@ class FastinoClient:
             self._log(ok=False, error_code="api_error", http_status=resp.status, attempts=attempts, q_count=len(questions), req_bytes=len(body))
             raise ApiTransportError(f"Fastino API error: HTTP {resp.status}", error_code="api_error", http_status=resp.status)
 
-        retention_raw = _header_ci(resp.headers, RETENTION_HEADER)
-        retention = retention_raw.lower() if retention_raw is not None else ""
-        if retention not in ALLOWED_RETENTION_VALUES:
-            err = "request_was_stored" if retention == "stored" else "retention_unconfirmed"
+        retention_val, retention_err = _verify_retention_headers(resp.headers)
+        if retention_err is not None:
             self._log(
-                ok=False, error_code=err, http_status=resp.status, attempts=attempts, q_count=len(questions),
-                req_bytes=len(body), retention=retention_raw or "missing", request_id=_header_ci(resp.headers, "x-request-id") or "",
+                ok=False, error_code=retention_err, http_status=resp.status, attempts=attempts, q_count=len(questions),
+                req_bytes=len(body), retention=retention_val or "missing", request_id=_header_ci(resp.headers, "x-request-id") or "",
             )
-            raise RetentionHardStopError(retention_raw)
+            raise RetentionHardStopError(retention_val)
+        assert retention_val is not None
 
         try:
             data = json.loads(resp.body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._log(
+                ok=False, error_code="invalid_json", http_status=resp.status, attempts=attempts,
+                q_count=len(questions), req_bytes=len(body), retention=retention_val,
+                request_id=_header_ci(resp.headers, "x-request-id") or "",
+            )
             raise ApiTransportError("Fastino API returned invalid JSON", error_code="invalid_json", http_status=resp.status) from exc
         if not isinstance(data, dict) or not isinstance(data.get("answers"), dict):
+            self._log(
+                ok=False, error_code="invalid_response", http_status=resp.status, attempts=attempts,
+                q_count=len(questions), req_bytes=len(body), retention=retention_val,
+                request_id=_header_ci(resp.headers, "x-request-id") or "",
+            )
             raise ApiTransportError("Fastino API response missing answers object", error_code="invalid_response", http_status=resp.status)
 
         pc = data.get("privacy_check")
@@ -246,14 +283,14 @@ class FastinoClient:
         metadata = self._log(
             ok=serving_model_ok or not enforce, error_code=None if (serving_model_ok or not enforce) else "model_drift",
             http_status=resp.status, attempts=attempts, q_count=len(questions), req_bytes=len(body),
-            retention=retention, serving_model=serving_model, expected_model=PINNED_SERVING_MODEL,
+            retention=retention_val, serving_model=serving_model, expected_model=PINNED_SERVING_MODEL,
             serving_model_ok=serving_model_ok, usage=usage, request_id=request_id,
         )
         if enforce and not serving_model_ok:
             raise ModelDriftError(serving_model=serving_model, expected_model=PINNED_SERVING_MODEL, metadata=metadata)
 
         return DecisionResponse(
-            answers=dict(data["answers"]), usage=usage, retention=retention, serving_model=serving_model,
+            answers=dict(data["answers"]), usage=usage, retention=retention_val, serving_model=serving_model,
             expected_model=PINNED_SERVING_MODEL, serving_model_ok=serving_model_ok, request_id=request_id,
             store_sent=False, http_status=resp.status, attempts=attempts,
         )

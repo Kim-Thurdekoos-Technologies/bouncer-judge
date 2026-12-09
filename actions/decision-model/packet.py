@@ -18,8 +18,8 @@ MAX_POLICY_WORDS = 500
 MAX_TITLE_BYTES, MAX_BODY_BYTES, MAX_COMMITS_BYTES = 256, 4_096, 2_048
 
 LOCKFILE_BASENAMES = frozenset({
-    "Cargo.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
-    "poetry.lock", "uv.lock", "Gemfile.lock", "go.sum", "flake.lock",
+    "cargo.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+    "poetry.lock", "uv.lock", "gemfile.lock", "go.sum", "flake.lock",
 })
 STRIPPED_DIR_SEGMENTS = frozenset({
     "target", "dist", "build", "node_modules", ".git", "__pycache__", "vendor",
@@ -36,7 +36,7 @@ PRIVATE_FORBIDDEN_MARKERS = (
     "VERDICT_STORE", "NEGATIVE_CONTROL", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
     "expected_failed_assertion", "PRIVATE_MUTATION_PATCH",
 )
-_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _DANGLING_ENTITY_RE = re.compile(r"&[A-Za-z0-9#]{0,8}$")
 _CI_LOG_LINE_RE = re.compile(
@@ -82,62 +82,75 @@ def _truncate_utf8(escaped: str, max_bytes: int) -> tuple[str, bool]:
     return _DANGLING_ENTITY_RE.sub("", raw[: max_bytes - m_len].decode("utf-8", errors="ignore")) + marker, True
 
 
-def _should_drop_path(path: str, patch: str) -> bool:
-    parts = [p for p in posixpath.normpath(path.replace("\\", "/")).lstrip("/").split("/") if p and p != "."]
-    if not parts:
-        return True
-    base, low = parts[-1], parts[-1].lower()
-    if base in LOCKFILE_BASENAMES or base in STRIPPED_PRIVATE_BASENAMES or any(s in STRIPPED_DIR_SEGMENTS for s in parts[:-1]):
-        return True
-    if ".generated." in low or any(low.endswith(ext) for ext in STRIPPED_EXTENSIONS):
-        return True
-    return "GIT binary patch" in patch or bool(re.search(r"^Binary files .+ differ$", patch, re.MULTILINE))
-
-
-def _strip_forbidden(text: str, markers: tuple[str, ...]) -> str:
-    low_m = tuple(m.lower() for m in markers)
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    return "\n".join(ln for ln in lines if not _CI_LOG_LINE_RE.match(ln) and not any(m in ln.lower() for m in low_m))
-
-
 def _has_marker(text: str, low_markers: tuple[str, ...]) -> bool:
     low = text.lower()
     return any(m in low for m in low_markers)
 
 
-def _validate_evidence(evidence: Mapping[str, Any] | None, markers: tuple[str, ...]) -> dict[str, Any]:
+def _should_drop_path(path: str, patch: str, low_markers: tuple[str, ...]) -> bool:
+    norm = posixpath.normpath(path.replace("\\", "/")).lstrip("/")
+    parts = [p for p in norm.split("/") if p and p != "."]
+    if not parts:
+        return True
+    low_parts = [p.lower() for p in parts]
+    low_base = low_parts[-1]
+    if low_base in LOCKFILE_BASENAMES or low_base in STRIPPED_PRIVATE_BASENAMES:
+        return True
+    if any(seg in STRIPPED_DIR_SEGMENTS for seg in low_parts):
+        return True
+    if ".generated." in low_base or any(low_base.endswith(ext) for ext in STRIPPED_EXTENSIONS):
+        return True
+    if _has_marker("/".join(low_parts), low_markers):
+        return True
+    return "GIT binary patch" in patch or bool(re.search(r"^Binary files .+ differ$", patch, re.MULTILINE))
+
+
+def _strip_forbidden(text: str, low_markers: tuple[str, ...]) -> str:
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return "\n".join(ln for ln in lines if not _CI_LOG_LINE_RE.match(ln) and not _has_marker(ln, low_markers))
+
+
+def _validate_evidence(evidence: Mapping[str, Any] | None, low_markers: tuple[str, ...]) -> dict[str, Any]:
     if not isinstance(evidence, Mapping):
         raise DeterministicPrerequisiteError("missing deterministic_evidence; stopping before Fastino")
     if evidence.get("checks_passed") is not True or evidence.get("slice_verdict_passed") is not True:
         raise DeterministicPrerequisiteError("deterministic checks/verdict not passed; stopping before Fastino")
     tree = evidence.get("candidate_tree")
-    low_m = tuple(m.lower() for m in markers)
-    if not isinstance(tree, str) or not tree.strip() or _has_marker(tree, low_m):
+    if not isinstance(tree, str) or not tree.strip() or _has_marker(tree, low_markers):
         raise DeterministicPrerequisiteError("deterministic candidate_tree missing or invalid; stopping before Fastino")
     safe: dict[str, Any] = {"candidate_tree": tree.strip(), "checks_passed": True, "slice_verdict_passed": True}
-    if isinstance(evidence.get("run_id"), str) and evidence["run_id"].strip() and not _has_marker(evidence["run_id"], low_m):
+    if isinstance(evidence.get("run_id"), str) and evidence["run_id"].strip() and not _has_marker(evidence["run_id"], low_markers):
         safe["run_id"] = evidence["run_id"].strip()
     if isinstance(evidence.get("attempt_count"), int) and not isinstance(evidence["attempt_count"], bool):
         safe["attempt_count"] = int(evidence["attempt_count"])
     checks = evidence.get("passed_checks")
     if isinstance(checks, Sequence) and not isinstance(checks, (str, bytes)):
         safe["passed_checks"] = sorted(
-            str(c).strip() for c in checks if str(c).strip() and not _has_marker(str(c), low_m)
+            str(c).strip() for c in checks if str(c).strip() and not _has_marker(str(c), low_markers)
         )
     raw_items = evidence.get("items")
-    if isinstance(raw_items, Sequence) and not isinstance(raw_items, (str, bytes)):
-        clean = [
-            {
-                "item": int(r["item"]), "status": str(r.get("status", "")).strip().upper(),
-                "test_names": sorted(
-                    str(t).strip() for t in (r.get("test_names") or ())
-                    if isinstance(t, str) and t.strip() and not _has_marker(t, low_m)
-                ),
-            }
-            for r in raw_items
-            if isinstance(r, Mapping) and r.get("item") is not None
-            and str(r.get("status", "")).strip().upper() in {"PASS", "FAIL", "INCOMPLETE"}
-        ]
+    if raw_items is not None:
+        if not isinstance(raw_items, Sequence) or isinstance(raw_items, (str, bytes)):
+            raise DeterministicPrerequisiteError("deterministic evidence items must be a sequence")
+        clean: list[dict[str, Any]] = []
+        for r in raw_items:
+            if not isinstance(r, Mapping) or r.get("item") is None or isinstance(r.get("item"), bool):
+                raise DeterministicPrerequisiteError("malformed deterministic evidence item")
+            try:
+                item_num = int(r["item"])
+            except (TypeError, ValueError) as exc:
+                raise DeterministicPrerequisiteError("deterministic evidence item id must be integer") from exc
+            status = str(r.get("status", "")).strip().upper()
+            if status != "PASS":
+                raise DeterministicPrerequisiteError(
+                    f"deterministic evidence item {item_num} status is {status!r}, not 'PASS'"
+                )
+            test_names = sorted(
+                str(t).strip()
+                for t in (r.get("test_names") or ())
+                if isinstance(t, str) and t.strip() and not _has_marker(t, low_markers)
+            )
+            clean.append({"item": item_num, "status": status, "test_names": test_names})
         if clean:
             safe["items"] = sorted(clean, key=lambda x: x["item"])
     return safe
@@ -155,11 +168,22 @@ def build_pr_packet(
     markers = tuple(dict.fromkeys(
         list(PRIVATE_FORBIDDEN_MARKERS) + [str(m).strip() for m in private_markers if len(str(m).strip()) >= 4]
     ))
-    safe_evidence = _validate_evidence(deterministic_evidence, markers)
-    if not isinstance(policy, str) or not policy.strip() or len(policy.split()) > MAX_POLICY_WORDS:
+    low_markers = tuple(m.lower() for m in markers)
+    safe_evidence = _validate_evidence(deterministic_evidence, low_markers)
+
+    for name, val in (("policy", policy), ("slice_contract", slice_contract), ("pr_title", pr_title), ("pr_body", pr_body)):
+        if not isinstance(val, str):
+            raise PacketBuildError(f"{name} must be a string")
+    if not isinstance(slicing_spec_id, str) or not slicing_spec_id.strip():
+        raise PacketBuildError("slicing_spec_id must be a non-empty string")
+    if not policy.strip() or len(policy.split()) > MAX_POLICY_WORDS:
         raise PacketBuildError(f"policy must be non-empty and <= {MAX_POLICY_WORDS} words")
     if max_packet_bytes <= 0 or max_packet_bytes > MAX_ALLOWED_PACKET_BYTES:
         raise PacketBuildError(f"max_packet_bytes must be between 1 and {MAX_ALLOWED_PACKET_BYTES}")
+
+    stripped_policy = _strip_forbidden(policy.strip(), low_markers).strip()
+    if not stripped_policy:
+        raise PacketBuildError("policy is empty after stripping forbidden lines")
 
     spec_hash = hashlib.sha256(json.dumps({
         "slicing_spec_id": slicing_spec_id, "max_packet_bytes": max_packet_bytes, "max_policy_words": MAX_POLICY_WORDS,
@@ -167,17 +191,17 @@ def build_pr_packet(
         "stripped_extensions": list(STRIPPED_EXTENSIONS), "stripped_private": sorted(STRIPPED_PRIVATE_BASENAMES),
     }, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
-    c_policy = _xml_escape(_strip_forbidden(policy.strip(), markers))
-    c_contract = _xml_escape(_strip_forbidden(slice_contract.strip(), markers))
+    c_policy = _xml_escape(stripped_policy)
+    c_contract = _xml_escape(_strip_forbidden(slice_contract.strip(), low_markers))
     c_evidence = _xml_escape(json.dumps(safe_evidence, sort_keys=True, separators=(",", ":")))
 
     u_budget = min(MAX_TITLE_BYTES + MAX_BODY_BYTES + MAX_COMMITS_BYTES, max_packet_bytes // 4)
     t_cap, b_cap = min(MAX_TITLE_BYTES, max(32, u_budget // 8)), min(MAX_BODY_BYTES, max(64, u_budget // 2))
     c_cap = min(MAX_COMMITS_BYTES, max(64, u_budget - t_cap - b_cap))
-    t_txt, t1 = _truncate_utf8(_xml_escape(_strip_forbidden(pr_title.strip(), markers)), t_cap)
-    b_txt, t2 = _truncate_utf8(_xml_escape(_strip_forbidden(pr_body.strip(), markers)), b_cap)
+    t_txt, t1 = _truncate_utf8(_xml_escape(_strip_forbidden(pr_title.strip(), low_markers)), t_cap)
+    b_txt, t2 = _truncate_utf8(_xml_escape(_strip_forbidden(pr_body.strip(), low_markers)), b_cap)
     commits_raw = "\n---\n".join(str(m).strip() for m in commit_messages if str(m).strip())
-    cm_txt, t3 = _truncate_utf8(_xml_escape(_strip_forbidden(commits_raw, markers)), c_cap)
+    cm_txt, t3 = _truncate_utf8(_xml_escape(_strip_forbidden(commits_raw, low_markers)), c_cap)
     was_truncated = t1 or t2 or t3
 
     pairs = sorted(
@@ -189,10 +213,10 @@ def build_pr_packet(
     dropped: list[str] = []
     candidates: list[tuple[str, str]] = []
     for path, patch in pairs:
-        if _should_drop_path(path, patch):
+        if _should_drop_path(path, patch, low_markers):
             dropped.append(path)
         else:
-            candidates.append((path, _strip_forbidden(patch, markers)))
+            candidates.append((path, _strip_forbidden(patch, low_markers)))
 
     def _render(entries: list[str]) -> str:
         return (
@@ -222,7 +246,10 @@ def build_pr_packet(
         remaining -= len(entry.encode("utf-8")) + sep
 
     xml_text = _render(entries)
-    ET.fromstring(xml_text)
+    try:
+        ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise PacketBuildError("generated packet XML failed well-formedness check") from exc
     xml_bytes = xml_text.encode("utf-8")
     return PrunedPacket(
         xml=xml_text, packet_sha256=hashlib.sha256(xml_bytes).hexdigest(),

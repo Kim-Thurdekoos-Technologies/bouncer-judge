@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import re
 import stat
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 DEFAULT_POLICY_PATH = Path(__file__).resolve().parent / "policy" / "restricted-terms.json"
 PRIVACY_EXIT_CODE = 3
@@ -26,7 +27,7 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?:\\?['\"])?\s*(?:=|:)\s*(?:\\?['\"][^'\"\r\n\\]{4,}\\?['\"]"
             r"|(?!(?:&?(?:mut\s+)?(?:str|String|Option|Vec|Result|Box|Arc|Rc|bool|usize|"
             r"u\d+|i\d+|None|null|true|false|self|Self)\b))"
-            r"[A-Za-z0-9_./+!@#$%^&*\-]{6,}(?=\s|$|[,;}\]'\"]|\\[nr'\"]))"
+            r"[A-Za-z0-9_./+!@#$%^&*\-]{6,}(?=\s|$|[,;}\]'\"<]|\\[nr'\"]))"
         ),
     ),
 )
@@ -45,8 +46,38 @@ class PrivacyBlockError(ValueError):
         super().__init__(f"{msg} ({detail})" if detail else msg)
 
 
+def _compile_term_pattern(term: str) -> re.Pattern[str]:
+    escaped = r"\s+".join(re.escape(part) for part in term.split())
+    return re.compile(rf"(?i)(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])")
+
+
+def _extract_json_strings(node: Any, out: list[str]) -> None:
+    if isinstance(node, str):
+        out.append(node)
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            if isinstance(k, str):
+                out.append(k)
+            _extract_json_strings(v, out)
+    elif isinstance(node, list):
+        for item in node:
+            _extract_json_strings(item, out)
+
+
+def _scan_text(text: str, term_patterns: tuple[re.Pattern[str], ...]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for kind, pattern in SECRET_PATTERNS:
+        hits = len(pattern.findall(text))
+        if hits:
+            counts[kind] = hits
+    restricted = sum(len(pat.findall(text)) for pat in term_patterns)
+    if restricted:
+        counts["restricted_term"] = restricted
+    return counts
+
+
 def load_restricted_terms(policy_path: Path | None = None) -> tuple[str, ...]:
-    """Load judge-owned restricted-terms.json fail-closed (refusing symlinks/malformed files)."""
+    """Load judge-owned restricted-terms.json fail-closed (refusing symlinks/malformed/empty files)."""
     path = Path(policy_path) if policy_path is not None else DEFAULT_POLICY_PATH
     try:
         st = os.lstat(path)
@@ -74,7 +105,7 @@ def load_restricted_terms(policy_path: Path | None = None) -> tuple[str, ...]:
     if not isinstance(raw, dict) or isinstance(raw.get("schema_version"), bool) or raw.get("schema_version") != 1:
         raise PrivacyBlockError("policy_malformed", {"policy_file": 1}, "invalid schema_version")
     raw_terms = raw.get("terms")
-    if not isinstance(raw_terms, list) or any(not isinstance(t, str) or not t.strip() for t in raw_terms):
+    if not isinstance(raw_terms, list) or not raw_terms or any(not isinstance(t, str) or not t.strip() for t in raw_terms):
         raise PrivacyBlockError("policy_malformed", {"policy_file": 1}, "invalid terms")
     return tuple(t.strip() for t in raw_terms)
 
@@ -82,7 +113,7 @@ def load_restricted_terms(policy_path: Path | None = None) -> tuple[str, ...]:
 def scan_outbound_bytes(
     payload: bytes, *, policy_path: Path | None = None, extra_restricted_terms: Iterable[str] = ()
 ) -> None:
-    """Scan exact serialized UTF-8 request bytes before HTTP POST; fail closed on any hit."""
+    """Scan exact serialized UTF-8 request bytes (raw, HTML-unescaped, and JSON-decoded views)."""
     if not isinstance(payload, (bytes, bytearray)):
         raise PrivacyBlockError("invalid_payload", {"invalid_payload": 1})
     try:
@@ -92,15 +123,32 @@ def scan_outbound_bytes(
 
     terms = list(load_restricted_terms(policy_path))
     terms.extend(str(t).strip() for t in extra_restricted_terms if str(t).strip())
-    violations = {k: len(p.findall(text)) for k, p in SECRET_PATTERNS}
-    violations = {k: v for k, v in violations.items() if v}
-    has_secret = bool(violations)
+    term_patterns = tuple(_compile_term_pattern(t) for t in dict.fromkeys(terms))
 
-    hits = sum(
-        len(re.findall(rf"(?i)(?<![A-Za-z0-9_]){re.escape(term)}(?![A-Za-z0-9_])", text))
-        for term in dict.fromkeys(terms)
-    )
-    if hits:
-        violations["restricted_term"] = hits
+    view_counts: list[dict[str, int]] = [
+        _scan_text(text, term_patterns),
+        _scan_text(html.unescape(text), term_patterns),
+    ]
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        parsed = None
+    if parsed is not None:
+        strings: list[str] = []
+        _extract_json_strings(parsed, strings)
+        json_totals: dict[str, int] = {}
+        for s in strings:
+            c_raw = _scan_text(s, term_patterns)
+            c_html = _scan_text(html.unescape(s), term_patterns)
+            for kind in set(c_raw) | set(c_html):
+                json_totals[kind] = json_totals.get(kind, 0) + max(c_raw.get(kind, 0), c_html.get(kind, 0))
+        view_counts.append(json_totals)
+
+    violations: dict[str, int] = {}
+    for counts in view_counts:
+        for kind, val in counts.items():
+            violations[kind] = max(violations.get(kind, 0), val)
+
     if violations:
+        has_secret = any(k != "restricted_term" for k in violations)
         raise PrivacyBlockError("looks_like_secret" if has_secret else "restricted_content", violations)
