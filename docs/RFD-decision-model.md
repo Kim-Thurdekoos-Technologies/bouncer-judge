@@ -1,5 +1,7 @@
 # RFD: Decision Model Architecture, Privacy Layers, and Project Integration Guide
 
+> **Bouncer Judge note:** Verbatim reference copy from `proj-mgmt` (included with Mia's explicit approval on 8 December 2026). Relative links (`../bin/glide`, `../glide/...`, `../tdp-sbir2/...`) point to `proj-mgmt` paths that do not exist in `bouncer-judge`. In `bouncer-judge`, do **not** place `.env` files inside the repository (`scripts/eval.sh` forbids them): live `FASTINO_API_KEY` keys stay in `~/.config/bouncer-judge/eval.env` (mode `0600`) locally and GitHub Actions secrets in CI, and `bouncer-judge` builds its own standalone stdlib-only Fastino GLiDE client (tracked in `#78`–`#82`).
+
 - **Status:** Active (reflects live code and usage as of 2026-12-08)
 - **Owner:** Mia Thurdekoos
 - **Primary tool:** [`bin/glide`](../bin/glide) (see [`glide/README.md`](../glide/README.md))
