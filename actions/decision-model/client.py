@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence, Union
 
 try:
     from . import privacy
@@ -27,7 +27,7 @@ API_KEY_ENV_VAR = "FASTINO_API_KEY"
 API_KEY_PREFIX = "fast_sk_"
 RETENTION_HEADER = "X-Fastino-Data-Retention"
 
-HeadersLike = Mapping[str, str] | Sequence[tuple[str, str]]
+HeadersLike = Union[Mapping[str, str], Sequence[tuple[str, str]]]
 
 
 class DecisionModelError(RuntimeError):
