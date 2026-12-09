@@ -1,0 +1,60 @@
+# Bouncer Judge: instructions for agents
+
+This file guides every AI agent working in `bouncer-judge`. `CLAUDE.md` imports it so there is one
+set of rules. Keep it concise.
+
+## What this repository owns
+
+`bouncer-judge` holds Bouncer's required GitHub CI checks, reusable workflows, protected-file
+comparators, PR guards, deterministic slice-gate policy, and decision-model evaluation harness.
+Changes to `bouncer`'s caller pin (`.github/workflows/ci.yml`) happen separately in `bouncer`
+after a `bouncer-judge` PR merges; this sandbox cannot access `bouncer`.
+
+**White room.** Never open Stage Manager's code or `proj-mgmt` (not mounted in this sandbox).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `just setup` | Installs `.githooks` and checks required local tools. |
+| `just check` | Runs local `self-check` parity (`bash -n`, `shellcheck`, `py_compile`, `actionlint`, `zizmor`, `gitleaks`, `tests/*.sh`). |
+| `just eval` | Runs offline fixture-repo & mutants eval checks (`--fixture <dir>` tests a checkout; `--live` runs live decision-model evals). |
+| `just agent <name> [prompt]` | Creates `.claude/worktrees/<name>` on branch `<name>` and starts an agent in `tmux`. |
+| `just agents` | Lists every worktree and fails if the main checkout is dirty or off `main`. |
+| `just agent-rm <name>` | Removes a worktree once clean and pushed. |
+| `just pr --title <t> --body-file <f>` | Pushes the branch and opens a PR against `main` (or `--onto <branch>`). |
+| `just stack` | Lists open non-bot PR stacks. |
+
+## Issues and workflow
+
+- Track work with **native GitHub Issues** (`gh issue list`). Builders have read-only issue access
+  and never create or edit issues or labels. Reference the issue in commits/PRs (for example
+  `Fixes #30`).
+- **Work in your own worktree**, created via `just agent <name>`. Never edit the `main` checkout or
+  another agent's worktree. `scripts/guard.sh` and the edit hooks enforce this.
+- **Keep changes small and tested** (one clear purpose, ~400 lines max). Every new behavior comes
+  with an automated test in `tests/`.
+- **Quote raw command output** when reporting checks. Do not claim a check passed without running it.
+
+## Git, signing, and merging
+
+- Never commit to `main`, never push to `main`, never force-push, and never skip hooks (`--no-verify`).
+- Sandbox builders run as `athurdekoos-bot` with a single-repo PAT scoped strictly to `bouncer-judge`
+  (`contents: write`, `pull_requests: write`, `workflows: write`, `actions: read`, `issues: read`)
+  and sign every commit with the container's SSH signing key.
+- `main` requires a signed merge-commit PR, passing `self-check`, and Mia's manual merge
+  (`bouncer-judge-admin-merge-only` blocks non-admin merges). Builders never merge PRs.
+- When changing files under `actions/judge/`, follow the two-commit SHA-pin order in [README.md](README.md#who-may-change-it):
+  commit the action change first, then pin `.github/workflows/judge.yml` to that commit SHA.
+
+## Secrets and live evals
+
+- Never commit `.env` files, API keys, or tokens. `.githooks/pre-commit` and `just check` run `gitleaks`.
+- Live decision-model API keys stay **container-only** outside git in `~/.config/bouncer-judge/eval.env`
+  (mode `0600`). `just check` must always stay deterministic and offline; only `just eval --live` reads `eval.env`.
+
+## Merge review
+
+Before calling a change done, run `just check` and follow
+[.claude/skills/merge-review/SKILL.md](.claude/skills/merge-review/SKILL.md) (discovered in Antigravity
+via `.agents/skills.json`). Keep blind reviews to at most two rounds; escalate unresolved blockers to Mia.
