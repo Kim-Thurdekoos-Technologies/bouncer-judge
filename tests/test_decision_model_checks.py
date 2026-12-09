@@ -522,6 +522,72 @@ class ParallelNoulEvaluationTests(unittest.TestCase):
             self.assertEqual(runs2[1]["fallback_reason"], "request_was_stored")
             self.assertEqual(len(infs2), 6)
 
+    def test_round1_edge_case_hardening(self) -> None:
+        # 1. OverflowError in _parse_bands / load_thresholds and classify_noul_probability
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp) / "overflow.json"
+            tpath.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "calibrated_model": "glide_ro27",
+                        "defaults": {"block_max": 0.15, "pass_min": 10**400},
+                        "categories": {
+                            "promise-match": {"block_max": 0.15, "pass_min": 0.85},
+                            "scope-discipline": {"block_max": 0.15, "pass_min": 0.85},
+                            "pr-description-match": {"block_max": 0.15, "pass_min": 0.85},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(checks.ThresholdPolicyError):
+                checks.load_thresholds(tpath)
+        self.assertEqual(
+            checks.classify_noul_probability(10**400, checks.ConfidenceBands(0.15, 0.85)),
+            (None, "unsure", "failure", "malformed_probability"),
+        )
+
+        # 2. Unknown spec_paths category slot raises BadRequestError and fails closed before Fastino
+        with self.assertRaises(client.BadRequestError) as ctx:
+            checks.load_noul_specs(spec_paths={"bogus-slot": DM_DIR / "specs" / "promise-match.json"})
+        self.assertEqual(ctx.exception.error_code, "unknown_spec_slot")
+        cli_bad, calls_bad = _stub_client(_all_pass_answers(2))
+        res_bad = checks.evaluate_noul_suite(
+            glide_client=cli_bad, slice_contract=_sample_contract(), done_when_criteria=_sample_criteria(),
+            deterministic_evidence=_valid_evidence(), diff_files=_sample_diff(),
+            spec_paths={"bogus-slot": DM_DIR / "specs" / "promise-match.json"},
+        )
+        self.assertEqual(len(calls_bad), 0)
+        self.assertEqual(res_bad.exit_code, 2)
+        self.assertEqual(res_bad.error_code, "unknown_spec_slot")
+
+        # 3 & 4. Whitespace-only run_id falls back to packet hash AND usage={"input_tokens": None} handled cleanly
+        class _NullTokensClient(client.FastinoClient):
+            def decide(self, **kwargs: Any) -> client.DecisionResponse:  # type: ignore[override]
+                return client.DecisionResponse(
+                    answers=_all_pass_answers(2), usage={"input_tokens": None}, retention="not-stored",
+                    serving_model="glide_ro27", expected_model="glide_ro27", serving_model_ok=True,
+                    request_id="req-null-tok", store_sent=False, http_status=200, attempts=1,
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            writer = telemetry.TelemetryWriter(Path(tmp) / "telemetry")
+            ev = _valid_evidence()
+            ev["run_id"] = "   "
+            res = checks.evaluate_noul_suite(
+                glide_client=_NullTokensClient(env={"FASTINO_API_KEY": _fake_api_key()}),
+                slice_contract=_sample_contract(), done_when_criteria=_sample_criteria(),
+                deterministic_evidence=ev, diff_files=_sample_diff(),
+                telemetry=writer, run_context={"run_id": "  \t  "},
+            )
+            self.assertTrue(res.ok)
+            runs = [json.loads(line) for line in writer.stream_path("runs").read_text(encoding="utf-8").splitlines()]
+            infs = [json.loads(line) for line in writer.stream_path("inferences").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(runs[0]["run_id"], f"run-{res.packet_sha256[:12]}")
+            self.assertEqual(len(infs), 6)
+            self.assertTrue(all(r["input_tokens"] == 0 and r["cost_microcents"] == 0 for r in infs))
+
 
 if __name__ == "__main__":
     unittest.main()

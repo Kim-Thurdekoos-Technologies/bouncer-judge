@@ -135,10 +135,13 @@ def _parse_bands(raw: Any, label: str) -> ConfidenceBands:
     if not isinstance(raw, Mapping) or set(raw.keys()) != {"block_max", "pass_min"}:
         raise ThresholdPolicyError(f"{label} must define exactly block_max and pass_min")
     bmax, pmin = raw["block_max"], raw["pass_min"]
-    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) for v in (bmax, pmin)):
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in (bmax, pmin)):
         raise ThresholdPolicyError(f"{label} bounds must be finite numbers")
-    fb, fp = float(bmax), float(pmin)
-    if not (0.0 < fb < fp < 1.0):
+    try:
+        fb, fp = float(bmax), float(pmin)
+    except OverflowError as exc:
+        raise ThresholdPolicyError(f"{label} bounds overflow float") from exc
+    if not (math.isfinite(fb) and math.isfinite(fp) and 0.0 < fb < fp < 1.0):
         raise ThresholdPolicyError(f"{label} requires 0.0 < block_max < pass_min < 1.0 (got {fb}, {fp})")
     return ConfidenceBands(block_max=fb, pass_min=fp)
 
@@ -187,6 +190,10 @@ def load_noul_specs(
     *, specs_dir: Union[PathLike, None] = None, spec_paths: Mapping[str, PathLike] | None = None
 ) -> dict[str, spec_mod.QuestionSpec]:
     """Load and lint all 3 noul QuestionSpecs fail-closed before any Fastino call."""
+    if spec_paths is not None:
+        unknown_slots = sorted(str(k) for k in spec_paths if k not in CATEGORY_SLOTS)
+        if unknown_slots:
+            raise client_mod.BadRequestError(f"unknown spec_paths category slots: {', '.join(unknown_slots)}", error_code="unknown_spec_slot")
     base_dir = Path(specs_dir) if specs_dir is not None else DEFAULT_SPECS_DIR
     loaded: dict[str, spec_mod.QuestionSpec] = {}
     for label, path_str in ((slot, str(Path(spec_paths[slot]) if (spec_paths is not None and slot in spec_paths) else (base_dir / DEFAULT_SPEC_FILES[slot]))) for slot in CATEGORY_SLOTS):
@@ -219,7 +226,10 @@ def classify_noul_probability(raw_value: Any, thresholds: ConfidenceBands) -> tu
     """Map a noul probability via 3-band confidence rules (never rounding at 0.50)."""
     if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
         return None, "unsure", "failure", "malformed_probability"
-    prob = float(raw_value)
+    try:
+        prob = float(raw_value)
+    except OverflowError:
+        return None, "unsure", "failure", "malformed_probability"
     if not math.isfinite(prob) or prob < 0.0 or prob > 1.0:
         return None, "unsure", "failure", "malformed_probability"
     if prob >= thresholds.pass_min:
@@ -300,8 +310,9 @@ def _emit_run_telemetry(
     fallback_reason: str | None,
 ) -> str:
     ctx = dict(run_context) if run_context else {}
-    ev_run = evidence.get("run_id") if isinstance(evidence, Mapping) else None
-    run_id = str(ctx.get("run_id") or (ev_run if isinstance(ev_run, str) else "") or f"run-{pruned.packet_sha256[:12]}").strip()
+    ctx_run = str(ctx.get("run_id") or "").strip()
+    ev_run = evidence["run_id"].strip() if isinstance(evidence, Mapping) and isinstance(evidence.get("run_id"), str) else ""
+    run_id = ctx_run or ev_run or f"run-{pruned.packet_sha256[:12]}"
     if writer is None:
         return run_id
     patches = list(diff_files.values()) if isinstance(diff_files, Mapping) else [str(e.get("patch", "")) for e in diff_files]
@@ -409,7 +420,7 @@ def evaluate_noul_suite(
     run_id = _emit_run_telemetry(telemetry, pruned=pruned, candidate_tree=candidate_tree, diff_files=diff_files, evidence=deterministic_evidence, run_context=run_context, fallback_reason=first_err)
     if telemetry is not None:
         mode = execution_mode.strip() if isinstance(execution_mode, str) and execution_mode.strip() else "shadow"
-        per_q_tok = int(resp.usage.get("input_tokens", 0)) // max(1, len(q_meta))
+        per_q_tok = int(resp.usage.get("input_tokens") or 0) // max(1, len(q_meta))
         for slot in CATEGORY_SLOTS:
             sp = specs[slot]
             for qv in cat_verdicts[slot].questions:
