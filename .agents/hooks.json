@@ -1,0 +1,16 @@
+{
+  "judge-guards": {
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "c=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && [ -n \"$c\" ] && h=\"$(dirname -- \"$c\")/.claude/hooks/worktree-guard.sh\" && [ -f \"$h\" ] && [ -x \"$h\" ] && exec \"$h\" --antigravity || printf '{\"decision\":\"deny\",\"reason\":\"worktree-guard: could not run main checkout hook.\"}\\n'",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

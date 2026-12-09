@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "c=$(git -C \"${CLAUDE_PROJECT_DIR:-.}\" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && [ -n \"$c\" ] || { echo \"worktree-guard: could not resolve git common dir.\" >&2; exit 2; }; h=\"$(dirname -- \"$c\")/.claude/hooks/worktree-guard.sh\"; [ -f \"$h\" ] && [ -x \"$h\" ] || { echo \"worktree-guard: missing or non-executable hook: $h\" >&2; exit 2; }; exec \"$h\" --claude",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
