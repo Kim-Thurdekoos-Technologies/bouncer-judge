@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Blocks commits on main / sandbox main checkout and scans staged changes for secrets.
+set -euo pipefail
+top=$(git rev-parse --show-toplevel)
+cd "$top"
+scripts/guard.sh commit
+if command -v gitleaks > /dev/null 2>&1; then
+  gitleaks git --staged --no-banner --redact
+elif [ "${IS_SANDBOX:-}" = 1 ]; then
+  echo "pre-commit: gitleaks is missing in sandbox; refusing commit." >&2
+  exit 1
+fi

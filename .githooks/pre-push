@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Blocks pushes to main, refuses dirty working trees, and runs local checks before push.
+set -euo pipefail
+# Clear Git hook env vars (GIT_DIR, GIT_WORK_TREE, etc.) so tests creating temp repos stay isolated.
+while IFS= read -r v; do unset "$v"; done < <(git rev-parse --local-env-vars)
+top=$(git rev-parse --show-toplevel)
+cd "$top"
+
+tmp_refs=$(mktemp)
+trap 'rm -f "$tmp_refs"' EXIT
+cat > "$tmp_refs"
+
+scripts/guard.sh push < "$tmp_refs"
+
+has_update=0
+while IFS= read -r line || [ -n "$line" ]; do
+  local_ref="" local_sha=""
+  IFS=$' \t' read -r local_ref local_sha _ <<< "$line" || true
+  [ -n "$local_ref" ] || continue
+  if ! [[ "$local_sha" =~ ^0+$ ]]; then
+    has_update=1
+  fi
+done < "$tmp_refs"
+
+if [ "$has_update" = 1 ]; then
+  if [ -n "$(git status --porcelain)" ]; then
+    echo "pre-push: there are uncommitted changes. Commit or stash them first." >&2
+    exit 1
+  fi
+  if [ -x scripts/check.sh ]; then
+    scripts/check.sh
+  fi
+fi
