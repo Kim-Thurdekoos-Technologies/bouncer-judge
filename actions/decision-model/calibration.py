@@ -893,14 +893,59 @@ def _evaluate_choice_case(
     telemetry: telemetry_mod.TelemetryWriter | None,
 ) -> CaseEvaluation:
     inp = case.input_data
-    qspec = triage_mod.load_mutant_triage_spec(spec_path)
+    try:
+        qspec = triage_mod.load_mutant_triage_spec(spec_path)
+    except (checks_mod.SpecLintError, spec_mod.SpecValidationError) as exc:
+        return CaseEvaluation(
+            case_id=case.case_id,
+            category=case.category,
+            tier=case.tier,
+            split=case.split,
+            kind=case.kind,
+            question_type=case.question_type,
+            expected_band=case.expected_band,
+            predicted_band="unsure",
+            expected_choice=case.expected_choice,
+            predicted_choice=None,
+            serving_model="",
+            serving_model_ok=False,
+            confident=False,
+            correct=False,
+            packet_hash="",
+            probability=None,
+            probabilities={},
+            error_code=getattr(exc, "error_code", "spec_validation_error"),
+            diagnostic=str(exc),
+        )
     default_order = tuple(k for k, _ in triage_mod.extract_choice_options(qspec.questions[0]))
     reversed_order = tuple(reversed(default_order))
 
     if mode == "offline":
         serving = str(case.replay.get("serving_model", client_mod.PINNED_SERVING_MODEL))
         cli_orig = _replay_client(case.replay.get("answers", {}), serving_model=serving, request_id=f"replay-{case.case_id}")
-        shuf_ans = case.replay.get("shuffled_answers", case.replay.get("answers", {}))
+        shuf_ans = case.replay.get("shuffled_answers")
+        if not isinstance(shuf_ans, Mapping) or not shuf_ans:
+            return CaseEvaluation(
+                case_id=case.case_id,
+                category=case.category,
+                tier=case.tier,
+                split=case.split,
+                kind=case.kind,
+                question_type=case.question_type,
+                expected_band=case.expected_band,
+                predicted_band="unsure",
+                expected_choice=case.expected_choice,
+                predicted_choice=None,
+                serving_model=serving,
+                serving_model_ok=False,
+                confident=False,
+                correct=False,
+                packet_hash="",
+                probability=None,
+                probabilities={},
+                error_code="missing_shuffled_answers",
+                diagnostic="offline choice replay requires explicit non-empty shuffled_answers",
+            )
         shuf_serving = str(case.replay.get("shuffled_serving_model", serving))
         cli_shuf = _replay_client(shuf_ans, serving_model=shuf_serving, request_id=f"replay-{case.case_id}-shuf")
     else:
@@ -1113,7 +1158,49 @@ def _evaluate_score_case(
             confident=False, correct=False, packet_hash="", probability=None, probabilities={},
             error_code="malformed_score_probabilities", diagnostic="score probabilities missing expected levels",
         )
-    clean_probs = {lv: float(raw_probs[lv]) for lv in levels}
+    clean_probs: dict[str, float] = {}
+    for lv in levels:
+        raw_v = raw_probs[lv]
+        if isinstance(raw_v, bool) or not isinstance(raw_v, (int, float)):
+            return CaseEvaluation(
+                case_id=case.case_id, category=case.category, tier=case.tier, split=case.split, kind=case.kind,
+                question_type="score", expected_band=case.expected_band, predicted_band="unsure",
+                expected_choice=None, predicted_choice=None, serving_model=resp.serving_model,
+                serving_model_ok=(resp.serving_model == client_mod.PINNED_SERVING_MODEL),
+                confident=False, correct=False, packet_hash="", probability=None, probabilities={},
+                error_code="malformed_score_probabilities", diagnostic=f"non-numeric score probability for {lv!r}",
+            )
+        try:
+            fv = float(raw_v)
+        except OverflowError:
+            return CaseEvaluation(
+                case_id=case.case_id, category=case.category, tier=case.tier, split=case.split, kind=case.kind,
+                question_type="score", expected_band=case.expected_band, predicted_band="unsure",
+                expected_choice=None, predicted_choice=None, serving_model=resp.serving_model,
+                serving_model_ok=(resp.serving_model == client_mod.PINNED_SERVING_MODEL),
+                confident=False, correct=False, packet_hash="", probability=None, probabilities={},
+                error_code="malformed_score_probabilities", diagnostic=f"overflowing score probability for {lv!r}",
+            )
+        if not math.isfinite(fv) or fv < 0.0 or fv > 1.0:
+            return CaseEvaluation(
+                case_id=case.case_id, category=case.category, tier=case.tier, split=case.split, kind=case.kind,
+                question_type="score", expected_band=case.expected_band, predicted_band="unsure",
+                expected_choice=None, predicted_choice=None, serving_model=resp.serving_model,
+                serving_model_ok=(resp.serving_model == client_mod.PINNED_SERVING_MODEL),
+                confident=False, correct=False, packet_hash="", probability=None, probabilities={},
+                error_code="malformed_score_probabilities", diagnostic=f"out-of-range score probability for {lv!r}: {fv}",
+            )
+        clean_probs[lv] = fv
+    prob_sum = sum(clean_probs.values())
+    if abs(prob_sum - 1.0) > 1e-2:
+        return CaseEvaluation(
+            case_id=case.case_id, category=case.category, tier=case.tier, split=case.split, kind=case.kind,
+            question_type="score", expected_band=case.expected_band, predicted_band="unsure",
+            expected_choice=None, predicted_choice=None, serving_model=resp.serving_model,
+            serving_model_ok=(resp.serving_model == client_mod.PINNED_SERVING_MODEL),
+            confident=False, correct=False, packet_hash="", probability=None, probabilities={},
+            error_code="malformed_score_probabilities", diagnostic=f"score probabilities sum to {prob_sum:.6f}, expected ~1.0",
+        )
     top_lv = max(levels, key=lambda lv: clean_probs[lv])
     top_prob = clean_probs[top_lv]
     predicted_band = "unsure" if top_prob < 0.85 else ("pass" if top_lv == levels[0] else "block")
@@ -1254,7 +1341,12 @@ def evaluate_calibration(
     # Lint all referenced specs fail-closed before evaluating cases.
     failures: list[str] = []
     for cat, sref in sorted(bank.spec_refs.items()):
-        spath = Path(sref) if Path(sref).is_absolute() else (REPO_ROOT / sref)
+        if cat == triage_mod.CATEGORY_SLOT and mutant_spec_path is not None:
+            spath = Path(mutant_spec_path)
+        elif specs_dir is not None:
+            spath = Path(specs_dir) / Path(sref).name
+        else:
+            spath = Path(sref) if Path(sref).is_absolute() else (REPO_ROOT / sref)
         try:
             qspec = spec_mod.load_spec_file(spath)
             lint_rep = lint_mod.lint_spec(qspec)
@@ -1263,7 +1355,13 @@ def evaluate_calibration(
         except spec_mod.SpecValidationError as exc:
             failures.append(f"spec_invalid:{cat}:{exc}")
 
-    client_for_live = live_client if live_client is not None else (client_mod.FastinoClient() if mode == "live" else None)
+    if live_client is not None:
+        client_for_live: client_mod.FastinoClient | None = live_client
+    elif mode == "live":
+        client_for_live = client_mod.FastinoClient()
+        client_for_live._read_api_key()
+    else:
+        client_for_live = None
 
     results: list[CaseEvaluation] = []
     for case in bank.cases:
@@ -1276,11 +1374,11 @@ def evaluate_calibration(
                 specs_dir=specs_dir,
             )
         elif case.question_type == "choice":
-            resolved_choice_spec = mutant_spec_path
-            if resolved_choice_spec is None and specs_dir is not None:
-                candidate_spec = Path(specs_dir) / Path(case.spec_ref).name
-                if candidate_spec.exists():
-                    resolved_choice_spec = candidate_spec
+            resolved_choice_spec = (
+                mutant_spec_path
+                if mutant_spec_path is not None
+                else (Path(specs_dir) / Path(case.spec_ref).name if specs_dir is not None else None)
+            )
             ev = _evaluate_choice_case(
                 case,
                 mode=mode,
@@ -1397,9 +1495,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     mode = "live" if args.live else "offline"
-    writer = telemetry_mod.TelemetryWriter(args.telemetry_dir) if args.telemetry_dir else None
-
     try:
+        writer = telemetry_mod.TelemetryWriter(args.telemetry_dir) if args.telemetry_dir else None
         report = evaluate_calibration(
             mode=mode,
             controls_dir=args.controls_dir,
@@ -1415,6 +1512,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return exc.exit_code
     except ControlLoadError as exc:
         print(json.dumps({"ok": False, "error": "control_load_error", "detail": str(exc)}, sort_keys=True), file=sys.stderr)
+        return exc.exit_code
+    except client_mod.DecisionModelError as exc:
+        print(json.dumps({"ok": False, "error": exc.error_code, "detail": str(exc)}, sort_keys=True), file=sys.stderr)
+        return exc.exit_code
+    except telemetry_mod.TelemetryError as exc:
+        print(json.dumps({"ok": False, "error": "telemetry_error", "detail": str(exc)}, sort_keys=True), file=sys.stderr)
         return exc.exit_code
 
     if args.report:

@@ -663,6 +663,85 @@ class CalibrationMathAndHarnessTests(unittest.TestCase):
         self.assertIn("decision-model golden/control calibration", eval_proc.stdout)
         self.assertIn("eval: PASS (offline)", eval_proc.stdout)
 
+    def test_round1_hardening_missing_shuffle_bad_score_specs_dir_and_live_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 1. Missing shuffled_answers on an offline choice replay fails closed.
+            cdir = base / "missing-shuffle"
+            cdir.mkdir()
+            raw = json.loads((REPO_ROOT / "evals" / "controls" / "mutant-triage.json").read_text(encoding="utf-8"))
+            raw["cases"][0]["replay"].pop("shuffled_answers", None)
+            (cdir / "mutant-triage.json").write_text(json.dumps(raw), encoding="utf-8")
+            rep_shuf = calibration.evaluate_calibration(mode="offline", controls_dir=cdir)
+            self.assertFalse(rep_shuf.passed)
+            self.assertGreaterEqual(rep_shuf.error_count, 1)
+            self.assertEqual(rep_shuf.case_results[0].error_code, "missing_shuffled_answers")
+
+            # 2. Malformed score probabilities fail closed without crashing RPS.
+            for idx, bad_probs in enumerate([
+                {"low": True, "med": 0.0, "high": 0.0},
+                {"low": 1.5, "med": 0.0, "high": 0.0},
+                {"low": 0.3, "med": 0.3, "high": 0.0},
+            ]):
+                with self.subTest(bad_score_probs=idx):
+                    sc_case = calibration.ControlCase(
+                        case_id=f"sc-bad-{idx}",
+                        category="risk-score",
+                        spec_ref="actions/decision-model/specs/mutant-triage.json",
+                        tier="public",
+                        split="held_out",
+                        kind="true_positive",
+                        question_type="score",
+                        expected_band="pass",
+                        expected_outcome=None,
+                        expected_choice=None,
+                        expected_level_index=0,
+                        levels=("low", "med", "high"),
+                        pair_id=None,
+                        baseline_case_id=None,
+                        input_data={"question_id": "risk", "state": "s", "instructions": "Rate risk."},
+                        replay={
+                            "serving_model": "glide_ro27",
+                            "answers": {"risk": {"type": "score", "probabilities": bad_probs}},
+                        },
+                    )
+                    ev = calibration._evaluate_score_case(sc_case, mode="offline", live_client=None)
+                    self.assertEqual(ev.error_code, "malformed_score_probabilities")
+                    self.assertEqual(ev.probabilities, {})
+                    self.assertFalse(ev.confident)
+
+            # 3. Custom specs_dir is used for upfront spec-linting (catches bad spec in custom dir).
+            sdir = base / "bad-specs"
+            sdir.mkdir()
+            bad_spec = json.loads((DM_DIR / "specs" / "mutant-triage.json").read_text(encoding="utf-8"))
+            bad_spec["questions"][0]["shuffle_invariance_required"] = False
+            (sdir / "mutant-triage.json").write_text(json.dumps(bad_spec), encoding="utf-8")
+            cdir_ok = base / "ok-mt"
+            cdir_ok.mkdir()
+            (cdir_ok / "mutant-triage.json").write_text(
+                (REPO_ROOT / "evals" / "controls" / "mutant-triage.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            rep_spec = calibration.evaluate_calibration(mode="offline", controls_dir=cdir_ok, specs_dir=sdir)
+            self.assertFalse(rep_spec.passed)
+            self.assertTrue(any("spec_lint_failed:mutant-triage" in f for f in rep_spec.failures))
+
+            # 4. Direct --live CLI without FASTINO_API_KEY exits 3 cleanly with structured JSON (no traceback).
+            clean_env = {k: v for k, v in os.environ.items() if k != client.API_KEY_ENV_VAR}
+            live_proc = subprocess.run(
+                [
+                    sys.executable, "-B", str(DM_DIR / "calibration.py"),
+                    "--live", "--controls-dir", str(REPO_ROOT / "evals" / "controls"),
+                ],
+                capture_output=True, text=True, check=False, env=clean_env,
+            )
+            self.assertEqual(live_proc.returncode, 3, live_proc.stdout + live_proc.stderr)
+            self.assertNotIn("Traceback", live_proc.stderr)
+            err_json = json.loads(live_proc.stderr)
+            self.assertFalse(err_json["ok"])
+            self.assertEqual(err_json["error"], "missing_api_key")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
