@@ -1,0 +1,1440 @@
+"""Golden/control bank loader, calibration metrics, shuffle-bias & Snorkel diagnostics (#81)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import stat
+import subprocess
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Mapping, Sequence, Union
+
+try:
+    from . import (
+        checks as checks_mod,
+        client as client_mod,
+        mutant_triage as triage_mod,
+        principles_lint as lint_mod,
+        spec as spec_mod,
+        telemetry as telemetry_mod,
+    )
+except ImportError:  # pragma: no cover - direct sys.path / CLI invocation
+    import checks as checks_mod  # type: ignore[no-redef]
+    import client as client_mod  # type: ignore[no-redef]
+    import mutant_triage as triage_mod  # type: ignore[no-redef]
+    import principles_lint as lint_mod  # type: ignore[no-redef]
+    import spec as spec_mod  # type: ignore[no-redef]
+    import telemetry as telemetry_mod  # type: ignore[no-redef]
+
+SCHEMA_VERSION = 1
+VALID_SPLITS = frozenset({"tuning", "held_out"})
+VALID_QUESTION_TYPES = frozenset({"noul", "choice", "score"})
+VALID_BANDS = frozenset({"pass", "block", "unsure"})
+DEFAULT_MIN_HELD_OUT_FRACTION = 0.30
+DEFAULT_MAX_HELD_OUT_FRACTION = 0.50
+DEFAULT_MAX_SHUFFLE_FLIP_RATE = 0.0
+DEFAULT_MAX_CONFIDENT_ERROR_RATE = 0.05
+DEFAULT_REDUNDANCY_THRESHOLD = 0.95
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+DEFAULT_CONTROLS_DIR = REPO_ROOT / "evals" / "controls"
+DEFAULT_PRIVATE_LOCKBOX_DIR = Path.home() / ".config" / "bouncer-judge" / "private-eval"
+
+PathLike = Union[str, Path]
+
+
+class ControlLoadError(ValueError):
+    """Fail-closed error (exit 2) for missing, symlinked, or malformed control files."""
+    exit_code: int = 2
+
+
+class PrivateLockboxError(ControlLoadError):
+    """Fail-closed error (exit 3) for unsafe Tier 2 private Lockbox directory or files."""
+    exit_code: int = 3
+
+
+@dataclass(frozen=True)
+class ControlCase:
+    case_id: str
+    category: str
+    spec_ref: str
+    tier: str
+    split: str
+    kind: str
+    question_type: str
+    expected_band: str
+    expected_outcome: int | None
+    expected_choice: str | None
+    expected_level_index: int | None
+    levels: tuple[str, ...]
+    pair_id: str | None
+    baseline_case_id: str | None
+    input_data: dict[str, Any]
+    replay: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ControlBank:
+    cases: tuple[ControlCase, ...]
+    files: tuple[str, ...]
+    public_count: int
+    private_count: int
+    spec_refs: dict[str, str]
+
+
+@dataclass(frozen=True)
+class ShuffleCaseResult:
+    case_id: str
+    category: str
+    original_order: tuple[str, ...]
+    shuffled_order: tuple[str, ...]
+    original_choice: str | None
+    shuffled_choice: str | None
+    original_band: str
+    shuffled_band: str
+    delta_prob_l1: float
+    decision_flipped: bool
+
+
+@dataclass(frozen=True)
+class CaseEvaluation:
+    case_id: str
+    category: str
+    tier: str
+    split: str
+    kind: str
+    question_type: str
+    expected_band: str
+    predicted_band: str
+    expected_choice: str | None
+    predicted_choice: str | None
+    serving_model: str
+    serving_model_ok: bool
+    confident: bool
+    correct: bool
+    packet_hash: str
+    probability: float | None
+    probabilities: dict[str, float]
+    error_code: str | None = None
+    diagnostic: str = ""
+    shuffle: ShuffleCaseResult | None = None
+
+
+@dataclass(frozen=True)
+class SplitMetrics:
+    total_cases: int
+    tuning_count: int
+    held_out_count: int
+    held_out_fraction: float
+    split_valid: bool
+    confident_count: int
+    confident_correct: int
+    confident_errors: int
+    confident_accuracy: float
+    confident_error_rate: float
+    unsure_count: int
+    unsure_rate: float
+    overall_band_accuracy: float
+    binomial_95_lower_bound: float
+    held_out_confident_count: int
+    held_out_confident_correct: int
+    held_out_binomial_95_lower_bound: float
+    brier_binary: float | None
+    brier_multiclass: float | None
+    rps: float | None
+    ece: float | None
+    shuffle_tested_count: int
+    shuffle_flip_count: int
+    shuffle_flip_rate: float
+    max_delta_prob_l1: float
+    mean_delta_prob_l1: float
+
+
+@dataclass(frozen=True)
+class CalibrationReport:
+    passed: bool
+    mode: str
+    expected_model: str
+    serving_model_ok: bool
+    observed_serving_models: tuple[str, ...]
+    public_count: int
+    private_count: int
+    error_count: int
+    failures: tuple[str, ...]
+    overall: SplitMetrics
+    per_category: dict[str, SplitMetrics]
+    case_results: tuple[CaseEvaluation, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "passed": self.passed,
+            "mode": self.mode,
+            "expected_model": self.expected_model,
+            "serving_model_ok": self.serving_model_ok,
+            "observed_serving_models": list(self.observed_serving_models),
+            "public_count": self.public_count,
+            "private_count": self.private_count,
+            "error_count": self.error_count,
+            "failures": list(self.failures),
+            "overall": asdict(self.overall),
+            "per_category": {k: asdict(v) for k, v in self.per_category.items()},
+            "case_summaries": [
+                {
+                    "case_id": c.case_id,
+                    "category": c.category,
+                    "tier": c.tier,
+                    "split": c.split,
+                    "kind": c.kind,
+                    "question_type": c.question_type,
+                    "expected_band": c.expected_band,
+                    "predicted_band": c.predicted_band,
+                    "confident": c.confident,
+                    "correct": c.correct,
+                    "serving_model": c.serving_model,
+                    "error_code": c.error_code,
+                    "shuffle_flipped": c.shuffle.decision_flipped if c.shuffle else None,
+                    "shuffle_delta_l1": c.shuffle.delta_prob_l1 if c.shuffle else None,
+                }
+                for c in self.case_results
+            ],
+        }
+
+
+@dataclass(frozen=True)
+class SnorkelPairMetric:
+    spec_a: str
+    spec_b: str
+    overlap_count: int
+    overlap_rate: float
+    conflict_count: int
+    conflict_rate: float
+    pearson_r: float | None
+    redundant: bool
+
+
+@dataclass(frozen=True)
+class SnorkelDiagnostics:
+    cohort_size: int
+    redundancy_threshold: float
+    per_spec_coverage: dict[str, float]
+    pairs: tuple[SnorkelPairMetric, ...]
+    correlation_matrix: dict[str, dict[str, float | None]]
+    redundant_pairs: tuple[tuple[str, str], ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cohort_size": self.cohort_size,
+            "redundancy_threshold": self.redundancy_threshold,
+            "per_spec_coverage": dict(self.per_spec_coverage),
+            "pairs": [asdict(p) for p in self.pairs],
+            "correlation_matrix": {k: dict(v) for k, v in self.correlation_matrix.items()},
+            "redundant_pairs": [list(pair) for pair in self.redundant_pairs],
+        }
+
+
+# ---------------------------------------------------------------------------
+# Pure statistical & calibration math (stdlib only)
+# ---------------------------------------------------------------------------
+
+def binomial_upper_tail(n: int, s: int, p: float) -> float:
+    """Compute exact P(X >= s | X ~ Binomial(n, p)) in log-space without overflow."""
+    if n < 0 or s < 0 or s > n:
+        raise ValueError(f"invalid binomial parameters: n={n}, s={s}")
+    if s == 0:
+        return 1.0
+    if p <= 0.0:
+        return 0.0
+    if p >= 1.0:
+        return 1.0
+    log_p = math.log(p)
+    log_q = math.log1p(-p)
+    lg_n1 = math.lgamma(n + 1)
+    log_terms: list[float] = []
+    for j in range(s, n + 1):
+        lt = lg_n1 - math.lgamma(j + 1) - math.lgamma(n - j + 1) + j * log_p + (n - j) * log_q
+        log_terms.append(lt)
+    max_lt = max(log_terms)
+    total = math.exp(max_lt) * sum(math.exp(lt - max_lt) for lt in log_terms)
+    return min(1.0, max(0.0, total))
+
+
+def exact_binomial_lower_bound(successes: int, trials: int, *, confidence: float = 0.95) -> float:
+    """Exact one-sided Clopper-Pearson lower confidence bound for Binomial(trials, p)."""
+    if isinstance(successes, bool) or isinstance(trials, bool):
+        raise ValueError("successes and trials must be integers")
+    if trials < 0 or successes < 0 or successes > trials:
+        raise ValueError(f"invalid binomial counts: successes={successes}, trials={trials}")
+    if not (0.0 < confidence < 1.0):
+        raise ValueError(f"confidence must be in (0, 1), got {confidence}")
+    if trials == 0 or successes == 0:
+        return 0.0
+    alpha = 1.0 - confidence
+    if successes == trials:
+        return alpha ** (1.0 / trials)
+    lo, hi = 0.0, 1.0
+    for _ in range(100):
+        mid = 0.5 * (lo + hi)
+        if binomial_upper_tail(trials, successes, mid) < alpha:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def compute_brier_binary(probs: Sequence[float], labels: Sequence[int]) -> float:
+    """Compute binary Brier score: mean((p_i - y_i)^2) for y_i in {0, 1}."""
+    if len(probs) != len(labels) or not probs:
+        raise ValueError("probs and labels must be non-empty sequences of equal length")
+    total = 0.0
+    for p, y in zip(probs, labels):
+        if y not in (0, 1):
+            raise ValueError(f"binary label must be 0 or 1, got {y!r}")
+        fp = float(p)
+        if not math.isfinite(fp) or fp < 0.0 or fp > 1.0:
+            raise ValueError(f"probability out of [0, 1]: {fp}")
+        total += (fp - float(y)) ** 2
+    return total / len(probs)
+
+
+def compute_brier_multiclass(prob_dicts: Sequence[Mapping[str, float]], labels: Sequence[str]) -> float:
+    """Compute multiclass Brier score: mean(sum_c (p_{i,c} - 1[c == y_i])^2)."""
+    if len(prob_dicts) != len(labels) or not prob_dicts:
+        raise ValueError("prob_dicts and labels must be non-empty sequences of equal length")
+    total = 0.0
+    for pmap, true_label in zip(prob_dicts, labels):
+        keys = set(pmap.keys()) | {true_label}
+        sq = 0.0
+        for k in keys:
+            pk = float(pmap.get(k, 0.0))
+            if not math.isfinite(pk) or pk < 0.0 or pk > 1.0:
+                raise ValueError(f"probability out of [0, 1] for {k!r}: {pk}")
+            yk = 1.0 if k == true_label else 0.0
+            sq += (pk - yk) ** 2
+        total += sq
+    return total / len(prob_dicts)
+
+
+def compute_rps(probs_ordered: Sequence[float], true_index: int) -> float:
+    """Compute Ranked Probability Score for one ordered score prediction."""
+    k = len(probs_ordered)
+    if k < 2:
+        raise ValueError("RPS requires at least 2 ordered levels")
+    if isinstance(true_index, bool) or not (0 <= true_index < k):
+        raise ValueError(f"true_index {true_index!r} out of range 0..{k - 1}")
+    cdf_pred = 0.0
+    sq_sum = 0.0
+    for m in range(k - 1):
+        pm = float(probs_ordered[m])
+        if not math.isfinite(pm) or pm < 0.0 or pm > 1.0:
+            raise ValueError(f"ordered probability out of [0, 1]: {pm}")
+        cdf_pred += pm
+        cdf_true = 1.0 if m >= true_index else 0.0
+        sq_sum += (cdf_pred - cdf_true) ** 2
+    return sq_sum / (k - 1)
+
+
+def compute_mean_rps(prob_vectors: Sequence[Sequence[float]], true_indices: Sequence[int]) -> float:
+    """Compute mean Ranked Probability Score across ordered score cases."""
+    if len(prob_vectors) != len(true_indices) or not prob_vectors:
+        raise ValueError("prob_vectors and true_indices must be non-empty sequences of equal length")
+    return sum(compute_rps(pv, idx) for pv, idx in zip(prob_vectors, true_indices)) / len(prob_vectors)
+
+
+def compute_ece(confidences: Sequence[float], correctness: Sequence[int], *, num_bins: int = 10) -> float:
+    """Compute equal-width Expected Calibration Error over [0, 1]."""
+    if len(confidences) != len(correctness) or not confidences:
+        raise ValueError("confidences and correctness must be non-empty sequences of equal length")
+    if num_bins < 1:
+        raise ValueError("num_bins must be >= 1")
+    buckets: list[list[tuple[float, int]]] = [[] for _ in range(num_bins)]
+    for conf, corr in zip(confidences, correctness):
+        fc = float(conf)
+        if not math.isfinite(fc) or fc < 0.0 or fc > 1.0:
+            raise ValueError(f"confidence out of [0, 1]: {fc}")
+        if corr not in (0, 1):
+            raise ValueError(f"correctness must be 0 or 1, got {corr!r}")
+        idx = min(num_bins - 1, int(fc * num_bins))
+        buckets[idx].append((fc, corr))
+    n = len(confidences)
+    ece = 0.0
+    for bucket in buckets:
+        if not bucket:
+            continue
+        avg_conf = sum(c for c, _ in bucket) / len(bucket)
+        avg_acc = sum(y for _, y in bucket) / len(bucket)
+        ece += (len(bucket) / n) * abs(avg_acc - avg_conf)
+    return ece
+
+
+def compute_l1_distance(probs_a: Mapping[str, float], probs_b: Mapping[str, float]) -> float:
+    """Compute L1 distance between two discrete probability distributions."""
+    keys = set(probs_a.keys()) | set(probs_b.keys())
+    return sum(abs(float(probs_a.get(k, 0.0)) - float(probs_b.get(k, 0.0))) for k in keys)
+
+
+def _pearson_r(xs: Sequence[float], ys: Sequence[float]) -> float | None:
+    if len(xs) != len(ys) or len(xs) < 2:
+        return None
+    mx = sum(xs) / len(xs)
+    my = sum(ys) / len(ys)
+    dx = [x - mx for x in xs]
+    dy = [y - my for y in ys]
+    vx = sum(a * a for a in dx)
+    vy = sum(b * b for b in dy)
+    if vx <= 1e-15 or vy <= 1e-15:
+        return None
+    r = sum(a * b for a, b in zip(dx, dy)) / math.sqrt(vx * vy)
+    return max(-1.0, min(1.0, r))
+
+
+def _parse_snorkel_entry(
+    raw: Any, *, block_max: float, pass_min: float
+) -> tuple[float | None, str | None]:
+    """Return (probability, hardened_decision_or_None_if_abstained)."""
+    if raw is None:
+        return None, None
+    if isinstance(raw, Mapping):
+        raw_p = raw.get("prob")
+        prob: float | None = None
+        if raw_p is not None and not isinstance(raw_p, bool) and isinstance(raw_p, (int, float)):
+            fp = float(raw_p)
+            if math.isfinite(fp):
+                prob = fp
+        if raw.get("abstained") is True:
+            return prob, None
+        dec = raw.get("decision")
+        if isinstance(dec, str) and dec.strip():
+            d = dec.strip().lower()
+            return prob, None if d == "unsure" else d
+        if prob is None:
+            return None, None
+        if prob >= pass_min:
+            return prob, "pass"
+        if prob <= block_max:
+            return prob, "block"
+        return prob, None
+    if not isinstance(raw, bool) and isinstance(raw, (int, float)):
+        fp = float(raw)
+        if not math.isfinite(fp):
+            return None, None
+        if fp >= pass_min:
+            return fp, "pass"
+        if fp <= block_max:
+            return fp, "block"
+        return fp, None
+    raise ValueError(f"unsupported snorkel prediction entry: {raw!r}")
+
+
+def compute_snorkel_diagnostics(
+    spec_predictions: Mapping[str, Mapping[str, Any]],
+    *,
+    block_max: float = 0.15,
+    pass_min: float = 0.85,
+    redundancy_threshold: float = DEFAULT_REDUNDANCY_THRESHOLD,
+) -> SnorkelDiagnostics:
+    """Compute Snorkel-style per-spec coverage, pairwise overlap, conflict rate, and Pearson correlation."""
+    spec_ids = sorted(str(s) for s in spec_predictions.keys())
+    cohort = sorted({str(ph) for preds in spec_predictions.values() for ph in preds.keys()})
+    cohort_size = len(cohort)
+
+    parsed: dict[str, dict[str, tuple[float | None, str | None]]] = {}
+    coverage: dict[str, float] = {}
+    for sid in spec_ids:
+        raw_map = spec_predictions[sid]
+        parsed[sid] = {}
+        voted = 0
+        for ph in cohort:
+            prob, dec = _parse_snorkel_entry(raw_map.get(ph), block_max=block_max, pass_min=pass_min)
+            parsed[sid][ph] = (prob, dec)
+            if dec is not None:
+                voted += 1
+        coverage[sid] = (voted / cohort_size) if cohort_size > 0 else 0.0
+
+    corr_matrix: dict[str, dict[str, float | None]] = {
+        sid: {other: (1.0 if sid == other else None) for other in spec_ids} for sid in spec_ids
+    }
+    pairs: list[SnorkelPairMetric] = []
+    redundant_pairs: list[tuple[str, str]] = []
+
+    for i, sa in enumerate(spec_ids):
+        for sb in spec_ids[i + 1 :]:
+            overlap = 0
+            conflicts = 0
+            xs: list[float] = []
+            ys: list[float] = []
+            for ph in cohort:
+                pa, da = parsed[sa][ph]
+                pb, db = parsed[sb][ph]
+                if pa is not None and pb is not None:
+                    xs.append(pa)
+                    ys.append(pb)
+                if da is not None and db is not None:
+                    overlap += 1
+                    if da != db:
+                        conflicts += 1
+            r = _pearson_r(xs, ys)
+            corr_matrix[sa][sb] = r
+            corr_matrix[sb][sa] = r
+            is_redundant = r is not None and abs(r) > redundancy_threshold
+            if is_redundant:
+                redundant_pairs.append((sa, sb))
+            pairs.append(
+                SnorkelPairMetric(
+                    spec_a=sa,
+                    spec_b=sb,
+                    overlap_count=overlap,
+                    overlap_rate=(overlap / cohort_size) if cohort_size > 0 else 0.0,
+                    conflict_count=conflicts,
+                    conflict_rate=(conflicts / overlap) if overlap > 0 else 0.0,
+                    pearson_r=r,
+                    redundant=is_redundant,
+                )
+            )
+
+    return SnorkelDiagnostics(
+        cohort_size=cohort_size,
+        redundancy_threshold=redundancy_threshold,
+        per_spec_coverage=coverage,
+        pairs=tuple(pairs),
+        correlation_matrix=corr_matrix,
+        redundant_pairs=tuple(redundant_pairs),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Symlink-safe & permission-checked Control Bank Loaders (Tier 1 & Tier 2)
+# ---------------------------------------------------------------------------
+
+def _detect_git_roots() -> tuple[Path, ...]:
+    roots: list[Path] = [REPO_ROOT.resolve()]
+    try:
+        top = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, check=False, timeout=5,
+        )
+        if top.returncode == 0 and top.stdout.strip():
+            roots.append(Path(top.stdout.strip()).resolve())
+        common = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True, text=True, check=False, timeout=5,
+        )
+        if common.returncode == 0 and common.stdout.strip():
+            roots.append(Path(common.stdout.strip()).resolve().parent)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return tuple(dict.fromkeys(roots))
+
+
+def _is_inside_any(target: Path, roots: Sequence[Path]) -> bool:
+    for candidate in (Path(os.path.abspath(target)), Path(os.path.realpath(target))):
+        for root in roots:
+            r_real = Path(os.path.realpath(root))
+            try:
+                candidate.relative_to(r_real)
+                return True
+            except ValueError:
+                pass
+    return False
+
+
+def _open_dir_safe(
+    path: Path, *, require_private: bool, forbid_inside: Sequence[Path] = ()
+) -> int:
+    err_cls = PrivateLockboxError if require_private else ControlLoadError
+    if require_private and _is_inside_any(path, forbid_inside):
+        raise PrivateLockboxError(f"private lockbox directory must live outside repository: {path}")
+    if require_private:
+        cur = Path(os.path.abspath(path))
+        while cur != cur.parent:
+            try:
+                ast = os.lstat(cur)
+            except OSError as exc:
+                raise PrivateLockboxError(f"private lockbox ancestor unreadable: {cur}") from exc
+            if stat.S_ISLNK(ast.st_mode) and str(cur) not in ("/var", "/tmp", "/etc"):
+                raise PrivateLockboxError(f"private lockbox path/ancestor must not be a symlink: {cur}")
+            cur = cur.parent
+    else:
+        try:
+            st0 = os.lstat(path)
+        except OSError as exc:
+            raise ControlLoadError(f"controls directory unreadable: {path}") from exc
+        if stat.S_ISLNK(st0.st_mode) or not stat.S_ISDIR(st0.st_mode):
+            raise ControlLoadError(f"controls directory must be a real non-symlink directory: {path}")
+
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise err_cls(f"cannot open directory safely (symlink or missing): {path}") from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISDIR(fst.st_mode):
+            raise err_cls(f"path is not a directory: {path}")
+        if require_private and (stat.S_IMODE(fst.st_mode) & 0o077) != 0:
+            mode_str = oct(stat.S_IMODE(fst.st_mode))[2:]
+            raise PrivateLockboxError(
+                f"private lockbox directory {path} has loose mode {mode_str} (group/world access forbidden; require 0700)"
+            )
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_json_nofollow(path: Path, *, dir_fd: int | None = None, require_private: bool = False) -> Any:
+    err_cls = PrivateLockboxError if require_private else ControlLoadError
+    name = path.name if dir_fd is not None else str(path)
+    try:
+        st = os.lstat(name, dir_fd=dir_fd) if dir_fd is not None else os.lstat(path)
+    except OSError as exc:
+        raise err_cls(f"control file unreadable: {path}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise err_cls(f"control file must be a regular non-symlink file: {path}")
+    fd = -1
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(name, flags, dir_fd=dir_fd) if dir_fd is not None else os.open(path, flags)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise err_cls(f"control file is not a regular file: {path}")
+        if require_private and (stat.S_IMODE(fst.st_mode) & 0o077) != 0:
+            mode_str = oct(stat.S_IMODE(fst.st_mode))[2:]
+            raise PrivateLockboxError(
+                f"private lockbox file {path} has loose mode {mode_str} (group/world access forbidden; require 0600)"
+            )
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            fd = -1
+            return json.load(handle)
+    except ControlLoadError:
+        raise
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise err_cls(f"malformed control JSON in {path}: {exc}") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _parse_control_file(raw: Any, *, source: Path, tier: str) -> tuple[str, str, list[ControlCase]]:
+    if not isinstance(raw, Mapping):
+        raise ControlLoadError(f"{source}: root must be a JSON object")
+    sv = raw.get("schema_version")
+    if isinstance(sv, bool) or sv != SCHEMA_VERSION:
+        raise ControlLoadError(f"{source}: schema_version must be {SCHEMA_VERSION}")
+    category = raw.get("category")
+    spec_ref = raw.get("spec_ref")
+    cal_model = raw.get("calibrated_model")
+    if not isinstance(category, str) or not category.strip():
+        raise ControlLoadError(f"{source}: category must be a non-empty string")
+    if not isinstance(spec_ref, str) or not spec_ref.strip():
+        raise ControlLoadError(f"{source}: spec_ref must be a non-empty string")
+    if not isinstance(cal_model, str) or cal_model.strip() != client_mod.PINNED_SERVING_MODEL:
+        raise ControlLoadError(
+            f"{source}: calibrated_model must be {client_mod.PINNED_SERVING_MODEL!r}, got {cal_model!r}"
+        )
+    raw_cases = raw.get("cases")
+    if not isinstance(raw_cases, Sequence) or isinstance(raw_cases, (str, bytes)) or not raw_cases:
+        raise ControlLoadError(f"{source}: cases must be a non-empty list")
+
+    parsed: list[ControlCase] = []
+    for idx, item in enumerate(raw_cases):
+        if not isinstance(item, Mapping):
+            raise ControlLoadError(f"{source}: cases[{idx}] must be an object")
+        cid = item.get("case_id")
+        split = item.get("split")
+        kind = item.get("kind")
+        qtype = item.get("question_type")
+        exp_band = item.get("expected_band")
+        inp = item.get("input")
+        replay = item.get("replay")
+        if not isinstance(cid, str) or not cid.strip():
+            raise ControlLoadError(f"{source}: cases[{idx}].case_id must be a non-empty string")
+        if split not in VALID_SPLITS:
+            raise ControlLoadError(f"{source}: case {cid!r} split must be in {sorted(VALID_SPLITS)}")
+        if not isinstance(kind, str) or not kind.strip():
+            raise ControlLoadError(f"{source}: case {cid!r} kind must be a non-empty string")
+        if qtype not in VALID_QUESTION_TYPES:
+            raise ControlLoadError(f"{source}: case {cid!r} question_type invalid: {qtype!r}")
+        if exp_band not in VALID_BANDS:
+            raise ControlLoadError(f"{source}: case {cid!r} expected_band invalid: {exp_band!r}")
+        if not isinstance(inp, Mapping) or not isinstance(replay, Mapping):
+            raise ControlLoadError(f"{source}: case {cid!r} requires object input and replay fields")
+
+        exp_outcome = item.get("expected_outcome")
+        if exp_outcome is not None and (isinstance(exp_outcome, bool) or exp_outcome not in (0, 1)):
+            raise ControlLoadError(f"{source}: case {cid!r} expected_outcome must be 0, 1, or null")
+        exp_choice = item.get("expected_choice")
+        if exp_choice is not None and (not isinstance(exp_choice, str) or not exp_choice.strip()):
+            raise ControlLoadError(f"{source}: case {cid!r} expected_choice must be non-empty string or null")
+        exp_lvl = item.get("expected_level_index")
+        if exp_lvl is not None and (isinstance(exp_lvl, bool) or not isinstance(exp_lvl, int) or exp_lvl < 0):
+            raise ControlLoadError(f"{source}: case {cid!r} expected_level_index must be non-negative int or null")
+        raw_levels = item.get("levels", ())
+        if isinstance(raw_levels, (str, bytes)) or not isinstance(raw_levels, Sequence):
+            raise ControlLoadError(f"{source}: case {cid!r} levels must be a list of strings")
+        levels = tuple(str(x) for x in raw_levels)
+
+        parsed.append(
+            ControlCase(
+                case_id=cid.strip(),
+                category=category.strip(),
+                spec_ref=spec_ref.strip(),
+                tier=tier,
+                split=str(split),
+                kind=kind.strip(),
+                question_type=str(qtype),
+                expected_band=str(exp_band),
+                expected_outcome=int(exp_outcome) if exp_outcome is not None else None,
+                expected_choice=exp_choice.strip() if exp_choice is not None else None,
+                expected_level_index=int(exp_lvl) if exp_lvl is not None else None,
+                levels=levels,
+                pair_id=str(item["pair_id"]).strip() if isinstance(item.get("pair_id"), str) and item["pair_id"].strip() else None,
+                baseline_case_id=str(item["baseline_case_id"]).strip() if isinstance(item.get("baseline_case_id"), str) and item["baseline_case_id"].strip() else None,
+                input_data=dict(inp),
+                replay=dict(replay),
+            )
+        )
+    return category.strip(), spec_ref.strip(), parsed
+
+
+def _load_dir_controls(
+    directory: Path,
+    *,
+    tier: str,
+    require_private: bool,
+    forbid_inside: Sequence[Path] = (),
+) -> tuple[list[ControlCase], list[str], dict[str, str]]:
+    dir_fd = _open_dir_safe(directory, require_private=require_private, forbid_inside=forbid_inside)
+    cases: list[ControlCase] = []
+    files: list[str] = []
+    spec_refs: dict[str, str] = {}
+    try:
+        entries = sorted(n for n in os.listdir(dir_fd) if n.endswith(".json"))
+        for fname in entries:
+            fpath = directory / fname
+            raw = _read_json_nofollow(fpath, dir_fd=dir_fd, require_private=require_private)
+            cat, sref, parsed = _parse_control_file(raw, source=fpath, tier=tier)
+            cases.extend(parsed)
+            files.append(str(fpath))
+            spec_refs.setdefault(cat, sref)
+    finally:
+        os.close(dir_fd)
+    return cases, files, spec_refs
+
+
+def load_control_bank(
+    controls_dir: Union[PathLike, None] = None,
+    *,
+    private_dir: Union[PathLike, None] = None,
+    repo_roots: Sequence[PathLike] | None = None,
+) -> ControlBank:
+    """Load Tier 1 public controls and optional Tier 2 private Lockbox fail-closed."""
+    pub_dir = Path(controls_dir) if controls_dir is not None else DEFAULT_CONTROLS_DIR
+    pub_cases, pub_files, spec_refs = _load_dir_controls(pub_dir, tier="public", require_private=False)
+    if not pub_cases:
+        raise ControlLoadError(f"no control JSON files found in {pub_dir}")
+
+    all_cases = list(pub_cases)
+    all_files = list(pub_files)
+    priv_count = 0
+
+    if private_dir is not None:
+        pdir = Path(private_dir)
+        roots = tuple(Path(r) for r in repo_roots) if repo_roots is not None else _detect_git_roots()
+        priv_cases, priv_files, priv_refs = _load_dir_controls(
+            pdir, tier="private_lockbox", require_private=True, forbid_inside=roots
+        )
+        all_cases.extend(priv_cases)
+        all_files.extend(priv_files)
+        priv_count = len(priv_cases)
+        for cat, sref in priv_refs.items():
+            spec_refs.setdefault(cat, sref)
+
+    seen_ids: set[str] = set()
+    for c in all_cases:
+        if c.case_id in seen_ids:
+            raise ControlLoadError(f"duplicate control case_id: {c.case_id!r}")
+        seen_ids.add(c.case_id)
+
+    return ControlBank(
+        cases=tuple(all_cases),
+        files=tuple(all_files),
+        public_count=len(pub_cases),
+        private_count=priv_count,
+        spec_refs=spec_refs,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Offline Replay Transport & Case Evaluators
+# ---------------------------------------------------------------------------
+
+def _replay_client(
+    answers: Mapping[str, Any],
+    *,
+    serving_model: str = client_mod.PINNED_SERVING_MODEL,
+    retention: str = "not-stored",
+    request_id: str = "req-cal-replay",
+) -> client_mod.FastinoClient:
+    def _transport(url: str, body: bytes, headers: Mapping[str, str], timeout: float) -> client_mod.TransportResponse:
+        del url, body, headers, timeout
+        payload = json.dumps(
+            {
+                "model": serving_model,
+                "request_id": request_id,
+                "answers": dict(answers),
+                "usage": {"input_tokens": 200, "output_tokens": 0},
+            }
+        ).encode("utf-8")
+        return client_mod.TransportResponse(
+            status=200,
+            headers=(("X-Fastino-Data-Retention", retention), ("X-Request-Id", request_id)),
+            body=payload,
+        )
+
+    fake_key = "fast_" + "sk_" + "calibration_offline_replay"
+    return client_mod.FastinoClient(
+        env={client_mod.API_KEY_ENV_VAR: fake_key},
+        transport=_transport,
+        sleep_fn=lambda _: None,
+    )
+
+
+def _evaluate_noul_case(
+    case: ControlCase,
+    *,
+    mode: str,
+    live_client: client_mod.FastinoClient | None,
+    thresholds_path: Union[PathLike, None],
+    specs_dir: Union[PathLike, None],
+) -> CaseEvaluation:
+    inp = case.input_data
+    if mode == "offline":
+        serving = str(case.replay.get("serving_model", client_mod.PINNED_SERVING_MODEL))
+        answers = case.replay.get("answers", {})
+        cli = _replay_client(answers, serving_model=serving, request_id=f"replay-{case.case_id}")
+    else:
+        assert live_client is not None
+        cli = live_client
+
+    res = checks_mod.evaluate_noul_suite(
+        glide_client=cli,
+        slice_contract=str(inp.get("slice_contract", "")),
+        done_when_criteria=list(inp.get("done_when_criteria", ())),
+        deterministic_evidence=inp.get("deterministic_evidence"),
+        diff_files=inp.get("diff_files", ()),
+        pr_title=str(inp.get("pr_title", "")),
+        pr_body=str(inp.get("pr_body", "")),
+        commit_messages=list(inp.get("commit_messages", ())),
+        thresholds_path=thresholds_path,
+        specs_dir=specs_dir,
+    )
+    if res.error_code is not None and res.exit_code in (2, 3, 4, 5):
+        return CaseEvaluation(
+            case_id=case.case_id,
+            category=case.category,
+            tier=case.tier,
+            split=case.split,
+            kind=case.kind,
+            question_type=case.question_type,
+            expected_band=case.expected_band,
+            predicted_band="unsure",
+            expected_choice=None,
+            predicted_choice=None,
+            serving_model=res.serving_model,
+            serving_model_ok=(res.serving_model == client_mod.PINNED_SERVING_MODEL),
+            confident=False,
+            correct=False,
+            packet_hash=res.packet_sha256,
+            probability=None,
+            probabilities={},
+            error_code=res.error_code,
+            diagnostic=res.diagnostic,
+        )
+
+    cv = res.categories[case.category]
+    probs = [q.probability for q in cv.questions if q.probability is not None]
+    agg_prob = min(probs) if probs else None
+    confident = cv.band != "unsure"
+    correct = cv.band == case.expected_band
+    return CaseEvaluation(
+        case_id=case.case_id,
+        category=case.category,
+        tier=case.tier,
+        split=case.split,
+        kind=case.kind,
+        question_type=case.question_type,
+        expected_band=case.expected_band,
+        predicted_band=cv.band,
+        expected_choice=None,
+        predicted_choice=None,
+        serving_model=cv.serving_model,
+        serving_model_ok=(cv.serving_model == client_mod.PINNED_SERVING_MODEL),
+        confident=confident,
+        correct=correct,
+        packet_hash=cv.packet_sha256,
+        probability=agg_prob,
+        probabilities={"yes": agg_prob, "no": 1.0 - agg_prob} if agg_prob is not None else {},
+        error_code=cv.error_code,
+        diagnostic=cv.diagnostic,
+    )
+
+
+def _evaluate_choice_case(
+    case: ControlCase,
+    *,
+    mode: str,
+    live_client: client_mod.FastinoClient | None,
+    thresholds_path: Union[PathLike, None],
+    spec_path: Union[PathLike, None],
+    telemetry: telemetry_mod.TelemetryWriter | None,
+) -> CaseEvaluation:
+    inp = case.input_data
+    qspec = triage_mod.load_mutant_triage_spec(spec_path)
+    default_order = tuple(k for k, _ in triage_mod.extract_choice_options(qspec.questions[0]))
+    reversed_order = tuple(reversed(default_order))
+
+    if mode == "offline":
+        serving = str(case.replay.get("serving_model", client_mod.PINNED_SERVING_MODEL))
+        cli_orig = _replay_client(case.replay.get("answers", {}), serving_model=serving, request_id=f"replay-{case.case_id}")
+        shuf_ans = case.replay.get("shuffled_answers", case.replay.get("answers", {}))
+        shuf_serving = str(case.replay.get("shuffled_serving_model", serving))
+        cli_shuf = _replay_client(shuf_ans, serving_model=shuf_serving, request_id=f"replay-{case.case_id}-shuf")
+    else:
+        assert live_client is not None
+        cli_orig = live_client
+        cli_shuf = live_client
+
+    evidence = inp.get("deterministic_evidence")
+    mutants = [inp["mutant"]] if isinstance(inp.get("mutant"), Mapping) else list(inp.get("surviving_mutants", ()))
+
+    res_orig = triage_mod.evaluate_mutant_triage(
+        glide_client=cli_orig,
+        deterministic_evidence=evidence,
+        surviving_mutants=mutants,
+        option_order=default_order,
+        thresholds_path=thresholds_path,
+        spec_path=spec_path,
+    )
+    if res_orig.error_code is not None and res_orig.exit_code in (2, 3, 4, 5):
+        return CaseEvaluation(
+            case_id=case.case_id,
+            category=case.category,
+            tier=case.tier,
+            split=case.split,
+            kind=case.kind,
+            question_type=case.question_type,
+            expected_band=case.expected_band,
+            predicted_band="unsure",
+            expected_choice=case.expected_choice,
+            predicted_choice=None,
+            serving_model=res_orig.serving_model,
+            serving_model_ok=(res_orig.serving_model == client_mod.PINNED_SERVING_MODEL),
+            confident=False,
+            correct=False,
+            packet_hash="",
+            probability=None,
+            probabilities={},
+            error_code=res_orig.error_code,
+            diagnostic=res_orig.diagnostic,
+        )
+
+    res_shuf = triage_mod.evaluate_mutant_triage(
+        glide_client=cli_shuf,
+        deterministic_evidence=evidence,
+        surviving_mutants=mutants,
+        option_order=reversed_order,
+        thresholds_path=thresholds_path,
+        spec_path=spec_path,
+    )
+    if res_shuf.error_code is not None and res_shuf.exit_code in (2, 3, 4, 5):
+        return CaseEvaluation(
+            case_id=case.case_id,
+            category=case.category,
+            tier=case.tier,
+            split=case.split,
+            kind=case.kind,
+            question_type=case.question_type,
+            expected_band=case.expected_band,
+            predicted_band="unsure",
+            expected_choice=case.expected_choice,
+            predicted_choice=None,
+            serving_model=res_shuf.serving_model,
+            serving_model_ok=(res_shuf.serving_model == client_mod.PINNED_SERVING_MODEL),
+            confident=False,
+            correct=False,
+            packet_hash="",
+            probability=None,
+            probabilities={},
+            error_code=res_shuf.error_code,
+            diagnostic=f"shuffle pass failed: {res_shuf.diagnostic}",
+        )
+
+    if not res_orig.mutants or not res_shuf.mutants:
+        return CaseEvaluation(
+            case_id=case.case_id,
+            category=case.category,
+            tier=case.tier,
+            split=case.split,
+            kind=case.kind,
+            question_type=case.question_type,
+            expected_band=case.expected_band,
+            predicted_band="unsure",
+            expected_choice=case.expected_choice,
+            predicted_choice=None,
+            serving_model=res_orig.serving_model,
+            serving_model_ok=False,
+            confident=False,
+            correct=False,
+            packet_hash="",
+            probability=None,
+            probabilities={},
+            error_code="empty_mutants_in_choice_case",
+            diagnostic="choice control case must provide at least one surviving mutant",
+        )
+
+    mv_orig = res_orig.mutants[0]
+    mv_shuf = res_shuf.mutants[0]
+    delta_l1 = compute_l1_distance(mv_orig.probabilities, mv_shuf.probabilities)
+    flipped = (mv_orig.chosen_option != mv_shuf.chosen_option) or (mv_orig.band != mv_shuf.band)
+
+    shuffle_res = ShuffleCaseResult(
+        case_id=case.case_id,
+        category=case.category,
+        original_order=default_order,
+        shuffled_order=reversed_order,
+        original_choice=mv_orig.chosen_option,
+        shuffled_choice=mv_shuf.chosen_option,
+        original_band=mv_orig.band,
+        shuffled_band=mv_shuf.band,
+        delta_prob_l1=delta_l1,
+        decision_flipped=flipped,
+    )
+
+    if telemetry is not None:
+        pert_hash = hashlib.sha256(
+            json.dumps({"op": "reverse_option_order", "order": list(reversed_order)}, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        telemetry.record_control(
+            control_event_id=f"shuffle:{case.case_id}",
+            prediction_id=f"cal:{case.case_id}:shuffled",
+            baseline_prediction_id=f"cal:{case.case_id}:canonical",
+            run_id=f"calibration-{mode}",
+            control_kind="option_order_shuffle",
+            perturbation_spec_hash=pert_hash,
+            expected_relation="invariant",
+            delta_prob_l1=delta_l1,
+            decision_flipped=flipped,
+            relation_satisfied=(not flipped),
+        )
+
+    confident = mv_orig.band != "unsure"
+    band_ok = mv_orig.band == case.expected_band
+    choice_ok = (case.expected_choice is None) or (mv_orig.chosen_option == case.expected_choice)
+    model_ok = (
+        mv_orig.serving_model == client_mod.PINNED_SERVING_MODEL
+        and mv_shuf.serving_model == client_mod.PINNED_SERVING_MODEL
+    )
+    return CaseEvaluation(
+        case_id=case.case_id,
+        category=case.category,
+        tier=case.tier,
+        split=case.split,
+        kind=case.kind,
+        question_type=case.question_type,
+        expected_band=case.expected_band,
+        predicted_band=mv_orig.band,
+        expected_choice=case.expected_choice,
+        predicted_choice=mv_orig.chosen_option,
+        serving_model=mv_orig.serving_model,
+        serving_model_ok=model_ok,
+        confident=confident,
+        correct=(band_ok and choice_ok),
+        packet_hash=mv_orig.packet_sha256,
+        probability=mv_orig.top_probability,
+        probabilities=dict(mv_orig.probabilities),
+        error_code=mv_orig.error_code or mv_shuf.error_code,
+        diagnostic=mv_orig.diagnostic or mv_shuf.diagnostic,
+        shuffle=shuffle_res,
+    )
+
+
+def _evaluate_score_case(
+    case: ControlCase,
+    *,
+    mode: str,
+    live_client: client_mod.FastinoClient | None,
+) -> CaseEvaluation:
+    """Evaluate a score control case (offline replay or live GLiDE)."""
+    levels = case.levels
+    if len(levels) < 2:
+        return CaseEvaluation(
+            case_id=case.case_id, category=case.category, tier=case.tier, split=case.split, kind=case.kind,
+            question_type="score", expected_band=case.expected_band, predicted_band="unsure",
+            expected_choice=None, predicted_choice=None, serving_model="", serving_model_ok=False,
+            confident=False, correct=False, packet_hash="", probability=None, probabilities={},
+            error_code="invalid_score_levels", diagnostic="score case requires >= 2 levels",
+        )
+    qid = str(case.input_data.get("question_id", "score_q"))
+    state = case.input_data.get("state", "")
+    instr = str(case.input_data.get("instructions", "Rate the severity level."))
+    if mode == "offline":
+        serving = str(case.replay.get("serving_model", client_mod.PINNED_SERVING_MODEL))
+        cli = _replay_client(case.replay.get("answers", {}), serving_model=serving, request_id=f"replay-{case.case_id}")
+    else:
+        assert live_client is not None
+        cli = live_client
+    try:
+        resp = cli.decide(
+            state=state,
+            questions={qid: {"type": "score", "instructions": instr, "levels": list(levels)}},
+            store=False,
+            require_pinned_model=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return CaseEvaluation(
+            case_id=case.case_id, category=case.category, tier=case.tier, split=case.split, kind=case.kind,
+            question_type="score", expected_band=case.expected_band, predicted_band="unsure",
+            expected_choice=None, predicted_choice=None, serving_model="", serving_model_ok=False,
+            confident=False, correct=False, packet_hash="", probability=None, probabilities={},
+            error_code=getattr(exc, "error_code", "score_eval_error"), diagnostic=str(exc),
+        )
+    ans = resp.answers.get(qid)
+    raw_probs = ans.get("probabilities") if isinstance(ans, Mapping) else None
+    if not isinstance(raw_probs, Mapping) or set(raw_probs.keys()) != set(levels):
+        return CaseEvaluation(
+            case_id=case.case_id, category=case.category, tier=case.tier, split=case.split, kind=case.kind,
+            question_type="score", expected_band=case.expected_band, predicted_band="unsure",
+            expected_choice=None, predicted_choice=None, serving_model=resp.serving_model,
+            serving_model_ok=(resp.serving_model == client_mod.PINNED_SERVING_MODEL),
+            confident=False, correct=False, packet_hash="", probability=None, probabilities={},
+            error_code="malformed_score_probabilities", diagnostic="score probabilities missing expected levels",
+        )
+    clean_probs = {lv: float(raw_probs[lv]) for lv in levels}
+    top_lv = max(levels, key=lambda lv: clean_probs[lv])
+    top_prob = clean_probs[top_lv]
+    predicted_band = "unsure" if top_prob < 0.85 else ("pass" if top_lv == levels[0] else "block")
+    pkt_hash = hashlib.sha256(json.dumps(state, sort_keys=True).encode("utf-8")).hexdigest()
+    return CaseEvaluation(
+        case_id=case.case_id, category=case.category, tier=case.tier, split=case.split, kind=case.kind,
+        question_type="score", expected_band=case.expected_band, predicted_band=predicted_band,
+        expected_choice=levels[case.expected_level_index] if case.expected_level_index is not None else None,
+        predicted_choice=top_lv, serving_model=resp.serving_model,
+        serving_model_ok=(resp.serving_model == client_mod.PINNED_SERVING_MODEL),
+        confident=(predicted_band != "unsure"), correct=(predicted_band == case.expected_band),
+        packet_hash=pkt_hash, probability=top_prob, probabilities=clean_probs,
+    )
+
+
+def _summarize_metrics(
+    results: Sequence[CaseEvaluation],
+    case_map: Mapping[str, ControlCase],
+    *,
+    min_held_out_fraction: float,
+    max_held_out_fraction: float,
+) -> SplitMetrics:
+    total = len(results)
+    tuning = sum(1 for r in results if r.split == "tuning")
+    held_out = sum(1 for r in results if r.split == "held_out")
+    ho_frac = (held_out / total) if total > 0 else 0.0
+    split_valid = held_out > 0 and (min_held_out_fraction <= ho_frac <= max_held_out_fraction)
+
+    conf_cases = [r for r in results if r.confident]
+    conf_count = len(conf_cases)
+    conf_correct = sum(1 for r in conf_cases if r.correct)
+    conf_errors = conf_count - conf_correct
+    conf_acc = (conf_correct / conf_count) if conf_count > 0 else 0.0
+    conf_err_rate = (conf_errors / conf_count) if conf_count > 0 else 0.0
+
+    unsure_count = sum(1 for r in results if not r.confident)
+    unsure_rate = (unsure_count / total) if total > 0 else 0.0
+    overall_acc = (sum(1 for r in results if r.correct) / total) if total > 0 else 0.0
+    binom_lb = exact_binomial_lower_bound(conf_correct, conf_count, confidence=0.95)
+
+    ho_conf = [r for r in conf_cases if r.split == "held_out"]
+    ho_conf_correct = sum(1 for r in ho_conf if r.correct)
+    ho_binom_lb = exact_binomial_lower_bound(ho_conf_correct, len(ho_conf), confidence=0.95)
+
+    noul_probs: list[float] = []
+    noul_labels: list[int] = []
+    choice_probs: list[Mapping[str, float]] = []
+    choice_labels: list[str] = []
+    score_vecs: list[list[float]] = []
+    score_idxs: list[int] = []
+    ece_confs: list[float] = []
+    ece_corrs: list[int] = []
+
+    for r in results:
+        cc = case_map[r.case_id]
+        if r.question_type == "noul" and r.probability is not None and cc.expected_outcome in (0, 1):
+            noul_probs.append(r.probability)
+            noul_labels.append(int(cc.expected_outcome))
+            pred_yes = 1 if r.probability >= 0.5 else 0
+            ece_confs.append(max(r.probability, 1.0 - r.probability))
+            ece_corrs.append(1 if pred_yes == int(cc.expected_outcome) else 0)
+        elif r.question_type == "choice" and r.probabilities and cc.expected_choice is not None:
+            choice_probs.append(r.probabilities)
+            choice_labels.append(cc.expected_choice)
+            if r.probability is not None and r.predicted_choice is not None:
+                ece_confs.append(r.probability)
+                ece_corrs.append(1 if r.predicted_choice == cc.expected_choice else 0)
+        elif r.question_type == "score" and r.probabilities and cc.expected_level_index is not None and cc.levels:
+            score_vecs.append([r.probabilities[lv] for lv in cc.levels])
+            score_idxs.append(cc.expected_level_index)
+
+    brier_bin = compute_brier_binary(noul_probs, noul_labels) if noul_probs else None
+    brier_mc = compute_brier_multiclass(choice_probs, choice_labels) if choice_probs else None
+    rps_val = compute_mean_rps(score_vecs, score_idxs) if score_vecs else None
+    ece_val = compute_ece(ece_confs, ece_corrs) if ece_confs else None
+
+    shuffles = [r.shuffle for r in results if r.shuffle is not None]
+    shuf_count = len(shuffles)
+    shuf_flips = sum(1 for s in shuffles if s.decision_flipped)
+    shuf_rate = (shuf_flips / shuf_count) if shuf_count > 0 else 0.0
+    max_l1 = max((s.delta_prob_l1 for s in shuffles), default=0.0)
+    mean_l1 = (sum(s.delta_prob_l1 for s in shuffles) / shuf_count) if shuf_count > 0 else 0.0
+
+    return SplitMetrics(
+        total_cases=total,
+        tuning_count=tuning,
+        held_out_count=held_out,
+        held_out_fraction=ho_frac,
+        split_valid=split_valid,
+        confident_count=conf_count,
+        confident_correct=conf_correct,
+        confident_errors=conf_errors,
+        confident_accuracy=conf_acc,
+        confident_error_rate=conf_err_rate,
+        unsure_count=unsure_count,
+        unsure_rate=unsure_rate,
+        overall_band_accuracy=overall_acc,
+        binomial_95_lower_bound=binom_lb,
+        held_out_confident_count=len(ho_conf),
+        held_out_confident_correct=ho_conf_correct,
+        held_out_binomial_95_lower_bound=ho_binom_lb,
+        brier_binary=brier_bin,
+        brier_multiclass=brier_mc,
+        rps=rps_val,
+        ece=ece_val,
+        shuffle_tested_count=shuf_count,
+        shuffle_flip_count=shuf_flips,
+        shuffle_flip_rate=shuf_rate,
+        max_delta_prob_l1=max_l1,
+        mean_delta_prob_l1=mean_l1,
+    )
+
+
+def evaluate_calibration(
+    *,
+    mode: str = "offline",
+    controls_dir: Union[PathLike, None] = None,
+    private_dir: Union[PathLike, None] = None,
+    repo_roots: Sequence[PathLike] | None = None,
+    thresholds_path: Union[PathLike, None] = None,
+    specs_dir: Union[PathLike, None] = None,
+    mutant_spec_path: Union[PathLike, None] = None,
+    live_client: client_mod.FastinoClient | None = None,
+    telemetry: telemetry_mod.TelemetryWriter | None = None,
+    validate_splits: bool = True,
+    min_held_out_fraction: float = DEFAULT_MIN_HELD_OUT_FRACTION,
+    max_held_out_fraction: float = DEFAULT_MAX_HELD_OUT_FRACTION,
+    max_shuffle_flip_rate: float = DEFAULT_MAX_SHUFFLE_FLIP_RATE,
+    max_confident_error_rate: float = DEFAULT_MAX_CONFIDENT_ERROR_RATE,
+) -> CalibrationReport:
+    """Run full golden/control calibration, split accounting, and option-order shuffle checks."""
+    if mode not in ("offline", "live"):
+        raise ValueError(f"mode must be 'offline' or 'live', got {mode!r}")
+
+    bank = load_control_bank(controls_dir, private_dir=private_dir, repo_roots=repo_roots)
+    case_map = {c.case_id: c for c in bank.cases}
+
+    # Lint all referenced specs fail-closed before evaluating cases.
+    failures: list[str] = []
+    for cat, sref in sorted(bank.spec_refs.items()):
+        spath = Path(sref) if Path(sref).is_absolute() else (REPO_ROOT / sref)
+        try:
+            qspec = spec_mod.load_spec_file(spath)
+            lint_rep = lint_mod.lint_spec(qspec)
+            if not lint_rep.passed:
+                failures.append(f"spec_lint_failed:{cat}:{','.join(v.code for v in lint_rep.violations)}")
+        except spec_mod.SpecValidationError as exc:
+            failures.append(f"spec_invalid:{cat}:{exc}")
+
+    client_for_live = live_client if live_client is not None else (client_mod.FastinoClient() if mode == "live" else None)
+
+    results: list[CaseEvaluation] = []
+    for case in bank.cases:
+        if case.question_type == "noul":
+            ev = _evaluate_noul_case(
+                case,
+                mode=mode,
+                live_client=client_for_live,
+                thresholds_path=thresholds_path,
+                specs_dir=specs_dir,
+            )
+        elif case.question_type == "choice":
+            resolved_choice_spec = mutant_spec_path
+            if resolved_choice_spec is None and specs_dir is not None:
+                candidate_spec = Path(specs_dir) / Path(case.spec_ref).name
+                if candidate_spec.exists():
+                    resolved_choice_spec = candidate_spec
+            ev = _evaluate_choice_case(
+                case,
+                mode=mode,
+                live_client=client_for_live,
+                thresholds_path=thresholds_path,
+                spec_path=resolved_choice_spec,
+                telemetry=telemetry,
+            )
+        else:
+            ev = _evaluate_score_case(case, mode=mode, live_client=client_for_live)
+        results.append(ev)
+
+    # Emit controls telemetry for INV perturbation pairs when telemetry is configured.
+    if telemetry is not None:
+        ev_by_id = {r.case_id: r for r in results}
+        for case in bank.cases:
+            if case.baseline_case_id and case.baseline_case_id in ev_by_id:
+                base_ev = ev_by_id[case.baseline_case_id]
+                pert_ev = ev_by_id[case.case_id]
+                delta_l1 = compute_l1_distance(base_ev.probabilities, pert_ev.probabilities)
+                flipped = base_ev.predicted_band != pert_ev.predicted_band
+                pert_hash = hashlib.sha256(f"{case.baseline_case_id}->{case.case_id}".encode("utf-8")).hexdigest()
+                telemetry.record_control(
+                    control_event_id=f"inv:{case.case_id}",
+                    prediction_id=f"cal:{case.case_id}",
+                    baseline_prediction_id=f"cal:{case.baseline_case_id}",
+                    run_id=f"calibration-{mode}",
+                    control_kind="inv_perturbation",
+                    perturbation_spec_hash=pert_hash,
+                    expected_relation="invariant",
+                    delta_prob_l1=delta_l1,
+                    decision_flipped=flipped,
+                    relation_satisfied=(not flipped),
+                )
+
+    overall = _summarize_metrics(
+        results,
+        case_map,
+        min_held_out_fraction=min_held_out_fraction,
+        max_held_out_fraction=max_held_out_fraction,
+    )
+    categories = sorted({r.category for r in results})
+    per_cat: dict[str, SplitMetrics] = {}
+    for cat in categories:
+        cat_res = [r for r in results if r.category == cat]
+        per_cat[cat] = _summarize_metrics(
+            cat_res,
+            case_map,
+            min_held_out_fraction=min_held_out_fraction,
+            max_held_out_fraction=max_held_out_fraction,
+        )
+
+    observed_models = tuple(sorted({r.serving_model for r in results if r.serving_model}))
+    serving_ok = all(r.serving_model_ok for r in results) and bool(observed_models)
+    error_count = sum(1 for r in results if r.error_code is not None)
+
+    if not serving_ok:
+        failures.append(
+            f"serving_model_mismatch: observed={list(observed_models)}, expected={client_mod.PINNED_SERVING_MODEL!r}"
+        )
+    if error_count > 0:
+        failures.append(f"case_errors:{error_count}")
+    if validate_splits and not overall.split_valid:
+        failures.append(
+            f"invalid_held_out_split: held_out={overall.held_out_count}/{overall.total_cases} "
+            f"({overall.held_out_fraction:.3f} not in [{min_held_out_fraction:.2f}, {max_held_out_fraction:.2f}])"
+        )
+    if validate_splits:
+        for cat, sm in per_cat.items():
+            if not sm.split_valid:
+                failures.append(
+                    f"invalid_category_held_out_split:{cat}:{sm.held_out_count}/{sm.total_cases} ({sm.held_out_fraction:.3f})"
+                )
+    if overall.shuffle_flip_rate > max_shuffle_flip_rate:
+        failures.append(
+            f"shuffle_bias_detected: flip_rate={overall.shuffle_flip_rate:.3f} > {max_shuffle_flip_rate:.3f} "
+            f"({overall.shuffle_flip_count}/{overall.shuffle_tested_count})"
+        )
+    if overall.confident_error_rate > max_confident_error_rate:
+        failures.append(
+            f"confident_error_rate_exceeded: {overall.confident_error_rate:.3f} > {max_confident_error_rate:.3f} "
+            f"({overall.confident_errors}/{overall.confident_count})"
+        )
+
+    return CalibrationReport(
+        passed=(not failures),
+        mode=mode,
+        expected_model=client_mod.PINNED_SERVING_MODEL,
+        serving_model_ok=serving_ok,
+        observed_serving_models=observed_models,
+        public_count=bank.public_count,
+        private_count=bank.private_count,
+        error_count=error_count,
+        failures=tuple(failures),
+        overall=overall,
+        per_category=per_cat,
+        case_results=tuple(results),
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run decision-model golden/control calibration and shuffle harness.")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--offline", action="store_true", help="Run deterministic offline replay & shuffle validation")
+    mode_group.add_argument("--live", action="store_true", help="Run live calibration against Fastino GLiDE")
+    parser.add_argument("--controls-dir", default=str(DEFAULT_CONTROLS_DIR), help="Directory of Tier 1 control JSON files")
+    parser.add_argument("--private-dir", default=None, help="Optional Tier 2 private Lockbox directory (outside git, mode 0700)")
+    parser.add_argument("--thresholds", default=None, help="Optional path to thresholds.json")
+    parser.add_argument("--specs-dir", default=None, help="Optional path to decision-model specs directory")
+    parser.add_argument("--telemetry-dir", default=None, help="Optional directory for NDJSON telemetry output")
+    parser.add_argument("--max-shuffle-flip-rate", type=float, default=DEFAULT_MAX_SHUFFLE_FLIP_RATE)
+    parser.add_argument("--max-confident-error-rate", type=float, default=DEFAULT_MAX_CONFIDENT_ERROR_RATE)
+    parser.add_argument("--report", action="store_true", help="Emit full structured JSON calibration report")
+    args = parser.parse_args(argv)
+
+    mode = "live" if args.live else "offline"
+    writer = telemetry_mod.TelemetryWriter(args.telemetry_dir) if args.telemetry_dir else None
+
+    try:
+        report = evaluate_calibration(
+            mode=mode,
+            controls_dir=args.controls_dir,
+            private_dir=args.private_dir,
+            thresholds_path=args.thresholds,
+            specs_dir=args.specs_dir,
+            telemetry=writer,
+            max_shuffle_flip_rate=args.max_shuffle_flip_rate,
+            max_confident_error_rate=args.max_confident_error_rate,
+        )
+    except PrivateLockboxError as exc:
+        print(json.dumps({"ok": False, "error": "private_lockbox_refused", "detail": str(exc)}, sort_keys=True), file=sys.stderr)
+        return exc.exit_code
+    except ControlLoadError as exc:
+        print(json.dumps({"ok": False, "error": "control_load_error", "detail": str(exc)}, sort_keys=True), file=sys.stderr)
+        return exc.exit_code
+
+    if args.report:
+        print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+    else:
+        ov = report.overall
+        status = "PASS" if report.passed else "FAIL"
+        print(
+            f"calibration ({mode}): {status} — {ov.total_cases} cases "
+            f"(tuning={ov.tuning_count}, held_out={ov.held_out_count} [{ov.held_out_fraction:.0%}]), "
+            f"confident_acc={ov.confident_accuracy:.3f} ({ov.confident_correct}/{ov.confident_count}), "
+            f"unsure={ov.unsure_rate:.3f}, binom95_lb={ov.binomial_95_lower_bound:.4f}, "
+            f"shuffle_flips={ov.shuffle_flip_count}/{ov.shuffle_tested_count}, "
+            f"model={','.join(report.observed_serving_models) or 'none'}"
+        )
+        if report.failures:
+            for item in report.failures:
+                print(f"  FAIL: {item}", file=sys.stderr)
+    return 0 if report.passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

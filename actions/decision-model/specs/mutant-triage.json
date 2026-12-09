@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "spec_id": "mutant-triage-v1",
+  "category_slot": "mutant-triage",
+  "lifecycle": "shadow",
+  "calibrated_model": "glide_ro27",
+  "phase": "mutant_triage",
+  "deterministic_preconditions": [
+    "deterministic_ci_checks_green",
+    "slice_verdict_passed",
+    "candidate_tree_verified",
+    "surviving_mutants_present"
+  ],
+  "why_not_deterministic": "Distinguishing a real test gap from a semantically equivalent mutant or unreachable branch requires semantic reasoning beyond static syntax rules.",
+  "short_circuit_when": [
+    {
+      "condition": "deterministic_prerequisites_failed",
+      "verdict": "block"
+    },
+    {
+      "condition": "zero_surviving_mutants",
+      "verdict": "pass"
+    }
+  ],
+  "state_slice": {
+    "include": [
+      "policy",
+      "mutant_metadata",
+      "mutant_diff",
+      "enclosing_function",
+      "relevant_tests"
+    ],
+    "untrusted_fields": [],
+    "max_packet_tokens": 8000
+  },
+  "policy": {
+    "rubric": "Classify a single surviving code mutant using only the provided mutant_diff, enclosing_function, and relevant_tests. Select real_test_gap when any valid input could produce different observable behavior and existing tests miss it. Select equivalent_mutant only when observable behavior stays strictly identical across all valid inputs. Select unreachable_code only when valid invariants or control flow prevent the mutated statement from executing. Select uncertain whenever omitted callers, external invariants, or limited context prevent a confident classification.",
+    "positive_example": "Mutant replaces 'x >= 0' with 'x > 0' on an unsigned integer immediately after an early return on 'x == 0'; observable behavior stays identical across all valid inputs, so select equivalent_mutant.",
+    "negative_example": "Mutant replaces 'limit <= max_limit' with 'limit < max_limit' in retry validation and no test checks the equality boundary; observable behavior changes for valid inputs, so select real_test_gap.",
+    "thresholds": {
+      "block_max": 0.15,
+      "pass_min": 0.85
+    },
+    "verdict_map": {
+      "real_test_gap": "block",
+      "uncertain": "unsure",
+      "equivalent_mutant": "pass",
+      "unreachable_code": "pass"
+    }
+  },
+  "shape": "choice",
+  "questions": [
+    {
+      "id": "classify_surviving_mutant",
+      "type": "choice",
+      "instructions": "Classify why this surviving mutant was not caught by the relevant tests using only the provided function and test context.",
+      "options": {
+        "real_test_gap": "Observable behavior changes for valid inputs and tests miss it",
+        "equivalent_mutant": "Observable behavior stays identical across all valid inputs",
+        "unreachable_code": "Mutated statement cannot execute under valid program flow",
+        "uncertain": "Provided function and test context is insufficient to classify"
+      },
+      "verdict_map": {
+        "real_test_gap": "block",
+        "uncertain": "unsure",
+        "equivalent_mutant": "pass",
+        "unreachable_code": "pass"
+      },
+      "thresholds": {
+        "block_max": 0.15,
+        "pass_min": 0.85
+      },
+      "shuffle_invariance_required": true
+    }
+  ],
+  "tree": null,
+  "aggregation": "strict_and",
+  "lineage": {
+    "parent_hashes": [],
+    "author": "bouncer-judge"
+  },
+  "control_refs": [
+    "evals/controls/mutant-triage.json"
+  ]
+}

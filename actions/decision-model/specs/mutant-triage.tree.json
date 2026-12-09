@@ -1,0 +1,121 @@
+{
+  "schema_version": 1,
+  "spec_id": "mutant-triage-tree-v1",
+  "category_slot": "mutant-triage",
+  "lifecycle": "experimental",
+  "calibrated_model": "glide_ro27",
+  "phase": "mutant_triage",
+  "deterministic_preconditions": [
+    "deterministic_ci_checks_green",
+    "slice_verdict_passed",
+    "candidate_tree_verified",
+    "surviving_mutants_present"
+  ],
+  "why_not_deterministic": "Two-level routing separates whether any valid input alters observable behavior from classifying non-behavioral survivors as equivalent or unreachable.",
+  "short_circuit_when": [
+    {
+      "condition": "deterministic_prerequisites_failed",
+      "verdict": "block"
+    },
+    {
+      "condition": "zero_surviving_mutants",
+      "verdict": "pass"
+    }
+  ],
+  "state_slice": {
+    "include": [
+      "policy",
+      "mutant_metadata",
+      "mutant_diff",
+      "enclosing_function",
+      "relevant_tests"
+    ],
+    "untrusted_fields": [],
+    "max_packet_tokens": 8000
+  },
+  "policy": {
+    "rubric": "First determine whether any valid input could cause the mutated code to yield different observable behavior than the original code. Only when no valid input can change observable behavior, classify the surviving mutant as equivalent_mutant, unreachable_code, or uncertain using the provided function and test context.",
+    "positive_example": "Mutant replaces 'x >= 0' with 'x > 0' after an early return on 'x == 0' for an unsigned integer; no valid input changes observable behavior and Level 2 classifies it as equivalent_mutant.",
+    "negative_example": "Mutant replaces 'limit <= max_limit' with 'limit < max_limit' without a boundary test; Level 1 detects observable behavioral change at equality and blocks immediately.",
+    "thresholds": {
+      "block_max": 0.15,
+      "pass_min": 0.85
+    },
+    "verdict_map": {
+      "equivalent_mutant": "pass",
+      "unreachable_code": "pass",
+      "uncertain": "unsure"
+    }
+  },
+  "shape": "two_level_tree",
+  "questions": [],
+  "tree": {
+    "root": "observable_behavior_change",
+    "max_depth": 2,
+    "nodes": {
+      "observable_behavior_change": {
+        "question": {
+          "id": "observable_behavior_change",
+          "type": "noul",
+          "instructions": "Could any valid input cause the mutated code to yield different observable behavior than the original code?",
+          "true_means": "At least one valid input yields a different return value, error, or observable side effect after the mutation.",
+          "false_means": "Every valid input yields identical observable behavior or the mutated statement cannot execute under valid invariants.",
+          "thresholds": {
+            "block_max": 0.15,
+            "pass_min": 0.85
+          }
+        },
+        "branches": {
+          "true": {
+            "terminal": "block"
+          },
+          "false": "classify_benign_survivor",
+          "unsure": {
+            "terminal": "unsure"
+          }
+        }
+      },
+      "classify_benign_survivor": {
+        "question": {
+          "id": "classify_benign_survivor",
+          "type": "choice",
+          "instructions": "Classify why this behavior-preserving surviving mutant cannot alter observable program outputs.",
+          "options": {
+            "equivalent_mutant": "Observable behavior stays identical across all valid inputs",
+            "unreachable_code": "Mutated statement cannot execute under valid program flow",
+            "uncertain": "Provided function and test context is insufficient to classify"
+          },
+          "verdict_map": {
+            "equivalent_mutant": "pass",
+            "unreachable_code": "pass",
+            "uncertain": "unsure"
+          },
+          "thresholds": {
+            "block_max": 0.15,
+            "pass_min": 0.85
+          },
+          "shuffle_invariance_required": true
+        },
+        "branches": {
+          "equivalent_mutant": {
+            "terminal": "pass"
+          },
+          "unreachable_code": {
+            "terminal": "pass"
+          },
+          "uncertain": {
+            "terminal": "unsure"
+          }
+        }
+      }
+    }
+  },
+  "aggregation": "tree_route",
+  "lineage": {
+    "parent_hashes": [],
+    "author": "bouncer-judge"
+  },
+  "control_refs": [
+    "evals/controls/mutant-triage.json"
+  ]
+}
