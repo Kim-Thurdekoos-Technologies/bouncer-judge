@@ -236,20 +236,9 @@ class Slice62AssignmentTests(unittest.TestCase):
                 "approval_credential": "maintainer",
             }
         }
-        policy = {
-            "planning_approvals": [
-                {
-                    "repository": REPO,
-                    "pr_number": 210,
-                    "head_sha": "plan_head",
-                    "changed_paths": ["issues/new-epic/epic.md", "issues/new-epic/01-a.md"],
-                    "approved_by": "Mia",
-                    "approval_credential": "maintainer",
-                }
-            ]
-        }
+        policy: dict = {}
 
-        # Mixed merge_group with one implementation PR and one verified planning-only PR.
+        # Mixed merge_group with one implementation PR and one planning-only PR.
         mg = resolve_event_assignments(
             event_name="merge_group",
             repository=REPO,
@@ -336,31 +325,29 @@ class Slice62AssignmentTests(unittest.TestCase):
                 judge_policy={},
             )
 
-        # Planning approval for an earlier head is rejected.
+        # Native GitHub Override-slice review bound to an earlier head commit is rejected.
         with self.assertRaises(AssignmentError):
             resolve_pr_assignment(
                 event_name="pull_request",
                 repository=REPO,
                 pr_number=222,
                 head_sha="new_head",
-                changed_paths=["issues/x/epic.md"],
+                changed_paths=["crates/bouncer-core/src/lib.rs"],
                 deleted_paths=[],
-                commit_messages=["Plan"],
+                commit_messages=["Hotfix without slice"],
                 main_sha="m1",
                 main_files={},
                 issue_metadata={},
-                judge_policy={
-                    "planning_approvals": [
-                        {
-                            "repository": REPO,
-                            "pr_number": 222,
-                            "head_sha": "old_head",
-                            "changed_paths": ["issues/x/epic.md"],
-                            "approved_by": "Mia",
-                            "approval_credential": "maintainer",
-                        }
-                    ]
-                },
+                judge_policy={},
+                pr_author="athurdekoos-bot",
+                pr_reviews=[
+                    {
+                        "user_login": "athurdekoos",
+                        "state": "APPROVED",
+                        "commit_id": "old_head",
+                        "body": "Override-slice: stale review",
+                    }
+                ],
             )
 
     def test_assignment_validates_retirement(self) -> None:
@@ -369,18 +356,7 @@ class Slice62AssignmentTests(unittest.TestCase):
             "issues/done-epic/epic.md": "# Done",
             "issues/done-epic/01-a.md": VALID_SLICE_MD,
         }
-        retire_policy = {
-            "retirement_approvals": [
-                {
-                    "repository": REPO,
-                    "pr_number": 230,
-                    "epic": "done-epic",
-                    "head_sha": "ret_head",
-                    "approved_by": "Mia",
-                    "approval_credential": "maintainer",
-                }
-            ]
-        }
+        retire_policy: dict = {}
 
         # Open epic cannot be retired.
         with self.assertRaises(AssignmentError):

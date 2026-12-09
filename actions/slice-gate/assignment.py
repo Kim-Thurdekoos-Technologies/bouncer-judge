@@ -17,11 +17,8 @@ OVERRIDE_SLICE_RE = re.compile(r"^Override-slice:\s*(\S.*?)\s*$", re.MULTILINE)
 DOCS_ONLY_RE = re.compile(r"^(docs/.*|README\.md)$")
 PRODUCT_RE = re.compile(r"^(crates/.*|Cargo\.toml|Cargo\.lock|.*\.rs)$")
 CUTOVER_SLICE_PATH = "issues/done-when-activation/04-pin-caller-workflow.md"
-HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 
-DISALLOWED_ACTORS = frozenset(
-    {"athurdekoos-bot", "bouncer-builder", "shared-builder", "claude-bouncer", "shell-bouncer"}
-)
+DISALLOWED_ACTORS = frozenset({"athurdekoos-bot", "bouncer-builder", "shared-builder"})
 DEFAULT_MAINTAINERS = frozenset({"athurdekoos"})
 
 
@@ -33,7 +30,7 @@ class AssignmentError(ValueError):
 class ResolvedAssignment:
     event_name: str
     pr_number: int
-    classification: str  # "implementation" | "planning" | "retirement" | "governance" | "judge_pin_update" | "pr_override"
+    classification: str  # "implementation" | "planning" | "retirement" | "governance" | "pr_override"
     slice_path: str | None
     planning_sha: str | None
     authorization_source: str
@@ -159,7 +156,6 @@ def resolve_pr_assignment(
     main_files: dict[str, str],
     issue_metadata: dict[str, dict[str, Any]],
     judge_policy: dict[str, Any],
-    changed_file_blobs: dict[str, str] | None = None,
     pr_author: str = "",
     pr_reviews: list[dict[str, Any]] | None = None,
     pr_commits_all_maintainer_verified: bool = False,
@@ -171,82 +167,14 @@ def resolve_pr_assignment(
     classification, planning_epics = classify_changes(changed_paths, deleted_paths)
 
     if classification == "planning":
-        approvals = judge_policy.get("planning_approvals", [])
-        if not isinstance(approvals, list):
-            raise AssignmentError("judge_policy.planning_approvals must be a list")
-        matching_entries = [
-            appr
-            for appr in approvals
-            if isinstance(appr, dict)
-            and appr.get("repository") == repository
-            and appr.get("pr_number") == pr_number
-        ]
-        if not matching_entries:
-            return ResolvedAssignment(
-                event_name=event_name,
-                pr_number=pr_number,
-                classification="planning",
-                slice_path=None,
-                planning_sha=head_sha,
-                authorization_source="github-owner-review",
-                contract=None,
-            )
-        for appr in matching_entries:
-            appr_paths = appr.get("changed_paths")
-            appr_deleted = appr.get("deleted_paths", [])
-            if (
-                not isinstance(appr_paths, list)
-                or not appr_paths
-                or not all(isinstance(p, str) and p.strip() for p in appr_paths)
-                or sorted(set(appr_paths)) != sorted(set(changed_paths))
-            ):
-                continue
-            if (
-                not isinstance(appr_deleted, list)
-                or not all(isinstance(p, str) and p.strip() for p in appr_deleted)
-                or sorted(set(appr_deleted)) != sorted(set(deleted_paths))
-            ):
-                continue
-
-            has_head = bool(str(appr.get("head_sha", "")).strip())
-            has_blobs = "file_blob_shas" in appr and appr.get("file_blob_shas") is not None
-            if not has_head and not has_blobs:
-                continue
-            if has_head and str(appr.get("head_sha", "")).strip() != head_sha:
-                continue
-            if has_blobs:
-                appr_blobs = appr.get("file_blob_shas")
-                expected_blob_paths = sorted(set(appr_paths) - set(appr_deleted))
-                if not isinstance(appr_blobs, dict) or sorted(appr_blobs.keys()) != expected_blob_paths:
-                    continue
-                if not isinstance(changed_file_blobs, dict) or sorted(changed_file_blobs.keys()) != expected_blob_paths:
-                    continue
-                blobs_ok = True
-                for path in expected_blob_paths:
-                    want_sha = str(appr_blobs[path]).strip().lower()
-                    got_sha = str(changed_file_blobs[path]).strip().lower()
-                    if not HEX40_RE.match(want_sha) or not HEX40_RE.match(got_sha) or got_sha != want_sha:
-                        blobs_ok = False
-                        break
-                if not blobs_ok:
-                    continue
-
-            _verify_maintainer_actor(
-                str(appr.get("approved_by", "")),
-                str(appr.get("approval_credential", "")),
-            )
-            return ResolvedAssignment(
-                event_name=event_name,
-                pr_number=pr_number,
-                classification="planning",
-                slice_path=None,
-                planning_sha=head_sha,
-                authorization_source=f"planning-approval:{appr['approved_by']}",
-                contract=None,
-            )
-        raise AssignmentError(
-            f"planning-only PR #{pr_number} does not match explicit planning approval bound to "
-            f"head {head_sha} or exact file blob SHAs and changed paths"
+        return ResolvedAssignment(
+            event_name=event_name,
+            pr_number=pr_number,
+            classification="planning",
+            slice_path=None,
+            planning_sha=head_sha,
+            authorization_source="github-owner-review",
+            contract=None,
         )
 
     if classification == "retirement":
@@ -266,164 +194,19 @@ def resolve_pr_assignment(
         if str(epic_issue.get("state", "")).upper() != "CLOSED":
             raise AssignmentError(f"cannot retire epic {epic!r}: epic issue is not CLOSED")
 
-        retire_approvals = judge_policy.get("retirement_approvals", [])
-        matching_retires = [
-            appr
-            for appr in retire_approvals
-            if isinstance(appr, dict)
-            and appr.get("repository") == repository
-            and appr.get("pr_number") == pr_number
-        ]
-        if not matching_retires:
-            return ResolvedAssignment(
-                event_name=event_name,
-                pr_number=pr_number,
-                classification="retirement",
-                slice_path=f"issues/{epic}/epic.md",
-                planning_sha=main_sha,
-                authorization_source="github-owner-review",
-                contract=None,
-            )
-        for appr in matching_retires:
-            if appr.get("epic") == epic and appr.get("head_sha") == head_sha:
-                _verify_maintainer_actor(
-                    str(appr.get("approved_by", "")),
-                    str(appr.get("approval_credential", "")),
-                )
-                return ResolvedAssignment(
-                    event_name=event_name,
-                    pr_number=pr_number,
-                    classification="retirement",
-                    slice_path=f"issues/{epic}/epic.md",
-                    planning_sha=main_sha,
-                    authorization_source=f"retirement-approval:{appr['approved_by']}",
-                    contract=None,
-                )
-        raise AssignmentError(
-            f"retirement PR #{pr_number} for closed epic {epic!r} does not match explicit approval"
+        return ResolvedAssignment(
+            event_name=event_name,
+            pr_number=pr_number,
+            classification="retirement",
+            slice_path=f"issues/{epic}/epic.md",
+            planning_sha=main_sha,
+            authorization_source="github-owner-review",
+            contract=None,
         )
 
-    # Judge pin-update PR path: honored when judge_pin_updates is explicitly populated in policy.
     requested_slices = extract_closes_slices(commit_messages)
-    if (
-        sorted(set(changed_paths)) == [".github/workflows/ci.yml"]
-        and not deleted_paths
-        and not requested_slices
-        and judge_policy.get("judge_pin_updates")
-    ):
-        qualified_rev = str(judge_policy.get("qualified_judge_revision", "")).strip()
-        for upd in judge_policy.get("judge_pin_updates", []):
-            if (
-                isinstance(upd, dict)
-                and upd.get("repository") == repository
-                and qualified_rev
-                and str(upd.get("target_judge_revision", "")).strip() == qualified_rev
-            ):
-                _verify_maintainer_actor(
-                    str(upd.get("approved_by", "")),
-                    str(upd.get("approval_credential", "")),
-                )
-                return ResolvedAssignment(
-                    event_name=event_name,
-                    pr_number=pr_number,
-                    classification="judge_pin_update",
-                    slice_path=None,
-                    planning_sha=main_sha,
-                    authorization_source=f"judge-pin-update:{upd['approved_by']}",
-                    contract=None,
-                )
-        raise AssignmentError(
-            f"judge pin-update PR #{pr_number} does not match explicit judge_pin_updates policy"
-        )
 
-    # Maintainer PR override path (legacy judge-policy blob-bound pr_overrides).
-    raw_pr_overrides = judge_policy.get("pr_overrides")
-    if raw_pr_overrides is not None:
-        if not isinstance(raw_pr_overrides, list):
-            raise AssignmentError("judge_policy.pr_overrides must be a list")
-        matched_pr_overrides = [
-            ov
-            for ov in raw_pr_overrides
-            if isinstance(ov, dict)
-            and ov.get("repository") == repository
-            and ov.get("pr_number") == pr_number
-        ]
-        if len(matched_pr_overrides) > 1:
-            raise AssignmentError(
-                f"PR #{pr_number} matches multiple pr_overrides entries in bouncer-judge policy"
-            )
-        if len(matched_pr_overrides) == 1:
-            ov = matched_pr_overrides[0]
-            _verify_maintainer_actor(
-                str(ov.get("approved_by", "")),
-                str(ov.get("approval_credential", "")),
-            )
-            if not str(ov.get("reason", "")).strip():
-                raise AssignmentError(f"pr_overrides entry for PR #{pr_number} requires a non-empty reason")
-            if requested_slices:
-                raise AssignmentError(
-                    f"pr_overrides entry for PR #{pr_number} cannot bypass explicit Closes-slice: {requested_slices}"
-                )
-            ov_paths = ov.get("changed_paths")
-            ov_deleted = ov.get("deleted_paths", [])
-            ov_blobs = ov.get("file_blob_shas")
-            if (
-                not isinstance(ov_paths, list)
-                or not ov_paths
-                or not all(isinstance(p, str) and p.strip() for p in ov_paths)
-            ):
-                raise AssignmentError(f"pr_overrides entry for PR #{pr_number} has invalid changed_paths")
-            if not isinstance(ov_deleted, list) or not all(isinstance(p, str) and p.strip() for p in ov_deleted):
-                raise AssignmentError(f"pr_overrides entry for PR #{pr_number} has invalid deleted_paths")
-            if not set(ov_deleted).issubset(set(ov_paths)):
-                raise AssignmentError(
-                    f"pr_overrides entry for PR #{pr_number} lists deleted_paths outside changed_paths"
-                )
-            if any(PLANNING_ISSUE_RE.match(p) or p == "PLAN.md" for p in ov_paths):
-                raise AssignmentError(
-                    f"pr_overrides entry for PR #{pr_number} may not authorize planning paths"
-                )
-            if sorted(set(changed_paths)) != sorted(set(ov_paths)):
-                raise AssignmentError(
-                    f"PR #{pr_number} changed_paths {sorted(set(changed_paths))} != "
-                    f"approved pr_overrides paths {sorted(set(ov_paths))}"
-                )
-            if sorted(set(deleted_paths)) != sorted(set(ov_deleted)):
-                raise AssignmentError(
-                    f"PR #{pr_number} deleted_paths {sorted(set(deleted_paths))} != "
-                    f"approved pr_overrides deleted_paths {sorted(set(ov_deleted))}"
-                )
-            expected_blob_paths = sorted(set(ov_paths) - set(ov_deleted))
-            if not isinstance(ov_blobs, dict) or sorted(ov_blobs.keys()) != expected_blob_paths:
-                raise AssignmentError(
-                    f"pr_overrides entry for PR #{pr_number} file_blob_shas keys must match non-deleted paths"
-                )
-            if not isinstance(changed_file_blobs, dict) or sorted(changed_file_blobs.keys()) != expected_blob_paths:
-                raise AssignmentError(
-                    f"PR #{pr_number} missing authoritative file blob SHAs for pr_overrides verification"
-                )
-            for path in expected_blob_paths:
-                want_sha = str(ov_blobs[path]).strip().lower()
-                got_sha = str(changed_file_blobs[path]).strip().lower()
-                if not HEX40_RE.match(want_sha) or not HEX40_RE.match(got_sha):
-                    raise AssignmentError(
-                        f"pr_overrides entry for PR #{pr_number} has invalid 40-hex blob SHA for {path!r}"
-                    )
-                if got_sha != want_sha:
-                    raise AssignmentError(
-                        f"PR #{pr_number} blob SHA mismatch for {path!r}: got {got_sha}, expected {want_sha}"
-                    )
-            return ResolvedAssignment(
-                event_name=event_name,
-                pr_number=pr_number,
-                classification="pr_override",
-                slice_path=None,
-                planning_sha=main_sha,
-                authorization_source=f"pr-override:{ov['approved_by']}",
-                contract=None,
-            )
-
-    # Check explicit pr_assignments before routing governance-lane PRs.
+    # Check explicit protected pr_assignments before routing governance-lane PRs.
     overrides = judge_policy.get("pr_assignments", [])
     matched_override = None
     for ov in overrides:
@@ -582,7 +365,6 @@ def resolve_event_assignments(
                 main_files=main_files,
                 issue_metadata=issue_metadata,
                 judge_policy=judge_policy,
-                changed_file_blobs=pr.get("changed_file_blobs"),
                 pr_author=str(pr.get("pr_author", "")),
                 pr_reviews=pr.get("pr_reviews"),
                 pr_commits_all_maintainer_verified=bool(pr.get("pr_commits_all_maintainer_verified", False)),

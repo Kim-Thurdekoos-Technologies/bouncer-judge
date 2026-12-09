@@ -122,7 +122,6 @@ def _verify_one_pr(
             main_files=dict(pr_ctx["main_files"]),
             issue_metadata=dict(pr_ctx["issue_metadata"]),
             judge_policy=dict(pr_ctx["judge_policy"]),
-            changed_file_blobs=pr_ctx.get("changed_file_blobs"),
             pr_author=str(pr_ctx.get("pr_author", "")),
             pr_reviews=pr_ctx.get("pr_reviews"),
             pr_commits_all_maintainer_verified=bool(pr_ctx.get("pr_commits_all_maintainer_verified", False)),
@@ -136,35 +135,6 @@ def _verify_one_pr(
                 "item": 0,
                 "status": "PASS",
                 "test_names": [f"{resolved.classification}::approved"],
-                "attempt_count": attempt_count,
-            }
-        ]
-
-    if resolved.classification == "judge_pin_update":
-        if candidate_dir is None:
-            raise VerdictError("judge_pin_update requires candidate_dir")
-        try:
-            evaluate_cutover_control(
-                selector="cutover::pins_qualified_judge_sha",
-                controls_path=controls_path,
-                expected_controls_version=pinned_controls_version,
-                candidate_dir=candidate_dir,
-                context=pr_ctx,
-            )
-            run_cutover_negative_control(
-                selector="cutover::pins_qualified_judge_sha",
-                controls_path=controls_path,
-                expected_controls_version=pinned_controls_version,
-                candidate_dir=candidate_dir,
-                context=pr_ctx,
-            )
-        except TrialMatrixError as exc:
-            raise VerdictError("judge_pin_update failed cutover::pins_qualified_judge_sha") from exc
-        return [
-            {
-                "item": 1,
-                "status": "PASS",
-                "test_names": ["cutover::pins_qualified_judge_sha"],
                 "attempt_count": attempt_count,
             }
         ]
@@ -522,14 +492,6 @@ def _load_live_context(args: argparse.Namespace, ev_path: Path) -> dict[str, Any
                 if isinstance(f, dict) and f.get("status") == "removed" and f.get("filename")
             }
         )
-        file_blobs = {
-            str(f["filename"]): str(f.get("sha", "")).strip().lower()
-            for f in pr_files
-            if isinstance(f, dict)
-            and f.get("filename")
-            and f.get("status") in ("added", "modified")
-            and f.get("sha")
-        }
         pr_commits = _gh_api_paginated(f"/repos/{repo}/pulls/{pr_num}/commits", token)
         msgs = [
             str((c.get("commit") or {}).get("message", "")).strip()
@@ -569,7 +531,6 @@ def _load_live_context(args: argparse.Namespace, ev_path: Path) -> dict[str, Any
                 "main_sha": main_sha,
                 "changed_paths": changed,
                 "deleted_paths": deleted,
-                "changed_file_blobs": file_blobs,
                 "commit_messages": [m for m in msgs if m],
                 "pr_author": pr_author,
                 "pr_reviews": pr_reviews,

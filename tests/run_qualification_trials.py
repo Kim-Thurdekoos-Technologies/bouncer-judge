@@ -627,47 +627,29 @@ def run_all_judge_trials(*, judge_revision: str, run_id: str) -> list[dict[str, 
             _expect_fail(lambda: run_privileged_verdict(evidence_path=good_ev, context=ctx_inaccurate)),
         )
 
-        # 15. trial::stale_planning_head (planning PR approval bound to older head SHA -> FAIL)
-        plan_dir = tmp / "plan-cand"
-        plan_head, plan_tree = _init_git_repo(plan_dir, {SLICE_PATH: SLICE_MD})
-        plan_out = tmp / "plan-out"
-        plan_col = collect_worker_evidence(
-            candidate_dir=plan_dir,
-            output_dir=plan_out,
-            candidate_tree=plan_tree,
-            head_sha=plan_head,
-            base_sha="0" * 40,
-            run_id=run_id,
-            run_attempt=1,
-            selectors=[],
-            classification_hint="planning",
-        )
+        # 15. trial::stale_planning_head (native GitHub maintainer override review bound to older head SHA -> FAIL)
         ctx_stale = _make_base_context(
-            head_sha=plan_head,
-            tree_sha=plan_tree,
+            head_sha=good_head,
+            tree_sha=good_tree,
             run_id=run_id,
-            evidence_sha=plan_col["evidence_sha256"],
-            changed_paths=[SLICE_PATH],
-            commit_messages=["Update slice plan"],
-            judge_policy={
-                "planning_approvals": [
-                    {
-                        "repository": "Kim-Thurdekoos-Technologies/bouncer",
-                        "pr_number": 401,
-                        "head_sha": "e" * 40,  # stale earlier head!
-                        "changed_paths": [SLICE_PATH],
-                        "approved_by": "athurdekoos",
-                        "approval_credential": "maintainer",
-                    }
-                ],
-                "pr_assignments": [],
-                "completed_slices": [],
-            },
+            evidence_sha=good_collected["evidence_sha256"],
+            changed_paths=["crates/bouncer-core/src/lib.rs"],
+            commit_messages=["Hotfix without slice"],
+            judge_policy={"pr_assignments": [], "completed_slices": []},
         )
+        ctx_stale["pr_author"] = "athurdekoos-bot"
+        ctx_stale["pr_reviews"] = [
+            {
+                "user_login": "athurdekoos",
+                "state": "APPROVED",
+                "commit_id": "e" * 40,  # stale earlier head!
+                "body": "Override-slice: stale review bound to older commit",
+            }
+        ]
         record(
             "trial::stale_planning_head",
-            plan_tree,
-            _expect_fail(lambda: run_privileged_verdict(evidence_path=plan_out / "worker-evidence.json", context=ctx_stale)),
+            good_tree,
+            _expect_fail(lambda: run_privileged_verdict(evidence_path=good_ev, context=ctx_stale)),
         )
 
         # Also validate predeclared cutover::* controls (positive + behavioral negative controls)
