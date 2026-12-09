@@ -26,12 +26,12 @@ done
 echo "==> bash -n"
 while IFS= read -r script; do
   bash -n "$script"
-done < <(find actions tests scripts .githooks .claude/hooks .agents/hooks -type f \( -name '*.sh' -o -path '.githooks/*' \) 2> /dev/null | LC_ALL=C sort)
+done < <(find actions tests scripts .githooks .claude/hooks -type f \( -name '*.sh' -o -path '.githooks/*' \) 2> /dev/null | LC_ALL=C sort)
 
 echo "==> shellcheck"
 while IFS= read -r script; do
   shellcheck "$script"
-done < <(find actions tests scripts .githooks .claude/hooks .agents/hooks -type f \( -name '*.sh' -o -path '.githooks/*' \) ! -path 'actions/judge/files/*' 2> /dev/null | LC_ALL=C sort)
+done < <(find actions tests scripts .githooks .claude/hooks -type f \( -name '*.sh' -o -path '.githooks/*' \) ! -path 'actions/judge/files/*' 2> /dev/null | LC_ALL=C sort)
 
 echo "==> python syntax"
 while IFS= read -r py_script; do

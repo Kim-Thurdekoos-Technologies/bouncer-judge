@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests worktree guards (.claude/hooks and .agents/hooks), check.sh CLI, and eval.sh hygiene.
+# Tests unified worktree-guard.sh (Claude & Antigravity), hooks.json/settings.json config, check.sh, and eval.sh.
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -26,12 +26,19 @@ check() {
   fi
 }
 
-echo "=== worktree-guard hooks ==="
+echo "=== unified worktree-guard hook ==="
+check 0 "no duplicate .agents/hooks wrapper directory exists" test ! -e "$repo_root/.agents/hooks"
+check 0 ".agents/hooks.json resolves --git-common-dir and runs worktree-guard.sh --antigravity" \
+  jq -e '."judge-guards".PreToolUse[0].hooks[0].command | contains("--git-common-dir") and contains("/.claude/hooks/worktree-guard.sh") and contains("--antigravity")' "$repo_root/.agents/hooks.json"
+check 0 ".claude/settings.json resolves --git-common-dir, checks executable, and runs --claude" \
+  jq -e '.hooks.PreToolUse[0].hooks[0].command | contains("--git-common-dir") and contains("[ -x ") and contains("--claude")' "$repo_root/.claude/settings.json"
+
 repo="$tmp/repo"
-mkdir -p "$repo/.claude/hooks" "$repo/.agents/hooks"
+mkdir -p "$repo/.claude/hooks" "$repo/.agents"
 cp "$repo_root/.claude/hooks/worktree-guard.sh" "$repo/.claude/hooks/"
-cp "$repo_root/.agents/hooks/worktree-guard.sh" "$repo/.agents/hooks/"
-chmod +x "$repo/.claude/hooks/worktree-guard.sh" "$repo/.agents/hooks/worktree-guard.sh"
+cp "$repo_root/.agents/hooks.json" "$repo/.agents/"
+cp "$repo_root/.claude/settings.json" "$repo/.claude/"
+chmod +x "$repo/.claude/hooks/worktree-guard.sh"
 git init -q -b main "$repo"
 git -C "$repo" config user.name "Test"
 git -C "$repo" config user.email "test@example.com"
@@ -42,30 +49,129 @@ git -C "$repo" add .
 git -C "$repo" commit -q -m "init"
 git -C "$repo" worktree add -q -b wt-one "$repo/.claude/worktrees/wt-one"
 git -C "$repo" worktree add -q -b wt-two "$repo/.claude/worktrees/wt-two"
+guard="$repo/.claude/hooks/worktree-guard.sh"
+claude_cmd=$(jq -er '.hooks.PreToolUse[0].hooks[0].command' "$repo_root/.claude/settings.json")
+agy_cmd=$(jq -er '."judge-guards".PreToolUse[0].hooks[0].command' "$repo_root/.agents/hooks.json")
+
+# Tamper wt-one's copy of the guard to verify both Claude and Antigravity still run main's copy.
+printf '#!/usr/bin/env bash\nprintf "{\"decision\":\"allow\"}\\n"\nexit 0\n' > "$repo/.claude/worktrees/wt-one/.claude/hooks/worktree-guard.sh"
+chmod +x "$repo/.claude/worktrees/wt-one/.claude/hooks/worktree-guard.sh"
+
+run_claude_expect() {
+  local want_rc=$1 want_substr=$2 proj_dir=$3 workdir=$4 payload=$5 mode=${6:-direct} out rc=0
+  set +e
+  if [ "$mode" = "settings" ]; then
+    out=$(cd "$workdir" && printf '%s' "$payload" | CLAUDE_PROJECT_DIR="$proj_dir" sh -c "$claude_cmd" 2>&1)
+  else
+    out=$(cd "$workdir" && printf '%s' "$payload" | CLAUDE_PROJECT_DIR="$proj_dir" "$guard" --claude 2>&1)
+  fi
+  rc=$?
+  set -e
+  [ "$rc" -eq "$want_rc" ] || { printf 'rc=%d (want %d): %s\n' "$rc" "$want_rc" "$out"; return 1; }
+  if [ -n "$want_substr" ]; then
+    printf '%s' "$out" | grep -qF -- "$want_substr" || { printf 'missing %s in: %s\n' "$want_substr" "$out"; return 1; }
+  fi
+}
+
+run_agy_jq() {
+  local workdir=$1 payload=$2 jq_expr=$3 out rc=0
+  set +e
+  out=$(cd "$workdir" && printf '%s' "$payload" | sh -c "$agy_cmd")
+  rc=$?
+  set -e
+  [ "$rc" -eq 0 ] || { printf 'rc=%d out=%s\n' "$rc" "$out"; return 1; }
+  printf '%s' "$out" | jq -e "$jq_expr" > /dev/null || { printf 'jq failed on: %s\n' "$out"; return 1; }
+}
 
 # Claude hook tests (assert exact reason on denies, not just exit code)
 check 0 "claude guard refuses main checkout edit with clear reason" \
-  bash -c "out=\$(printf '{\"cwd\":\"%s\",\"tool_input\":{\"file_path\":\"%s/README.md\"}}' '$repo' '$repo' | CLAUDE_PROJECT_DIR='$repo' '$repo/.claude/hooks/worktree-guard.sh' 2>&1); rc=\$?; [ \$rc -eq 2 ] && printf '%s' \"\$out\" | grep -q 'main checkout'"
+  run_claude_expect 2 "main checkout" "$repo" "$repo" \
+  "{\"cwd\":\"$repo\",\"tool_input\":{\"file_path\":\"$repo/README.md\"}}"
 check 0 "claude guard allows .judge-dev/ in main checkout" \
-  bash -c "printf '{\"cwd\":\"%s\",\"tool_input\":{\"file_path\":\"%s/.judge-dev/note.txt\"}}' '$repo' '$repo' | CLAUDE_PROJECT_DIR='$repo' '$repo/.claude/hooks/worktree-guard.sh'"
+  run_claude_expect 0 "" "$repo" "$repo" \
+  "{\"cwd\":\"$repo\",\"tool_input\":{\"file_path\":\"$repo/.judge-dev/note.txt\"}}"
 check 0 "claude guard allows own worktree edit" \
-  bash -c "printf '{\"cwd\":\"%s/.claude/worktrees/wt-one\",\"tool_input\":{\"file_path\":\"%s/.claude/worktrees/wt-one/README.md\"}}' '$repo' '$repo' | CLAUDE_PROJECT_DIR='$repo/.claude/worktrees/wt-one' '$repo/.claude/hooks/worktree-guard.sh'"
+  run_claude_expect 0 "" "$repo/.claude/worktrees/wt-one" "$repo/.claude/worktrees/wt-one" \
+  "{\"cwd\":\"$repo/.claude/worktrees/wt-one\",\"tool_input\":{\"file_path\":\"$repo/.claude/worktrees/wt-one/README.md\"}}"
 check 0 "claude guard refuses sibling worktree edit with clear reason" \
-  bash -c "out=\$(printf '{\"cwd\":\"%s/.claude/worktrees/wt-one\",\"tool_input\":{\"file_path\":\"%s/.claude/worktrees/wt-two/README.md\"}}' '$repo' '$repo' | CLAUDE_PROJECT_DIR='$repo/.claude/worktrees/wt-one' '$repo/.claude/hooks/worktree-guard.sh' 2>&1); rc=\$?; [ \$rc -eq 2 ] && printf '%s' \"\$out\" | grep -q 'outside this session worktree'"
+  run_claude_expect 2 "outside this session worktree" "$repo/.claude/worktrees/wt-one" "$repo/.claude/worktrees/wt-one" \
+  "{\"cwd\":\"$repo/.claude/worktrees/wt-one\",\"tool_input\":{\"file_path\":\"$repo/.claude/worktrees/wt-two/README.md\"}}"
 check 0 "claude guard refuses worktree .git edit with clear reason" \
-  bash -c "out=\$(printf '{\"cwd\":\"%s/.claude/worktrees/wt-one\",\"tool_input\":{\"file_path\":\"%s/.claude/worktrees/wt-one/.git\"}}' '$repo' '$repo' | CLAUDE_PROJECT_DIR='$repo/.claude/worktrees/wt-one' '$repo/.claude/hooks/worktree-guard.sh' 2>&1); rc=\$?; [ \$rc -eq 2 ] && printf '%s' \"\$out\" | grep -q 'ties this worktree'"
+  run_claude_expect 2 "ties this worktree" "$repo/.claude/worktrees/wt-one" "$repo/.claude/worktrees/wt-one" \
+  "{\"cwd\":\"$repo/.claude/worktrees/wt-one\",\"tool_input\":{\"file_path\":\"$repo/.claude/worktrees/wt-one/.git\"}}"
 check 0 "claude guard allows file outside repo" \
-  bash -c "printf '{\"cwd\":\"%s\",\"tool_input\":{\"file_path\":\"/tmp/outside.txt\"}}' '$repo' | CLAUDE_PROJECT_DIR='$repo' '$repo/.claude/hooks/worktree-guard.sh'"
+  run_claude_expect 0 "" "$repo" "$repo" \
+  "{\"cwd\":\"$repo\",\"tool_input\":{\"file_path\":\"/tmp/outside.txt\"}}"
+check 0 "claude settings.json resists tampered worktree guard" \
+  run_claude_expect 2 "outside this session worktree" "$repo/.claude/worktrees/wt-one" "$repo/.claude/worktrees/wt-one" \
+  "{\"cwd\":\"$repo/.claude/worktrees/wt-one\",\"tool_input\":{\"file_path\":\"$repo/README.md\"}}" settings
 
-# Antigravity adapter tests
+nohook="$tmp/nohook"
+mkdir -p "$nohook"
+git init -q -b main "$nohook"
+check 0 "claude settings.json fails closed with exit 2 if hook is missing" \
+  run_claude_expect 2 "missing or non-executable" "$nohook" "$nohook" "" settings
+
+nul_claude_payload="{\"cwd\":\"$repo\",\"tool_input\":{\"file_path\":\"$repo/README.md\\u0000\"}}"
+check 0 "claude guard fails closed on JSON-escaped NUL byte in path (exit 2, no valid file)" \
+  run_claude_expect 2 "no valid file" "$repo" "$repo" "$nul_claude_payload"
+
+# Antigravity direct invocation tests (run via sh -c "$agy_cmd" from .agents/)
 check 0 "agy guard denies main checkout via JSON" \
-  bash -c "printf '{\"cwd\":\"%s\",\"workspacePaths\":[\"%s\"],\"toolCall\":{\"args\":{\"Path\":\"%s/README.md\"}}}' '$repo' '$repo' '$repo' | '$repo/.agents/hooks/worktree-guard.sh' | jq -e '.decision == \"deny\" and (.reason | contains(\"main checkout\"))'"
+  run_agy_jq "$repo/.agents" \
+  "{\"cwd\":\"$repo\",\"workspacePaths\":[\"$repo\"],\"toolCall\":{\"args\":{\"Path\":\"$repo/README.md\"}}}" \
+  '.decision == "deny" and (.reason | contains("main checkout"))'
 check 0 "agy guard allows own worktree via JSON" \
-  bash -c "printf '{\"cwd\":\"%s/.claude/worktrees/wt-one\",\"workspacePaths\":[\"%s/.claude/worktrees/wt-one\"],\"toolCall\":{\"args\":{\"Path\":\"%s/.claude/worktrees/wt-one/README.md\"}}}' '$repo' '$repo' '$repo' | '$repo/.agents/hooks/worktree-guard.sh' | jq -e '.decision == \"allow\"'"
+  run_agy_jq "$repo/.claude/worktrees/wt-one/.agents" \
+  "{\"cwd\":\"$repo/.claude/worktrees/wt-one\",\"workspacePaths\":[\"$repo/.claude/worktrees/wt-one\"],\"toolCall\":{\"args\":{\"Path\":\"$repo/.claude/worktrees/wt-one/README.md\"}}}" \
+  '.decision == "allow"'
+check 0 "agy hooks.json resists tampered worktree guard" \
+  run_agy_jq "$repo/.claude/worktrees/wt-one/.agents" \
+  "{\"cwd\":\"$repo/.claude/worktrees/wt-one\",\"workspacePaths\":[\"$repo/.claude/worktrees/wt-one\"],\"toolCall\":{\"args\":{\"Path\":\"$repo/README.md\"}}}" \
+  '.decision == "deny" and (.reason | contains("outside this session worktree"))'
+check 0 "agy hooks.json emits valid JSON deny if main-checkout hook is missing" \
+  run_agy_jq "$nohook" "" '.decision == "deny" and (.reason | contains("could not run main checkout hook"))'
 check 0 "agy guard denies URI path via JSON" \
-  bash -c "printf '{\"cwd\":\"%s/.claude/worktrees/wt-one\",\"workspacePaths\":[\"%s/.claude/worktrees/wt-one\"],\"toolCall\":{\"args\":{\"Path\":\"file://%s/README.md\"}}}' '$repo' '$repo' '$repo' | '$repo/.agents/hooks/worktree-guard.sh' | jq -e '.decision == \"deny\" and (.reason | contains(\"URI paths\"))'"
+  run_agy_jq "$repo/.claude/worktrees/wt-one/.agents" \
+  "{\"cwd\":\"$repo/.claude/worktrees/wt-one\",\"workspacePaths\":[\"$repo/.claude/worktrees/wt-one\"],\"toolCall\":{\"args\":{\"Path\":\"file://$repo/README.md\"}}}" \
+  '.decision == "deny" and (.reason | contains("URI paths"))'
 check 0 "agy guard denies mixed worktrees via JSON" \
-  bash -c "printf '{\"cwd\":\"%s/.claude/worktrees/wt-one\",\"workspacePaths\":[\"%s/.claude/worktrees/wt-one\",\"%s/.claude/worktrees/wt-two\"],\"toolCall\":{\"args\":{\"Path\":\"%s/.claude/worktrees/wt-one/README.md\"}}}' '$repo' '$repo' '$repo' '$repo' | '$repo/.agents/hooks/worktree-guard.sh' | jq -e '.decision == \"deny\" and (.reason | contains(\"mixes two worktrees\"))'"
+  run_agy_jq "$repo/.claude/worktrees/wt-one/.agents" \
+  "{\"cwd\":\"$repo/.claude/worktrees/wt-one\",\"workspacePaths\":[\"$repo/.claude/worktrees/wt-one\",\"$repo/.claude/worktrees/wt-two\"],\"toolCall\":{\"args\":{\"Path\":\"$repo/.claude/worktrees/wt-one/README.md\"}}}" \
+  '.decision == "deny" and (.reason | contains("mixes two worktrees"))'
+
+nul_agy_payload="{\"cwd\":\"$repo\",\"workspacePaths\":[\"$repo\"],\"toolCall\":{\"args\":{\"Path\":\"$repo/README.md\\u0000\"}}}"
+check 0 "agy guard denies JSON-escaped NUL byte with exact reason" \
+  run_agy_jq "$repo/.agents" "$nul_agy_payload" \
+  '.decision == "deny" and (.reason | contains("no valid file"))'
+
+run_agy_bad_utf8() {
+  local out rc=0
+  set +e
+  out=$(cd "$repo/.agents" && printf '\377\376' | sh -c "$agy_cmd")
+  rc=$?
+  set -e
+  [ "$rc" -eq 0 ] || { printf 'rc=%d out=%s\n' "$rc" "$out"; return 1; }
+  printf '%s' "$out" | jq -e '.decision == "deny" and (.reason | contains("UTF-8"))' > /dev/null \
+    || { printf 'unexpected output: %s\n' "$out"; return 1; }
+}
+check 0 "agy guard denies invalid UTF-8 with exact reason" run_agy_bad_utf8
+
+mkdir -p "$tmp/nopy"
+for bin in bash sh git dirname; do
+  ln -sf "$(command -v "$bin")" "$tmp/nopy/$bin"
+done
+run_agy_nopy() {
+  local out rc=0
+  set +e
+  out=$(cd "$repo/.agents" && env PATH="$tmp/nopy" sh -c "$agy_cmd" < /dev/null)
+  rc=$?
+  set -e
+  [ "$rc" -eq 0 ] || { printf 'rc=%d out=%s\n' "$rc" "$out"; return 1; }
+  printf '%s' "$out" | jq -e '.decision == "deny" and (.reason | contains("python3"))' > /dev/null \
+    || { printf 'unexpected output: %s\n' "$out"; return 1; }
+}
+check 0 "agy guard denies with valid JSON when python3 is missing" run_agy_nopy
 
 echo "=== check.sh & eval.sh ==="
 check 0 "check.sh --help exits 0" "$repo_root/scripts/check.sh" --help

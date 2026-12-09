@@ -6,7 +6,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash -c 'c=$(git -C \"${CLAUDE_PROJECT_DIR:-.}\" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || { echo \"worktree-guard: could not resolve git common dir\" >&2; exit 2; }; exec \"$(dirname \"$c\")/.claude/hooks/worktree-guard.sh\"'"
+            "command": "c=$(git -C \"${CLAUDE_PROJECT_DIR:-.}\" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && [ -n \"$c\" ] || { echo \"worktree-guard: could not resolve git common dir.\" >&2; exit 2; }; h=\"$(dirname -- \"$c\")/.claude/hooks/worktree-guard.sh\"; [ -f \"$h\" ] && [ -x \"$h\" ] || { echo \"worktree-guard: missing or non-executable hook: $h\" >&2; exit 2; }; exec \"$h\" --claude",
+            "timeout": 10
           }
         ]
       }
