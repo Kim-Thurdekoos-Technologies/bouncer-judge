@@ -102,51 +102,73 @@ def _check_thresholds(label: str, th: Any, *, required: bool, out: list[LintViol
         if required:
             out.append(LintViolation(9, "p9_invalid_confidence_bands", f"{label} missing 3-band thresholds"))
         return
-    if not isinstance(th, Mapping) or "cutoff" in th or "threshold" in th:
-        out.append(LintViolation(9, "p9_invalid_confidence_bands", f"{label} uses invalid or single-cutoff thresholds"))
+    if not isinstance(th, Mapping) or set(th.keys()) != {"block_max", "pass_min"}:
+        out.append(LintViolation(9, "p9_invalid_confidence_bands", f"{label} thresholds must contain exactly block_max and pass_min"))
         return
     bmax, pmin = th.get("block_max"), th.get("pass_min")
-    if (required or bmax is not None or pmin is not None) and not (_is_num(bmax) and _is_num(pmin) and 0.0 < float(bmax) < float(pmin) < 1.0):
+    if not (_is_num(bmax) and _is_num(pmin) and 0.0 < float(bmax) < float(pmin) < 1.0):
         out.append(LintViolation(9, "p9_invalid_confidence_bands", f"{label} requires 0.0 < block_max < pass_min < 1.0"))
 
 
 def _check_tree(tree: Mapping[str, Any], out: list[LintViolation]) -> None:
     root, nodes = str(tree.get("root", "")), tree.get("nodes", {})
     decl = tree.get("max_depth")
-    if decl is not None and (isinstance(decl, bool) or not isinstance(decl, int) or not (1 <= decl <= MAX_TREE_DEPTH)):
-        out.append(LintViolation(7, "p7_tree_too_deep", f"tree.max_depth={decl!r} must be 1..{MAX_TREE_DEPTH}"))
-    max_seen = 0
+    depth_limit = MAX_TREE_DEPTH
+    if decl is not None:
+        if isinstance(decl, bool) or not isinstance(decl, int) or not (1 <= decl <= MAX_TREE_DEPTH):
+            out.append(LintViolation(7, "p7_tree_too_deep", f"tree.max_depth={decl!r} must be 1..{MAX_TREE_DEPTH}"))
+        else:
+            depth_limit = decl
+    if not isinstance(nodes, Mapping) or root not in nodes:
+        out.append(LintViolation(7, "p7_invalid_tree_node", "tree.nodes must be a mapping containing tree.root"))
+        return
+
+    visited: set[str] = set()
+    max_seen, has_cycle = 0, False
+
     def _dfs(nid: str, depth: int, path: set[str]) -> None:
-        nonlocal max_seen
+        nonlocal max_seen, has_cycle
+        visited.add(nid)
         max_seen = max(max_seen, depth)
-        if depth > MAX_TREE_DEPTH or not isinstance(nodes, Mapping):
+        if depth > MAX_TREE_DEPTH:
             return
-        branches = nodes.get(nid, {}).get("branches") if isinstance(nodes.get(nid), Mapping) else None
+        node = nodes.get(nid)
+        branches = node.get("branches") if isinstance(node, Mapping) else None
         if isinstance(branches, Mapping):
             for t in branches.values():
                 if isinstance(t, str) and t in nodes:
                     if t in path:
-                        max_seen = MAX_TREE_DEPTH + 1
+                        has_cycle = True
                         return
                     _dfs(t, depth + 1, path | {t})
-    if isinstance(nodes, Mapping) and root in nodes:
-        _dfs(root, 1, {root})
-    if max_seen > MAX_TREE_DEPTH:
-        out.append(LintViolation(7, "p7_tree_too_deep", f"tree depth {max_seen} exceeds max {MAX_TREE_DEPTH}"))
-    if isinstance(nodes, Mapping):
-        for nid, node in nodes.items():
-            branches = node.get("branches") if isinstance(node, Mapping) else None
-            if isinstance(branches, Mapping):
-                for bk, t in branches.items():
-                    if isinstance(t, Mapping) and "terminal" in t:
-                        if t["terminal"] not in ALLOWED_VERDICTS:
-                            out.append(LintViolation(3, "p3_invalid_verdict_key", f"tree.{nid}.{bk} terminal {t['terminal']!r} invalid"))
-                    elif isinstance(t, str) and t not in nodes:
-                        out.append(LintViolation(7, "p7_dangling_branch", f"tree.{nid}.{bk} points to unknown node {t!r}"))
-            if nid != root:
-                has_exit = isinstance(branches, Mapping) and any(isinstance(t, Mapping) and "terminal" in t for t in branches.values())
-                if not has_exit:
-                    out.append(LintViolation(7, "p7_missing_terminal_exit", f"non-root node {nid!r} lacks explicit terminal exit"))
+
+    _dfs(root, 1, {root})
+    if has_cycle or max_seen > depth_limit:
+        out.append(LintViolation(7, "p7_tree_too_deep", f"tree depth {max_seen} exceeds limit {depth_limit} (or contains cycle)"))
+    unreachable = sorted(str(nid) for nid in nodes if nid not in visited)
+    if unreachable:
+        out.append(LintViolation(7, "p7_unreachable_tree_node", f"unreachable tree nodes: {', '.join(unreachable)}"))
+
+    for nid, node in nodes.items():
+        if not isinstance(node, Mapping) or not isinstance(node.get("question"), Mapping):
+            out.append(LintViolation(7, "p7_invalid_tree_node", f"tree node {nid!r} must contain a question object"))
+        branches = node.get("branches") if isinstance(node, Mapping) else None
+        if not isinstance(branches, Mapping) or not branches:
+            out.append(LintViolation(7, "p7_invalid_tree_node", f"tree node {nid!r} must contain non-empty branches"))
+            continue
+        for bk, t in branches.items():
+            if isinstance(t, Mapping) and set(t.keys()) == {"terminal"}:
+                if not isinstance(t["terminal"], str) or t["terminal"] not in ALLOWED_VERDICTS:
+                    out.append(LintViolation(3, "p3_invalid_verdict_key", f"tree.{nid}.{bk} terminal {t['terminal']!r} invalid"))
+            elif isinstance(t, str):
+                if t not in nodes:
+                    out.append(LintViolation(7, "p7_dangling_branch", f"tree.{nid}.{bk} points to unknown node {t!r}"))
+            else:
+                out.append(LintViolation(7, "p7_invalid_branch_target", f"tree.{nid}.{bk} must be node id or {{'terminal': verdict}}"))
+        if nid != root:
+            has_exit = any(isinstance(t, Mapping) and set(t.keys()) == {"terminal"} for t in branches.values())
+            if not has_exit:
+                out.append(LintViolation(7, "p7_missing_terminal_exit", f"non-root node {nid!r} lacks explicit terminal exit"))
 
 
 def lint_spec(spec: spec_mod.QuestionSpec) -> LintReport:
@@ -164,36 +186,63 @@ def lint_spec(spec: spec_mod.QuestionSpec) -> LintReport:
     if not spec.why_not_deterministic.strip():
         v.append(LintViolation(1, "p1_missing_rationale", "why_not_deterministic must be non-empty"))
 
-    # P3: Typed Harness
-    vmaps = [(f"question[{q['id']}].verdict_map", q["verdict_map"]) for q in qs if isinstance(q.get("verdict_map"), Mapping)]
-    if isinstance(spec.policy.get("verdict_map"), Mapping):
-        vmaps.append(("policy.verdict_map", spec.policy["verdict_map"]))
-    for loc, vm in vmaps:
+    # P3: Typed Harness (verdict_map, short_circuit_when, forbidden shell keys & routing strings)
+    vmap_sources: list[tuple[str, Any]] = []
+    if "verdict_map" in spec.policy and spec.policy["verdict_map"] is not None:
+        vmap_sources.append(("policy.verdict_map", spec.policy["verdict_map"]))
+    for q in qs:
+        if "verdict_map" in q and q["verdict_map"] is not None:
+            vmap_sources.append((f"question[{q['id']}].verdict_map", q["verdict_map"]))
+    for loc, vm in vmap_sources:
+        if not isinstance(vm, Mapping):
+            v.append(LintViolation(3, "p3_invalid_verdict_key", f"{loc} must be a mapping"))
+            continue
         for ok, val in vm.items():
             if not isinstance(val, str) or val not in ALLOWED_VERDICTS:
                 v.append(LintViolation(3, "p3_invalid_verdict_key", f"{loc}[{ok!r}]={val!r} not in {sorted(ALLOWED_VERDICTS)}"))
     for sc in spec.short_circuit_when:
-        if isinstance(sc, Mapping) and "verdict" in sc and sc["verdict"] not in ALLOWED_VERDICTS:
-            v.append(LintViolation(3, "p3_invalid_verdict_key", f"short_circuit_when verdict {sc['verdict']!r} invalid"))
-    all_str, all_keys = [], []
+        if not isinstance(sc, Mapping) or not isinstance(sc.get("verdict"), str) or sc["verdict"] not in ALLOWED_VERDICTS:
+            v.append(LintViolation(3, "p3_invalid_verdict_key", f"short_circuit_when entry must map to inert verdict in {sorted(ALLOWED_VERDICTS)}"))
+
+    all_str: list[str] = []
+    all_keys: list[str] = []
     for part in (spec.questions, spec.tree, spec.short_circuit_when, spec.policy, spec.state_slice, spec.deterministic_preconditions, spec.why_not_deterministic):
         _walk(part, all_str, all_keys)
-    if any(k.lower() in FORBIDDEN_SHELL_KEYS for k in all_keys) or any(_P3_SHELL_RE.search(s) for s in all_str):
+
+    routing_str: list[str] = []
+    routing_keys: list[str] = []
+    for part in (spec.short_circuit_when, spec.state_slice, spec.policy.get("verdict_map")):
+        if part is not None:
+            _walk(part, routing_str, routing_keys)
+    if isinstance(spec.tree, Mapping):
+        if isinstance(spec.tree.get("root"), str):
+            routing_str.append(spec.tree["root"])
+        if isinstance(spec.tree.get("nodes"), Mapping):
+            for nid, node in spec.tree["nodes"].items():
+                routing_str.append(str(nid))
+                if isinstance(node, Mapping):
+                    _walk({k: val for k, val in node.items() if k != "question"}, routing_str, routing_keys)
+    for q in qs:
+        routing_str.append(str(q["id"]))
+        if q.get("verdict_map") is not None:
+            _walk(q["verdict_map"], routing_str, routing_keys)
+        routing_str.extend(k for k, _, _ in _extract_options(q))
+    if any(k.lower() in FORBIDDEN_SHELL_KEYS for k in all_keys) or any(_P3_SHELL_RE.search(s) for s in routing_str):
         v.append(LintViolation(3, "p3_shell_or_exec_template", "shell/exec command or raw command template found in spec"))
 
-    # P4 & P10: Pruned State + Untrusted Fencing
+    # P4 & P10: Pruned State + Untrusted Fencing (case & whitespace normalized)
     inc_raw = spec.state_slice.get("include")
-    inc = [x for x in inc_raw if isinstance(x, str) and x.strip()] if isinstance(inc_raw, Sequence) and not isinstance(inc_raw, (str, bytes)) else []
+    inc = [x.strip().lower() for x in inc_raw if isinstance(x, str) and x.strip()] if isinstance(inc_raw, Sequence) and not isinstance(inc_raw, (str, bytes)) else []
     if not inc:
         v.append(LintViolation(4, "p4_missing_state_include", "state_slice.include must be a non-empty allowlist"))
     for f in inc:
-        if f.lower() in FORBIDDEN_STATE_FIELDS:
+        if f in FORBIDDEN_STATE_FIELDS:
             v.append(LintViolation(4, "p4_raw_dump_in_state", f"raw dump field {f!r} forbidden in state_slice.include"))
     mtok = spec.state_slice.get("max_packet_tokens")
     if isinstance(mtok, bool) or not isinstance(mtok, int) or not (1 <= mtok <= MAX_PACKET_TOKENS):
         v.append(LintViolation(4, "p4_invalid_token_budget", f"max_packet_tokens must be int in 1..{MAX_PACKET_TOKENS}"))
     untr_raw = spec.state_slice.get("untrusted_fields", ())
-    untr = {x for x in untr_raw if isinstance(x, str)} if isinstance(untr_raw, Sequence) and not isinstance(untr_raw, (str, bytes)) else set()
+    untr = {x.strip().lower() for x in untr_raw if isinstance(x, str) and x.strip()} if isinstance(untr_raw, Sequence) and not isinstance(untr_raw, (str, bytes)) else set()
     for f in inc:
         if f in UNTRUSTED_STATE_FIELDS and f not in untr:
             v.append(LintViolation(10, "p10_unfenced_untrusted_field", f"untrusted field {f!r} must be in state_slice.untrusted_fields"))
@@ -240,6 +289,8 @@ def lint_spec(spec: spec_mod.QuestionSpec) -> LintReport:
         elif qtype == "choice":
             opts = _extract_options(q)
             okeys = [k for k, _, _ in opts]
+            if len(opts) < 2:
+                v.append(LintViolation(8, "p8_degenerate_choice", f"choice {qid!r} must define at least 2 options"))
             if len(opts) > MAX_CHOICE_OPTIONS:
                 v.append(LintViolation(7, "p7_too_many_options", f"choice {qid!r} exceeds {MAX_CHOICE_OPTIONS} options"))
             for key, _, disabled in opts:
@@ -254,6 +305,8 @@ def lint_spec(spec: spec_mod.QuestionSpec) -> LintReport:
                     v.append(LintViolation(10, "p10_loaded_option_name", f"choice {qid!r} option {key!r} is emotionally loaded"))
             low_keys = {k.lower() for k in okeys}
             non_esc = [k for k in okeys if k.lower() not in ESCAPE_HATCH_OPTIONS]
+            if len(non_esc) < 1:
+                v.append(LintViolation(6, "p6_single_option_choice", f"choice {qid!r} must define at least 1 non-escape-hatch option"))
             if low_keys in ({"yes", "no"}, {"true", "false"}) or {k.lower() for k in non_esc} in ({"yes", "no"}, {"true", "false"}):
                 v.append(LintViolation(8, "p8_binary_choice_use_noul", f"choice {qid!r} over binary set must use noul"))
             if len(non_esc) >= 2 and all(k.isdigit() for k in non_esc):

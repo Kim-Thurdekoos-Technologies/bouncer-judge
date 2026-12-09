@@ -18,6 +18,7 @@ except ImportError:  # pragma: no cover - direct sys.path import
 SCHEMA_VERSION, TELEMETRY_EXIT_CODE = 1, 3
 STREAMS = frozenset({"runs", "inferences", "controls", "outcomes", "candidates"})
 FORBIDDEN_KEYS = frozenset({"raw_diff", "diff_text", "api_key", "fastino_api_key", "secret", "prompt_text"})
+RESERVED_ENVELOPE_KEYS = frozenset({"schema_version", "stream", "recorded_at"})
 PathLike = Union[str, Path]
 
 
@@ -65,8 +66,8 @@ def compute_prob_stats(
     if question_type == "score":
         if score_levels is not None:
             lvs = [str(lv) for lv in score_levels]
-            if set(lvs) != set(clean.keys()):
-                raise TelemetryError("score_levels must match probs keys")
+            if len(lvs) != len(set(lvs)) or set(lvs) != set(clean.keys()):
+                raise TelemetryError("score_levels must uniquely match probs keys without duplicates")
             pairs = [(float(i), clean[lv]) for i, lv in enumerate(lvs)]
         else:
             try:
@@ -80,13 +81,61 @@ def compute_prob_stats(
     return stats
 
 
-def _ensure_secure_dir(base_dir: Path) -> None:
-    if not os.path.lexists(base_dir):
-        base_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-    st = os.lstat(base_dir)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        raise TelemetryError(f"telemetry base_dir must be a real directory (not symlink): {base_dir}")
-    os.chmod(base_dir, 0o700)
+def _open_dir_nofollow(path: Union[str, Path], *, dir_fd: int | None = None) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, dir_fd=dir_fd) if dir_fd is not None else os.open(path, flags)
+    except OSError as exc:
+        raise TelemetryError(f"telemetry directory must be a real non-symlink directory: {path}") from exc
+    try:
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise TelemetryError(f"telemetry path is not a directory: {path}")
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _open_secure_dir_fd(base_dir: Path) -> int:
+    """Safely create (if missing) and open base_dir with O_DIRECTORY|O_NOFOLLOW and mode 0700."""
+    target = Path(os.path.abspath(base_dir))
+    missing: list[str] = []
+    anc = target
+    while not os.path.lexists(anc):
+        parent = anc.parent
+        if parent == anc:
+            break
+        missing.append(anc.name)
+        anc = parent
+
+    p = anc
+    while p != p.parent:
+        try:
+            pst = os.lstat(p)
+        except OSError as exc:
+            raise TelemetryError(f"telemetry ancestor unreadable: {p}") from exc
+        if stat.S_ISLNK(pst.st_mode) and str(p) not in ("/var", "/tmp", "/etc"):
+            raise TelemetryError(f"telemetry ancestor must not be a symlink: {p}")
+        p = p.parent
+
+    cur_fd = _open_dir_nofollow(anc)
+    try:
+        for seg in reversed(missing):
+            try:
+                os.mkdir(seg, 0o700, dir_fd=cur_fd)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise TelemetryError(f"failed creating telemetry directory segment {seg!r}: {exc}") from exc
+            next_fd = _open_dir_nofollow(seg, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+            os.fchmod(cur_fd, 0o700)
+        os.fchmod(cur_fd, 0o700)
+    except Exception:
+        os.close(cur_fd)
+        raise
+    return cur_fd
 
 
 class TelemetryWriter:
@@ -94,7 +143,8 @@ class TelemetryWriter:
 
     def __init__(self, base_dir: PathLike, *, policy_path: Path | None = None) -> None:
         self._base_dir, self._policy_path = Path(base_dir), policy_path
-        _ensure_secure_dir(self._base_dir)
+        dir_fd = _open_secure_dir_fd(self._base_dir)
+        os.close(dir_fd)
 
     @property
     def base_dir(self) -> Path:
@@ -122,14 +172,12 @@ class TelemetryWriter:
         except (TypeError, ValueError) as exc:
             raise TelemetryError(f"telemetry record is not JSON-serializable: {exc}") from exc
         privacy.scan_outbound_bytes(line, policy_path=self._policy_path)
-        _ensure_secure_dir(self._base_dir)
-        if os.path.lexists(path):
-            st = os.lstat(path)
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                raise TelemetryError(f"refusing symlink or non-regular telemetry file: {path}")
+        fname = f"{stream}.jsonl"
+        dir_fd = _open_secure_dir_fd(self._base_dir)
         fd = -1
         try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(fname, flags, 0o600, dir_fd=dir_fd)
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise TelemetryError(f"telemetry target is not a regular file: {path}")
             os.fchmod(fd, 0o600)
@@ -146,12 +194,17 @@ class TelemetryWriter:
         finally:
             if fd >= 0:
                 os.close(fd)
+            os.close(dir_fd)
         return record
 
     def _emit(self, stream: str, fields: dict[str, Any], extra: Mapping[str, Any] | None) -> dict[str, Any]:
         if extra is not None:
             if not isinstance(extra, Mapping):
                 raise TelemetryError("extra must be a mapping")
+            protected = set(fields.keys()) | RESERVED_ENVELOPE_KEYS
+            overlap = sorted(str(k) for k in extra if str(k) in protected)
+            if overlap:
+                raise TelemetryError(f"extra cannot overwrite core/reserved telemetry fields: {', '.join(overlap)}")
             fields.update(extra)
         return self.write_record(stream, fields)
 

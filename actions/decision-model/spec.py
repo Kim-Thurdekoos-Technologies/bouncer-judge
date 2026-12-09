@@ -73,15 +73,21 @@ def _norm_q(item: Any, fallback_id: str | None = None) -> dict[str, Any]:
     qid = q.get("id", fallback_id)
     if not isinstance(qid, str) or not qid.strip():
         raise SpecValidationError("question id must be a non-empty string")
-    if q.get("type") not in VALID_QUESTION_TYPES:
-        raise SpecValidationError(f"question {qid!r} has invalid type {q.get('type')!r}")
+    qtype = q.get("type")
+    if qtype not in VALID_QUESTION_TYPES:
+        raise SpecValidationError(f"question {qid!r} has invalid type {qtype!r}")
+    if qtype == "choice":
+        opts = q.get("options")
+        valid_opts = isinstance(opts, Mapping) or (isinstance(opts, Sequence) and not isinstance(opts, (str, bytes)))
+        if not valid_opts or len(opts) < 2:
+            raise SpecValidationError(f"choice question {qid!r} requires at least 2 options")
     q["id"] = qid.strip()
     return q
 
 
 def _norm_questions(raw_qs: Any) -> tuple[dict[str, Any], ...]:
     if isinstance(raw_qs, Mapping):
-        qs = tuple(_norm_q(v, fallback_id=str(k)) for k, v in raw_qs.items())
+        qs = tuple(_norm_q(v, fallback_id=str(k)) for k, v in sorted(raw_qs.items(), key=lambda kv: str(kv[0])))
     elif isinstance(raw_qs, Sequence) and not isinstance(raw_qs, (str, bytes)):
         qs = tuple(_norm_q(v) for v in raw_qs)
     else:
@@ -100,8 +106,12 @@ def _validate_shape(shape: str, agg: str, qs: tuple[dict[str, Any], ...], tree: 
         for nid, node in nodes.items():
             if not isinstance(nid, str) or not isinstance(node, Mapping):
                 raise SpecValidationError("tree.nodes entries must map string ids to objects")
-            if "question" in node:
-                node["question"] = _norm_q(node["question"], fallback_id=nid)
+            if "question" not in node:
+                raise SpecValidationError(f"tree node {nid!r} must contain a question object")
+            node["question"] = _norm_q(node["question"], fallback_id=nid)
+            branches = node.get("branches")
+            if not isinstance(branches, Mapping) or not branches:
+                raise SpecValidationError(f"tree node {nid!r} must contain a non-empty branches mapping")
         return
     if not qs:
         raise SpecValidationError(f"shape {shape!r} requires at least one question")

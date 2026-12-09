@@ -158,6 +158,15 @@ class SpecLoaderTests(unittest.TestCase):
         with self.assertRaises(dataclasses.FrozenInstanceError):
             s1.spec_id = "mutated"  # type: ignore[misc]
 
+        # Mapping-form questions hash identically regardless of dict insertion order.
+        q_a = {**_base_spec()["questions"][0], "id": "alpha_check"}
+        q_b = {**_base_spec()["questions"][0], "id": "beta_check"}
+        m1 = spec_mod.load_spec_dict(_base_spec(shape="parallel_noul", aggregation="strict_and", questions={"alpha_check": q_a, "beta_check": q_b}))
+        m2 = spec_mod.load_spec_dict(_base_spec(shape="parallel_noul", aggregation="strict_and", questions={"beta_check": q_b, "alpha_check": q_a}))
+        self.assertEqual(m1.question_spec_hash, m2.question_spec_hash)
+        self.assertEqual([q["id"] for q in m1.questions], ["alpha_check", "beta_check"])
+        self.assertEqual([q["id"] for q in m2.questions], ["alpha_check", "beta_check"])
+
     def test_all_six_shapes_load_cleanly(self) -> None:
         parallel = _base_spec(
             spec_id="dm-parallel-v1",
@@ -192,6 +201,22 @@ class SpecLoaderTests(unittest.TestCase):
             ("parallel_with_one_q", _base_spec(shape="parallel_noul", aggregation="strict_and")),
             ("choice_with_noul_q", _base_spec(shape="choice", aggregation="single")),
             ("tree_missing_tree", _base_spec(shape="two_level_tree", aggregation="tree_route", questions=[], tree=None)),
+            ("tree_node_missing_question", _base_spec(
+                shape="two_level_tree", aggregation="tree_route", questions=[],
+                tree={"root": "r", "nodes": {"r": {"branches": {"ok": {"terminal": "pass"}}}}},
+            )),
+            ("tree_node_empty_branches", _base_spec(
+                shape="two_level_tree", aggregation="tree_route", questions=[],
+                tree={"root": "r", "nodes": {"r": {"question": _base_spec()["questions"][0], "branches": {}}}},
+            )),
+            ("choice_missing_options", _base_spec(
+                shape="choice", aggregation="single",
+                questions=[{"id": "lane", "type": "choice", "instructions": "Pick the appropriate review lane."}],
+            )),
+            ("choice_single_option", _base_spec(
+                shape="choice", aggregation="single",
+                questions=[{"id": "lane", "type": "choice", "options": ["only_one"]}],
+            )),
             ("duplicate_q_id", _base_spec(shape="parallel_noul", aggregation="strict_and", questions=[_base_spec()["questions"][0], _base_spec()["questions"][0]])),
             ("nan_value", _base_spec(policy={**_base_spec()["policy"], "weight": float("nan")})),
         ]
@@ -297,18 +322,42 @@ class PrinciplesLintTests(unittest.TestCase):
         ps, codes = self._codes(raw3)
         self.assertIn("p3_shell_or_exec_template", codes)
 
+        # Policy prose mentioning eval() or subprocess.run() does NOT false-positive on P3.
+        prose_ok = _base_spec()
+        prose_ok["policy"]["rubric"] = "Block diffs that introduce dynamic eval() or shell subprocess.run() calls outside sandboxes."
+        prose_ok["policy"]["negative_example"] = "Diff adds subprocess.run(['sh', '-c', user_input]) to a parser."
+        prose_ok["why_not_deterministic"] = "Static grep for eval() or subprocess.run() cannot distinguish safe test mocks from production bypasses."
+        rep_prose = principles_lint.lint_spec(spec_mod.load_spec_dict(prose_ok))
+        self.assertTrue(rep_prose.passed, msg=f"unexpected P3 false positive: {rep_prose.violations}")
+
+        # Malformed verdict_map and short_circuit_when fail closed with p3_invalid_verdict_key.
+        bad_vm = _base_spec()
+        bad_vm["questions"][0]["verdict_map"] = ["pass", "block"]
+        _, codes = self._codes(bad_vm)
+        self.assertIn("p3_invalid_verdict_key", codes)
+
+        bad_pol_vm = _base_spec()
+        bad_pol_vm["policy"]["verdict_map"] = "pass"
+        _, codes = self._codes(bad_pol_vm)
+        self.assertIn("p3_invalid_verdict_key", codes)
+
+        for bad_sc in (["raw_string_rule"], [{"condition": "missing_verdict_key"}]):
+            r_sc = _base_spec(short_circuit_when=bad_sc)
+            _, codes = self._codes(r_sc)
+            self.assertIn("p3_invalid_verdict_key", codes, msg=str(bad_sc))
+
     def test_p4_pruned_state_and_option_hygiene(self) -> None:
         raw = _base_spec()
         raw["state_slice"]["include"] = []
         _, codes = self._codes(raw)
         self.assertIn("p4_missing_state_include", codes)
 
-        for raw_dump in ("raw_repo", "raw_ci_log", "full_webhook"):
+        for raw_dump in ("raw_repo", "raw_ci_log", "full_webhook", " raw_repo ", "RAW_CI_LOG"):
             r = _base_spec()
             r["state_slice"]["include"] = ["diff", raw_dump]
             ps, codes = self._codes(r)
-            self.assertIn(4, ps)
-            self.assertIn("p4_raw_dump_in_state", codes)
+            self.assertIn(4, ps, msg=raw_dump)
+            self.assertIn("p4_raw_dump_in_state", codes, msg=raw_dump)
 
         for bad_budget in (0, 16001, True, "8000"):
             r = _base_spec()
@@ -377,15 +426,53 @@ class PrinciplesLintTests(unittest.TestCase):
         # Actual depth > 3 even when max_depth is omitted
         deep_actual = _tree_spec()
         deep_actual["tree"].pop("max_depth", None)
+        extra_q = _base_spec()["questions"][0]
         deep_actual["tree"]["nodes"]["fine_api_check"]["branches"]["true"] = "level3"
         deep_actual["tree"]["nodes"]["level3"] = {
+            "question": {**extra_q, "id": "level3"},
             "branches": {"next": "level4", "done": {"terminal": "pass"}},
         }
         deep_actual["tree"]["nodes"]["level4"] = {
+            "question": {**extra_q, "id": "level4"},
             "branches": {"done": {"terminal": "pass"}},
         }
         _, codes = self._codes(deep_actual)
         self.assertIn("p7_tree_too_deep", codes)
+
+        # Declared max_depth mismatch (max_depth=1 but actual depth=2)
+        depth_mismatch = _tree_spec()
+        depth_mismatch["tree"]["max_depth"] = 1
+        _, codes = self._codes(depth_mismatch)
+        self.assertIn("p7_tree_too_deep", codes)
+
+        # Bad branch target shapes (extra keys on terminal or non-str/non-terminal dict)
+        for bad_target in ({"terminal": "pass", "extra": 1}, {"foo": "bar"}, 42):
+            bt = _tree_spec()
+            bt["tree"]["nodes"]["coarse_intent"]["branches"]["scoped_fix"] = bad_target
+            _, codes = self._codes(bt)
+            self.assertIn("p7_invalid_branch_target", codes, msg=str(bad_target))
+
+        # Unreachable node & disconnected cycle
+        unreach = _tree_spec()
+        unreach["tree"]["nodes"]["orphan_a"] = {
+            "question": {**extra_q, "id": "orphan_a"},
+            "branches": {"loop": "orphan_b", "done": {"terminal": "pass"}},
+        }
+        unreach["tree"]["nodes"]["orphan_b"] = {
+            "question": {**extra_q, "id": "orphan_b"},
+            "branches": {"loop": "orphan_a", "done": {"terminal": "block"}},
+        }
+        _, codes = self._codes(unreach)
+        self.assertIn("p7_unreachable_tree_node", codes)
+
+        # Questionless tree node caught directly in principles_lint too
+        base_tree = spec_mod.load_spec_dict(_tree_spec())
+        mutated_tree = dataclasses.replace(
+            base_tree,
+            tree={"root": "coarse_intent", "nodes": {"coarse_intent": {"branches": {"ok": {"terminal": "pass"}}}}},
+        )
+        rep_qless = principles_lint.lint_spec(mutated_tree)
+        self.assertIn("p7_invalid_tree_node", {v.code for v in rep_qless.violations})
 
         # Cycle in tree
         cyc = _tree_spec()
@@ -450,12 +537,31 @@ class PrinciplesLintTests(unittest.TestCase):
         _, codes = self._codes(sc)
         self.assertIn("p8_insufficient_score_levels", codes)
 
+        # Degenerate choice (< 2 options in linter, or only escape-hatch options)
+        only_esc = _choice_spec()
+        only_esc["questions"][0]["options"] = {
+            "uncertain": "Insufficient diff context to classify",
+            "needs_more_info": "Missing details required to decide",
+        }
+        _, codes = self._codes(only_esc)
+        self.assertIn("p6_single_option_choice", codes)
+
+        base_choice = spec_mod.load_spec_dict(_choice_spec())
+        one_opt_spec = dataclasses.replace(
+            base_choice,
+            questions=({**base_choice.questions[0], "options": {"uncertain": "Only one option"}},),
+        )
+        rep_one = principles_lint.lint_spec(one_opt_spec)
+        self.assertIn("p8_degenerate_choice", {v.code for v in rep_one.violations})
+
     def test_p9_confidence_bands_and_escape_hatch(self) -> None:
         for bad_th in (
             {"block_max": 0.50, "pass_min": 0.50},
             {"block_max": 0.80, "pass_min": 0.20},
             {"block_max": 0.0, "pass_min": 0.9},
             {"cutoff": 0.50},
+            {"min_prob": 0.50},
+            {},
             None,
         ):
             r = _base_spec()
@@ -467,6 +573,23 @@ class PrinciplesLintTests(unittest.TestCase):
             self.assertIn(9, ps, msg=str(bad_th))
             self.assertIn("p9_invalid_confidence_bands", codes, msg=str(bad_th))
 
+        # Unexpected / empty thresholds on choice, score, and policy also fail P9.
+        for bad_th in ({"min_prob": 0.50}, {}):
+            c_th = _choice_spec()
+            c_th["questions"][0]["thresholds"] = bad_th
+            _, codes = self._codes(c_th)
+            self.assertIn("p9_invalid_confidence_bands", codes, msg=str(bad_th))
+
+            s_th = _score_spec()
+            s_th["questions"][0]["thresholds"] = bad_th
+            _, codes = self._codes(s_th)
+            self.assertIn("p9_invalid_confidence_bands", codes, msg=str(bad_th))
+
+            p_th = _base_spec()
+            p_th["policy"]["thresholds"] = bad_th
+            _, codes = self._codes(p_th)
+            self.assertIn("p9_invalid_confidence_bands", codes, msg=str(bad_th))
+
         no_esc = _choice_spec()
         no_esc["questions"][0]["options"] = {
             "docs_update": "Documentation prose update only",
@@ -476,13 +599,20 @@ class PrinciplesLintTests(unittest.TestCase):
         self.assertIn("p9_missing_escape_hatch", codes)
 
     def test_p10_untrusted_fencing_and_anti_bias(self) -> None:
-        # Untrusted field not fenced
-        r = _base_spec()
-        r["state_slice"]["include"] = ["diff", "commit_messages"]
-        r["state_slice"]["untrusted_fields"] = []
-        ps, codes = self._codes(r)
-        self.assertIn(10, ps)
-        self.assertIn("p10_unfenced_untrusted_field", codes)
+        # Untrusted field not fenced (including uppercase / whitespace variants)
+        for bad_inc in ("commit_messages", "PR_BODY", " pr_title "):
+            r = _base_spec()
+            r["state_slice"]["include"] = ["diff", bad_inc]
+            r["state_slice"]["untrusted_fields"] = []
+            ps, codes = self._codes(r)
+            self.assertIn(10, ps, msg=bad_inc)
+            self.assertIn("p10_unfenced_untrusted_field", codes, msg=bad_inc)
+
+        # Case/whitespace-normalized fencing passes cleanly.
+        fenced_ok = _base_spec()
+        fenced_ok["state_slice"]["include"] = ["diff", " PR_BODY "]
+        fenced_ok["state_slice"]["untrusted_fields"] = ["pr_body"]
+        self.assertTrue(principles_lint.lint_spec(spec_mod.load_spec_dict(fenced_ok)).passed)
 
         # Loaded emotional option names
         for loaded in ("hack", "clean_safe", "sloppy", "risky_hack", "good_change", "bad_change"):
@@ -648,6 +778,21 @@ class TelemetryWriterTests(unittest.TestCase):
         self.assertAlmostEqual(s_num["expected_level"], 2.1, places=9)
         self.assertAlmostEqual(s_num["std_dev"], 0.7, places=9)
 
+        # Choice distribution (3 options) & 1-element distribution
+        s_choice = telemetry.compute_prob_stats({"docs_update": 0.6, "logic_change": 0.3, "uncertain": 0.1}, question_type="choice")
+        expected_h = -(0.6 * math.log2(0.6) + 0.3 * math.log2(0.3) + 0.1 * math.log2(0.1))
+        self.assertAlmostEqual(s_choice["entropy"], expected_h, places=9)
+        self.assertAlmostEqual(s_choice["margin"], 0.3, places=9)
+        self.assertNotIn("expected_level", s_choice)
+
+        s_single = telemetry.compute_prob_stats({"only": 1.0}, question_type="choice")
+        self.assertEqual(s_single["entropy"], 0.0)
+        self.assertAlmostEqual(s_single["margin"], 1.0, places=9)
+
+        # Duplicate score_levels rejected
+        with self.assertRaises(telemetry.TelemetryError):
+            telemetry.compute_prob_stats({"low": 0.5, "high": 0.5}, question_type="score", score_levels=("low", "low", "high"))
+
         # Invalid distributions rejected
         for bad in ({}, {"a": -0.1, "b": 1.1}, {"a": 0.3, "b": 0.3}, {"a": float("nan"), "b": 1.0}):
             with self.assertRaises(telemetry.TelemetryError):
@@ -661,6 +806,12 @@ class TelemetryWriterTests(unittest.TestCase):
             os.symlink(real_dir, link_dir)
             with self.assertRaises(telemetry.TelemetryError):
                 telemetry.TelemetryWriter(link_dir)
+            with self.assertRaises(telemetry.TelemetryError):
+                telemetry.TelemetryWriter(link_dir / "nested_child")
+            existing_sub = real_dir / "existing_sub"
+            existing_sub.mkdir(mode=0o700)
+            with self.assertRaises(telemetry.TelemetryError):
+                telemetry.TelemetryWriter(link_dir / "existing_sub")
 
             writer = telemetry.TelemetryWriter(real_dir)
             decoy = Path(tmp) / "decoy.txt"
@@ -703,10 +854,23 @@ class TelemetryWriterTests(unittest.TestCase):
             self.assertEqual(ctx.exception.error_code, "restricted_content")
             self.assertFalse((Path(tmp) / "tel_pol" / "outcomes.jsonl").exists())
 
-            # Envelope fields cannot be spoofed via extra.
+            # Envelope fields cannot be spoofed via write_record, and extra cannot overwrite core/reserved fields.
             rec = writer.write_record("candidates", {"candidate_id": "c-ok", "schema_version": 999, "stream": "runs"})
             self.assertEqual(rec["schema_version"], 1)
             self.assertEqual(rec["stream"], "candidates")
+
+            for protected_key in ("entropy", "margin", "probs", "retention_header", "schema_version", "stream", "recorded_at"):
+                with self.subTest(overwrite=protected_key):
+                    with self.assertRaises(telemetry.TelemetryError):
+                        writer.record_inference(
+                            prediction_id="pred-x", run_id="run-x", packet_hash="a" * 64, spec_id="dm-v1",
+                            question_spec_hash="b" * 64, question_id="q1", question_type="noul",
+                            serving_model_id="glide_ro27", retention_header="not-stored", request_id="req-x",
+                            probs={"true": 0.9, "false": 0.1}, execution_mode="shadow",
+                            thresholds_applied={"block_max": 0.15, "pass_min": 0.85}, hardened_decision="pass",
+                            abstained=False, latency_ms=50.0, http_status=200, retry_count=0,
+                            input_tokens=100, cost_microcents=4, extra={protected_key: "spoofed"},
+                        )
 
 
 if __name__ == "__main__":
