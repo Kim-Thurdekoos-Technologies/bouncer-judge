@@ -1,0 +1,16 @@
+{
+  "judge-guards": {
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./hooks/worktree-guard.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

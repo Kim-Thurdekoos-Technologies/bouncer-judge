@@ -46,13 +46,13 @@ jobs:
           set -euo pipefail
           while IFS= read -r script; do
             bash -n "$script"
-          done < <(find actions tests -type f -name '*.sh' | LC_ALL=C sort)
+          done < <(find actions tests scripts .githooks .claude/hooks .agents/hooks -type f \( -name '*.sh' -o -path '.githooks/*' \) 2> /dev/null | LC_ALL=C sort)
       - name: Lint judge-owned shell scripts with shellcheck
         run: |
           set -euo pipefail
           while IFS= read -r script; do
             shellcheck "$script"
-          done < <(find actions tests -type f -name '*.sh' ! -path 'actions/judge/files/*' | LC_ALL=C sort)
+          done < <(find actions tests scripts .githooks .claude/hooks .agents/hooks -type f \( -name '*.sh' -o -path '.githooks/*' \) ! -path 'actions/judge/files/*' 2> /dev/null | LC_ALL=C sort)
       - name: Check Python helper syntax
         run: |
           set -euo pipefail
