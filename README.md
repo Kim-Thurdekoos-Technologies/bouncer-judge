@@ -38,21 +38,24 @@ check the candidate checkout on GitHub-hosted ARM64 Linux runners with read-only
 
 ## Verify locally
 
-From the judge checkout, check shell syntax, compare the protected copies with themselves, and
-run the judge test suite.
+From a worktree (or the judge checkout), run local `self-check` parity and offline fixture/mutants
+evals:
 
 ```sh
-for script in actions/judge/compare.sh actions/judge/files/scripts/*.sh tests/*.sh; do
-  bash -n "$script" || exit 1
-done
-python3 -m py_compile actions/judge/check-policy.py
-bash tests/compare.sh
+just setup
+just check
+just eval
 ```
 
-The CI command below executes code from the Bouncer checkout. Use it for your own trusted
-changes. For an untrusted PR, inspect the hosted judge jobs, which run on fresh machines.
-For a local run, start in the judge checkout containing the pinned action, set `BOUNCER_ROOT`
-to the trusted Bouncer checkout and install Bouncer's development tools. Then run
+`just check` runs `bash -n`, `shellcheck`, `py_compile`, `actionlint`, `zizmor`, `gitleaks`, and
+all `tests/*.sh` suites deterministically offline. `just eval` runs offline fixture-repo and
+mutants verification (`--fixture <dir>` tests a checkout; `--live` runs live Fastino GLiDE
+decision-model calibration evals using `~/.config/bouncer-judge/eval.env`).
+
+The CI command below executes code from a trusted Bouncer checkout. For an untrusted PR, inspect
+the hosted judge jobs, which run on fresh machines. For a local run, start in the judge checkout
+containing the pinned action, set `BOUNCER_ROOT` to the trusted Bouncer checkout and install
+Bouncer's development tools. Then run
 
 ```sh
 judge_compare="$PWD/actions/judge/compare.sh"
@@ -61,27 +64,33 @@ judge_compare="$PWD/actions/judge/compare.sh"
 
 ## Who may change it
 
-A person, or the planning session acting on Mia's instruction, changes the judge. The builder's
-Bouncer credential allows it to read workflow runs. Judge changes and changes to the caller's
-workflow pin require the authorized maintainer credential.
+`bouncer-judge` is developed as its own independent repository using parallel builders inside the
+hardened `shell-bouncer-judge` sandbox (`athurdekoos-bot` with a single-repo PAT scoped strictly to
+`bouncer-judge`), while Mia (`@athurdekoos`) merges every pull request by hand. Cross-repo
+caller-pin handshakes in `bouncer/.github/workflows/ci.yml` happen separately from `bouncer-parent/`.
 
 1. For a protected file change, update the copy and record its Bouncer provenance in
    `actions/judge/files-from-commit`. Commit the action changes first.
 2. In a second commit, pin the action reference in `.github/workflows/judge.yml` to the full
    SHA of the first commit. Submit both commits in the judge PR.
-3. After that PR merges, the companion Bouncer PR updates the matching files and pins its
-   caller to the judge commit containing the updated workflow. Check all three judge jobs
-   on the Bouncer PR. Mia merges the PRs.
+3. After Mia merges the judge PR, the strategic coordinator opens the companion Bouncer PR to
+   update matching locked files and pin `bouncer`'s caller workflow to the merged judge commit.
 
-A README-only or test-only change needs only a judge PR. Judge `main` requires a PR, signed
-commits, and the `self-check` workflow passing. The reusable workflow runs in Bouncer.
+A README-only or test-only change needs only a judge PR. Judge `main` requires a PR, signed merge
+commits, passing `self-check` (`bouncer-judge-main`, zero bypass), and Mia's Admin merge
+(`bouncer-judge-admin-merge-only` blocks non-admin merges).
 [Self-check workflow](.github/workflows/self-check.yml) · [Example judge rollout](https://github.com/Kim-Thurdekoos-Technologies/bouncer-judge/pull/4) · [Companion Bouncer PR](https://github.com/Kim-Thurdekoos-Technologies/bouncer/pull/33)
 
 ## Scope of the verdict
 
-The pinned CI script runs Bouncer's tests, including tests of the guards and issue
-tooling. The comparator protects the core Cargo/CI config, `CODEOWNERS`, `scripts/ci.sh`,
-`scripts/status.sh`, `scripts/tree-hash.sh`, `scripts/issue-check.sh`, `Cargo.toml` lints and
-profile safety settings, member crate lint inheritance, and the caller workflow template. No AI
-model blocks merges; judge checks are strictly deterministic.
-[Judge coverage backlog](https://github.com/Kim-Thurdekoos-Technologies/bouncer/issues/34) · [Deterministic slice contract](https://github.com/Kim-Thurdekoos-Technologies/bouncer/blob/main/docs/done-when-contract.md) · [Slice judgment epic](https://github.com/Kim-Thurdekoos-Technologies/bouncer/issues/60)
+The pinned CI script runs Bouncer's tests, including tests of the guards and issue tooling. The
+comparator protects the core Cargo/CI config, `CODEOWNERS`, `scripts/ci.sh`, `scripts/status.sh`,
+`scripts/tree-hash.sh`, `scripts/issue-check.sh`, `Cargo.toml` lints and profile safety settings,
+member crate lint inheritance, and the caller workflow template.
+
+Under [ADR 0005](https://github.com/Kim-Thurdekoos-Technologies/bouncer/blob/main/docs/adr/0005-builder-identity-and-judge-enforcement.md)
+(Split Rulesets, amended 8 December 2026), deterministic checks (`judge / verdict` /
+`deterministic / *`) stay strictly zero-bypass, while planned Fastino GLiDE decision-model checks
+(`decision-model / *`, tracked in `#78`–`#82`) run strictly after deterministic checks pass under a
+separate Admin-bypassable blocking ruleset.
+[Active judge backlog](https://github.com/Kim-Thurdekoos-Technologies/bouncer-judge/issues) · [Deterministic slice contract](https://github.com/Kim-Thurdekoos-Technologies/bouncer/blob/main/docs/done-when-contract.md) · [Decision-model epic](https://github.com/Kim-Thurdekoos-Technologies/bouncer-judge/issues/78)
