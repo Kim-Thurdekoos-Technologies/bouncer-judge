@@ -4,6 +4,10 @@ name: judge
 # one exact commit. The builders' credential cannot open this repository.
 on:
   workflow_call:
+    secrets:
+      FASTINO_API_KEY:
+        description: Fastino GLiDE API key passed strictly to the privileged decision-model job.
+        required: false
 
 permissions: {}
 
@@ -162,3 +166,49 @@ jobs:
           for result in $RESULTS; do
             [ "$result" = success ] || exit 1
           done
+
+  # Privileged decision-model job (Split Ruleset B): runs strictly after deterministic checks
+  # pass (Principle 1) and emits isolated Check Runs without executing any candidate PR code.
+  decision-model:
+    needs: [checks, slice-verdict]
+    if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: write
+      pull-requests: read
+      issues: read
+    steps:
+      # Read-only checkout strictly for git diff and slice contract inspection; never runs PR code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download isolated public verdict summary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: slice-verdict-public-summary
+          path: ${{ runner.temp }}/slice-public-verdict
+      - name: Evaluate decision-model checks and publish Check Runs
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/decision-model@251557d2a7773b76e959ef75648ea0ae50aaa941
+        env:
+          FASTINO_API_KEY: ${{ secrets.FASTINO_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          repository: ${{ github.repository }}
+          head-sha: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+          base-sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          pr-number: ${{ github.event.pull_request.number }}
+          evidence-file: ${{ runner.temp }}/slice-public-verdict/public-verdict-summary.json
+          output-dir: ${{ runner.temp }}/decision-model-out
+          telemetry-dir: ${{ runner.temp }}/decision-model-telemetry
+          publish-github: "true"
+      - name: Upload sanitized decision-model telemetry
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: decision-model-telemetry
+          path: ${{ runner.temp }}/decision-model-telemetry
+          retention-days: 7
+          if-no-files-found: ignore

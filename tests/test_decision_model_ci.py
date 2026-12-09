@@ -7,7 +7,9 @@ import contextlib
 import io
 import json
 import os
+import re
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -551,6 +553,113 @@ class DecisionModelCITests(unittest.TestCase):
             run_ci.publish_check_runs = orig_pub  # type: ignore[assignment]
             os.environ.clear()
             os.environ.update(orig_env2)
+
+    def test_judge_workflow_wiring_and_secret_isolation(self) -> None:
+        wf_path = REPO_ROOT / ".github" / "workflows" / "judge.yml"
+        wf_text = wf_path.read_text(encoding="utf-8")
+
+        def _extract_job_block(text: str, job_name: str) -> str:
+            lines = text.splitlines()
+            start = None
+            for idx, line in enumerate(lines):
+                if re.match(rf"^  {re.escape(job_name)}:\s*$", line):
+                    start = idx
+                    break
+            if start is None:
+                return ""
+            out = [lines[start]]
+            for line in lines[start + 1 :]:
+                if re.match(r"^  [a-zA-Z0-9_-]+:\s*$", line) or re.match(r"^[a-zA-Z0-9_-]+:", line):
+                    break
+                out.append(line)
+            while out and (not out[-1].strip() or re.match(r"^  #", out[-1])):
+                out.pop()
+            return "\n".join(out)
+
+        def _parse_needs(job_block: str) -> list[str]:
+            m_inline = re.search(r"^\s+needs:\s*\[([^\]]+)\]", job_block, re.MULTILINE)
+            if m_inline:
+                return [part.strip().strip("'\"") for part in m_inline.group(1).split(",") if part.strip()]
+            m_single = re.search(r"^\s+needs:\s*([A-Za-z0-9_-]+)\s*$", job_block, re.MULTILINE)
+            if m_single:
+                return [m_single.group(1).strip()]
+            return []
+
+        header_before_jobs = wf_text.split("\njobs:", 1)[0]
+        self.assertIn("workflow_call:", header_before_jobs)
+        self.assertIn("secrets:", header_before_jobs)
+        self.assertIn("FASTINO_API_KEY:", header_before_jobs)
+
+        dm_block = _extract_job_block(wf_text, "decision-model")
+        self.assertTrue(dm_block, "judge.yml must define a 'decision-model' job")
+        dm_needs = _parse_needs(dm_block)
+        self.assertIn("checks", dm_needs)
+        self.assertIn("slice-verdict", dm_needs)
+
+        # Minimal permissions, read-only checkout, no candidate execution.
+        for expected in (
+            "contents: read",
+            "checks: write",
+            "pull-requests: read",
+            "issues: read",
+            "persist-credentials: false",
+            "fetch-depth: 0",
+            "slice-verdict-public-summary",
+            "decision-model-telemetry",
+            "retention-days: 7",
+            "if-no-files-found: ignore",
+            "FASTINO_API_KEY: ${{ secrets.FASTINO_API_KEY }}",
+            "GITHUB_TOKEN: ${{ github.token }}",
+        ):
+            self.assertIn(expected, dm_block)
+        for forbidden_exec in ("cargo ", "scripts/ci.sh", "rustup ", "contents: write", "pull-requests: write", "issues: write"):
+            self.assertNotIn(forbidden_exec, dm_block)
+
+        # Ruleset A verdict job MUST remain untouched and decoupled from decision-model.
+        verdict_block = _extract_job_block(wf_text, "verdict")
+        self.assertTrue(verdict_block, "judge.yml must define a 'verdict' job")
+        verdict_needs = _parse_needs(verdict_block)
+        self.assertEqual(verdict_needs, ["checks", "workflows", "slice-worker", "slice-verdict"])
+        self.assertNotIn("decision-model", verdict_needs)
+        self.assertNotIn("decision-model", verdict_block)
+        self.assertNotIn("FASTINO_API_KEY", verdict_block)
+
+        # ZERO references to FASTINO_API_KEY in any untrusted/other job.
+        for other_job in ("checks", "workflows", "slice-worker", "slice-verdict", "verdict"):
+            block = _extract_job_block(wf_text, other_job)
+            self.assertTrue(block, f"judge.yml missing job {other_job!r}")
+            self.assertNotIn("FASTINO_API_KEY", block, f"job {other_job!r} must never reference FASTINO_API_KEY")
+            self.assertNotIn("secrets.", block, f"job {other_job!r} must never reference secrets")
+
+        # Verify FASTINO_API_KEY only appears in workflow_call.secrets and decision-model job.
+        total_mentions = wf_text.count("FASTINO_API_KEY")
+        expected_mentions = header_before_jobs.count("FASTINO_API_KEY") + dm_block.count("FASTINO_API_KEY")
+        self.assertEqual(total_mentions, expected_mentions)
+        self.assertGreaterEqual(header_before_jobs.count("FASTINO_API_KEY"), 1)
+        self.assertGreaterEqual(dm_block.count("FASTINO_API_KEY"), 1)
+
+        # Verify actions/decision-model@<40-hex-sha> pin resolves to a real ancestor commit.
+        m_pin = re.search(
+            r"uses:\s*Kim-Thurdekoos-Technologies/bouncer-judge/actions/decision-model@([0-9a-f]{40})\b",
+            dm_block,
+        )
+        self.assertIsNotNone(m_pin, "decision-model action must be pinned to a full 40-char commit SHA")
+        assert m_pin is not None
+        pinned_sha = m_pin.group(1)
+        cat_proc = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "cat-file", "-e", f"{pinned_sha}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(cat_proc.returncode, 0, f"pinned SHA {pinned_sha} does not resolve to a commit")
+        anc_proc = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "merge-base", "--is-ancestor", pinned_sha, "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(anc_proc.returncode, 0, f"pinned SHA {pinned_sha} is not an ancestor of HEAD")
 
 
 if __name__ == "__main__":
