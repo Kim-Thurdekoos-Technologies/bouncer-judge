@@ -47,10 +47,10 @@ just check
 just eval
 ```
 
-`just check` runs `bash -n`, `shellcheck`, `py_compile`, `actionlint`, `zizmor`, `gitleaks`, and
-all `tests/*.sh` suites deterministically offline. `just eval` runs offline fixture-repo and
-mutants verification (`--fixture <dir>` tests a checkout; `--live` runs live Fastino GLiDE
-decision-model calibration evals using `~/.config/bouncer-judge/eval.env`).
+`just check` runs `bash -n`, `shellcheck`, Python syntax (`ast.parse`), `actionlint`, `zizmor`,
+`gitleaks`, and all `tests/*.sh` suites deterministically offline. `just eval` runs offline
+fixture-repo and mutants verification (`--fixture <dir>` tests a checkout; `--live` runs live
+Fastino GLiDE decision-model calibration evals using `~/.config/bouncer-judge/eval.env`).
 
 The CI command below executes code from a trusted Bouncer checkout. For an untrusted PR, inspect
 the hosted judge jobs, which run on fresh machines. For a local run, start in the judge checkout
@@ -89,7 +89,7 @@ comparator protects the core Cargo/CI config, `CODEOWNERS`, `scripts/ci.sh`, `sc
 member crate lint inheritance, and the caller workflow template.
 
 Under [ADR 0005](https://github.com/Kim-Thurdekoos-Technologies/bouncer/blob/main/docs/adr/0005-builder-identity-and-judge-enforcement.md)
-(Split Rulesets, amended 8 December 2026), deterministic checks (`judge / verdict` /
+(Split Rulesets, amended 8 December 2026), deterministic checks (`judge / verdict`,
 `deterministic / *`) stay strictly zero-bypass, while planned Fastino GLiDE decision-model checks
 (`decision-model / *`, tracked in `#78`–`#82`) run strictly after deterministic checks pass under a
 separate Admin-bypassable blocking ruleset.

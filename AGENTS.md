@@ -11,7 +11,8 @@ Changes to `bouncer`'s caller pin (`.github/workflows/ci.yml`) happen separately
 after a `bouncer-judge` PR merges; this sandbox cannot access `bouncer`.
 
 For decision-model checks (`decision-model / *`), see `docs/decision-model-design-principles.md`
-and `docs/RFD-decision-model.md` (with pre-merge copies under `.judge-dev/`).
+(PR `#87`) and `docs/RFD-decision-model.md` (PR `#88`); before those PRs merge, local copies sit in
+the main checkout's gitignored `.judge-dev/` directory.
 
 ## Commands
 
