@@ -3,9 +3,5 @@
   "maintainers": [
     "athurdekoos"
   ],
-  "planning_approvals": [],
-  "retirement_approvals": [],
-  "pr_assignments": [],
-  "judge_pin_updates": [],
-  "pr_overrides": []
+  "pr_assignments": []
 }

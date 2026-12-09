@@ -79,7 +79,7 @@ commits, and the `self-check` workflow passing. The reusable workflow runs in Bo
 
 ## Scope of the verdict
 
-The pinned CI script runs Bouncer's tests, including tests of the red/green helper and issue
+The pinned CI script runs Bouncer's tests, including tests of the guards and issue
 tooling. The comparator protects the core Cargo/CI config, `CODEOWNERS`, `scripts/ci.sh`,
 `scripts/status.sh`, `scripts/tree-hash.sh`, `scripts/issue-check.sh`, `Cargo.toml` lints and
 profile safety settings, member crate lint inheritance, and the caller workflow template. No AI

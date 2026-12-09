@@ -6,7 +6,6 @@ set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 event_name=${JUDGE_EVENT_NAME:-}
-repository=${JUDGE_REPOSITORY:-}
 base_sha=${JUDGE_BASE_SHA:-}
 pr_number=${JUDGE_PR_NUMBER:-}
 pr_head_sha=${JUDGE_PR_HEAD_SHA:-}
@@ -29,12 +28,7 @@ effective_base=$("$here/resolve-base.sh" "$event_name" "$base_sha" "$pr_head_sha
 
 if [ "$event_name" = pull_request ]; then
   python3 "$here/check-mixed-pr.py" --base "$effective_base" --head HEAD
-  python3 "$here/check-epic-completeness.py" \
-    --base "$effective_base" \
-    --head HEAD \
-    --repository "$repository" \
-    --pr "$pr_number" \
-    --policy "$here/policy/epic-plans.json"
+  python3 "$here/check-epic-completeness.py" --base "$effective_base" --head HEAD
 fi
 
 tmp=$(mktemp -d)

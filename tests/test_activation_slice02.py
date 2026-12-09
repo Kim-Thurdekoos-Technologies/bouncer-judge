@@ -452,19 +452,14 @@ class ActivationSlice02Tests(unittest.TestCase):
                 all(r["outcome"] != "CaughtMutant" for r in parsed["required_measurements::uncaught_test"])
             )
 
-    def test_judge_pin_update_requires_maintainer_policy_and_cutover_control(self) -> None:
-        """Authorizes .github/workflows/ci.yml-only pin bumps only via Mia policy + qualified records."""
-        records_data = json.loads((POLICY_DIR / "trial-records.json").read_text(encoding="utf-8"))
-        inv_data = json.loads((POLICY_DIR / "legacy-slices.json").read_text(encoding="utf-8"))
-        qual_rev = records_data["qualified_judge_revision"]
-        cfg_digest = records_data["configuration_digest"]
-
+    def test_ci_pin_update_routes_through_governance_lane_and_rejects_product_mix(self) -> None:
+        """Caller ci.yml pin bumps route through governance lane and reject mixing with product code."""
         with tempfile.TemporaryDirectory() as tmp:
             cand = Path(tmp) / "cand"
             (cand / ".github" / "workflows").mkdir(parents=True)
             (cand / ".github" / "workflows" / "ci.yml").write_text(
                 "name: ci\njobs:\n  judge:\n"
-                f"    uses: Kim-Thurdekoos-Technologies/bouncer-judge/.github/workflows/judge.yml@{qual_rev}\n",
+                f"    uses: Kim-Thurdekoos-Technologies/bouncer-judge/.github/workflows/judge.yml@{SHA_HEAD}\n",
                 encoding="utf-8",
             )
             out_dir = Path(tmp) / "out"
@@ -481,17 +476,6 @@ class ActivationSlice02Tests(unittest.TestCase):
             )
             ev_path = out_dir / "worker-evidence.json"
 
-            main_slices = {
-                e["slice_path"]: "# Legacy\n\n## Outcome\n\nOld.\n\n## Done when\n\n- Old.\n"
-                for e in inv_data["entries"]
-            }
-            issue_meta = {
-                e["slice_path"]: {
-                    "state": "closed" if e["disposition"] == "finish_under_original_rules" else "open",
-                    "labels": [],
-                }
-                for e in inv_data["entries"]
-            }
             base_ctx = {
                 "event_name": "pull_request",
                 "repository": "Kim-Thurdekoos-Technologies/bouncer",
@@ -504,186 +488,22 @@ class ActivationSlice02Tests(unittest.TestCase):
                 "expected_evidence_sha256": col["evidence_sha256"],
                 "changed_paths": [".github/workflows/ci.yml"],
                 "deleted_paths": [],
-                "commit_messages": ["Pin bouncer-judge caller workflow for #187"],
-                "main_files": main_slices,
-                "main_slice_markdowns": main_slices,
-                "issue_metadata": issue_meta,
-                "matrix_path": str(POLICY_DIR / "trial-matrix.json"),
-                "legacy_inventory_path": str(POLICY_DIR / "legacy-slices.json"),
-                "trial_records": records_data["records"],
-                "required_config_digest": cfg_digest,
-                "qualified_judge_revision": qual_rev,
-                "called_judge_workflow_sha": qual_rev,
-                "ruleset": {
-                    "strict_required_status_checks_policy": True,
-                    "required_status_checks": ["judge / verdict"],
-                },
-                "judge_policy": {
-                    "pr_assignments": [],
-                    "completed_slices": [],
-                    "qualified_judge_revision": qual_rev,
-                    "judge_pin_updates": [
-                        {
-                            "repository": "Kim-Thurdekoos-Technologies/bouncer",
-                            "target_judge_revision": qual_rev,
-                            "approved_by": "athurdekoos",
-                            "approval_credential": "maintainer",
-                        }
-                    ],
-                },
+                "commit_messages": ["Pin bouncer-judge caller workflow"],
+                "main_files": {},
+                "issue_metadata": {},
+                "judge_policy": {"pr_assignments": [], "completed_slices": []},
                 "controls_path": str(POLICY_DIR / "controls.json"),
                 "pinned_controls_version": "2026-12-06-v2",
             }
 
-            ok = run_privileged_verdict(evidence_path=ev_path, context=base_ctx, candidate_dir=cand)
-            self.assertEqual(ok["overall_status"], "PASS")
-            self.assertEqual(ok["items"][0]["test_names"], ["cutover::pins_qualified_judge_sha"])
-
-            # Empty judge_pin_updates falls through to governance lane (native GitHub owner review).
-            no_pol = dict(base_ctx, judge_policy={"pr_assignments": [], "completed_slices": [], "qualified_judge_revision": qual_rev, "judge_pin_updates": []})
-            ok_gov = run_privileged_verdict(evidence_path=ev_path, context=no_pol, candidate_dir=cand)
+            ok_gov = run_privileged_verdict(evidence_path=ev_path, context=base_ctx, candidate_dir=cand)
             self.assertEqual(ok_gov["overall_status"], "PASS")
             self.assertEqual(ok_gov["items"][0]["test_names"], ["governance::approved"])
-
-            # Bot actor inside explicit judge_pin_updates fails closed.
-            bot_pol = dict(
-                base_ctx,
-                judge_policy={
-                    "pr_assignments": [],
-                    "completed_slices": [],
-                    "qualified_judge_revision": qual_rev,
-                    "judge_pin_updates": [
-                        {
-                            "repository": "Kim-Thurdekoos-Technologies/bouncer",
-                            "target_judge_revision": qual_rev,
-                            "approved_by": "athurdekoos-bot",
-                            "approval_credential": "maintainer",
-                        }
-                    ],
-                },
-            )
-            with self.assertRaises(VerdictError):
-                run_privileged_verdict(evidence_path=ev_path, context=bot_pol, candidate_dir=cand)
 
             # Mixing ci.yml (governance) with crates/ (product) fails closed.
             extra_file = dict(base_ctx, changed_paths=[".github/workflows/ci.yml", "crates/bouncer-core/src/lib.rs"])
             with self.assertRaises(VerdictError):
                 run_privileged_verdict(evidence_path=ev_path, context=extra_file, candidate_dir=cand)
-
-    def test_pr_override_requires_exact_maintainer_blob_binding(self) -> None:
-        blob_sha = "cf004d1af885b46e85c125dba4f3e2030b68303f"
-        other_blob = "0" * 40
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            cand = root / "candidate"
-            out_dir = root / "worker_out"
-            src = cand / "crates" / "bouncer-core" / "src" / "lib.rs"
-            src.parent.mkdir(parents=True)
-            src.write_text("pub fn ok() -> bool { true }\n", encoding="utf-8")
-
-            col = collect_worker_evidence(
-                candidate_dir=cand,
-                output_dir=out_dir,
-                candidate_tree=TREE_SHA,
-                head_sha=SHA_HEAD,
-                base_sha=SHA_BASE,
-                run_id="99020",
-                run_attempt=1,
-                selectors=[],
-                changed_paths=["crates/bouncer-core/src/lib.rs"],
-            )
-            ev_path = out_dir / "worker-evidence.json"
-
-            override_entry = {
-                "repository": "Kim-Thurdekoos-Technologies/bouncer",
-                "pr_number": 207,
-                "changed_paths": ["crates/bouncer-core/src/lib.rs"],
-                "deleted_paths": [],
-                "file_blob_shas": {"crates/bouncer-core/src/lib.rs": blob_sha},
-                "approved_by": "athurdekoos",
-                "approval_credential": "maintainer",
-                "reason": "Emergency product hotfix without slice",
-            }
-            base_ctx = {
-                "event_name": "pull_request",
-                "repository": "Kim-Thurdekoos-Technologies/bouncer",
-                "pr_number": 207,
-                "head_sha": SHA_HEAD,
-                "main_sha": SHA_MAIN,
-                "authoritative_tree": TREE_SHA,
-                "run_id": "99020",
-                "run_attempt": 1,
-                "expected_evidence_sha256": col["evidence_sha256"],
-                "changed_paths": ["crates/bouncer-core/src/lib.rs"],
-                "deleted_paths": [],
-                "changed_file_blobs": {"crates/bouncer-core/src/lib.rs": blob_sha},
-                "commit_messages": ["Emergency product hotfix"],
-                "main_files": {},
-                "issue_metadata": {},
-                "judge_policy": {
-                    "pr_assignments": [],
-                    "completed_slices": [],
-                    "pr_overrides": [override_entry],
-                },
-                "controls_path": str(POLICY_DIR / "controls.json"),
-                "pinned_controls_version": "2026-12-06-v2",
-            }
-
-            ok = run_privileged_verdict(evidence_path=ev_path, context=base_ctx)
-            self.assertEqual(ok["overall_status"], "PASS")
-            self.assertEqual(ok["items"][0]["test_names"], ["pr_override::approved"])
-
-            # Post-merge push event resolves the same approved PR override.
-            push_ctx = dict(base_ctx, event_name="push")
-            ok_push = run_privileged_verdict(evidence_path=ev_path, context=push_ctx)
-            self.assertEqual(ok_push["overall_status"], "PASS")
-
-            # 1-byte file edit (blob SHA mismatch) fails closed.
-            bad_blob = dict(base_ctx, changed_file_blobs={"crates/bouncer-core/src/lib.rs": other_blob})
-            with self.assertRaises(VerdictError):
-                run_privileged_verdict(evidence_path=ev_path, context=bad_blob)
-
-            # Missing changed_file_blobs fails closed.
-            no_blobs = dict(base_ctx, changed_file_blobs=None)
-            with self.assertRaises(VerdictError):
-                run_privileged_verdict(evidence_path=ev_path, context=no_blobs)
-
-            # Different PR number fails closed (product PR has no slice or override).
-            other_pr = dict(base_ctx, pr_number=208)
-            with self.assertRaises(VerdictError):
-                run_privileged_verdict(evidence_path=ev_path, context=other_pr)
-
-            # Extra changed file fails closed.
-            extra_path = dict(
-                base_ctx,
-                changed_paths=["crates/bouncer-core/src/lib.rs", "crates/bouncer-cli/src/main.rs"],
-                changed_file_blobs={
-                    "crates/bouncer-core/src/lib.rs": blob_sha,
-                    "crates/bouncer-cli/src/main.rs": other_blob,
-                },
-            )
-            with self.assertRaises(VerdictError):
-                run_privileged_verdict(evidence_path=ev_path, context=extra_path)
-
-            # Bot actor fails closed.
-            bot_entry = dict(override_entry, approved_by="athurdekoos-bot")
-            bot_ctx = dict(base_ctx, judge_policy={"pr_assignments": [], "completed_slices": [], "pr_overrides": [bot_entry]})
-            with self.assertRaises(VerdictError):
-                run_privileged_verdict(evidence_path=ev_path, context=bot_ctx)
-
-            # Missing reason fails closed.
-            no_reason = dict(override_entry, reason="   ")
-            no_reason_ctx = dict(base_ctx, judge_policy={"pr_assignments": [], "completed_slices": [], "pr_overrides": [no_reason]})
-            with self.assertRaises(VerdictError):
-                run_privileged_verdict(evidence_path=ev_path, context=no_reason_ctx)
-
-            # Conflicting Closes-slice fails closed.
-            with_slice = dict(
-                base_ctx,
-                commit_messages=["Fix crate\n\nCloses-slice: issues/required-measurements/01-check-required-results.md"],
-            )
-            with self.assertRaises(VerdictError):
-                run_privileged_verdict(evidence_path=ev_path, context=with_slice)
 
     def test_governance_and_planning_lanes_use_native_github_owner_review(self) -> None:
         """Governance, docs, hook+test, and planning PRs pass without judge-side approval commits."""
@@ -805,106 +625,6 @@ class ActivationSlice02Tests(unittest.TestCase):
                     evidence_path=ev_path,
                     context=dict(prod_ctx, commit_messages=[f"Work\n\nCloses-slice: {SAMPLE_SLICE_PATH}"]),
                 )
-
-    def test_planning_approval_blob_binding_survives_main_merge_and_rejects_tamper(self) -> None:
-        epic_path = "issues/demo-epic/epic.md"
-        slice_path = "issues/demo-epic/01-first.md"
-        epic_blob = "a" * 40
-        slice_blob = "b" * 40
-        other_blob = "c" * 40
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            cand = root / "candidate"
-            out_dir = root / "worker_out"
-            (cand / "issues" / "demo-epic").mkdir(parents=True)
-            (cand / epic_path).write_text("# Demo\n", encoding="utf-8")
-            (cand / slice_path).write_text("# First\n", encoding="utf-8")
-
-            col = collect_worker_evidence(
-                candidate_dir=cand,
-                output_dir=out_dir,
-                candidate_tree=TREE_SHA,
-                head_sha=SHA_HEAD,
-                base_sha=SHA_BASE,
-                run_id="99030",
-                run_attempt=1,
-                selectors=[],
-                changed_paths=[epic_path, slice_path],
-            )
-            ev_path = out_dir / "worker-evidence.json"
-
-            appr_entry = {
-                "repository": "Kim-Thurdekoos-Technologies/bouncer",
-                "pr_number": 213,
-                "changed_paths": [epic_path, slice_path],
-                "deleted_paths": [],
-                "file_blob_shas": {epic_path: epic_blob, slice_path: slice_blob},
-                "approved_by": "athurdekoos",
-                "approval_credential": "maintainer",
-            }
-            base_ctx = {
-                "event_name": "pull_request",
-                "repository": "Kim-Thurdekoos-Technologies/bouncer",
-                "pr_number": 213,
-                "head_sha": SHA_HEAD,
-                "main_sha": SHA_MAIN,
-                "authoritative_tree": TREE_SHA,
-                "run_id": "99030",
-                "run_attempt": 1,
-                "expected_evidence_sha256": col["evidence_sha256"],
-                "changed_paths": [epic_path, slice_path],
-                "deleted_paths": [],
-                "changed_file_blobs": {epic_path: epic_blob, slice_path: slice_blob},
-                "commit_messages": ["Plan demo-epic"],
-                "main_files": {},
-                "issue_metadata": {},
-                "judge_policy": {
-                    "planning_approvals": [appr_entry],
-                    "pr_assignments": [],
-                    "completed_slices": [],
-                },
-                "controls_path": str(POLICY_DIR / "controls.json"),
-                "pinned_controls_version": "2026-12-06-v2",
-            }
-
-            ok = run_privileged_verdict(evidence_path=ev_path, context=base_ctx)
-            self.assertEqual(ok["overall_status"], "PASS")
-            self.assertEqual(ok["items"][0]["test_names"], ["planning::approved"])
-
-            # Post-merge push event resolves the same blob-bound planning approval.
-            ok_push = run_privileged_verdict(evidence_path=ev_path, context=dict(base_ctx, event_name="push"))
-            self.assertEqual(ok_push["overall_status"], "PASS")
-
-            # 1-byte tamper (blob mismatch) fails closed.
-            bad_blob = dict(base_ctx, changed_file_blobs={epic_path: epic_blob, slice_path: other_blob})
-            with self.assertRaises(VerdictError):
-                run_privileged_verdict(evidence_path=ev_path, context=bad_blob)
-
-            # Missing changed_file_blobs fails closed.
-            with self.assertRaises(VerdictError):
-                run_privileged_verdict(evidence_path=ev_path, context=dict(base_ctx, changed_file_blobs=None))
-
-            # Extra planning file fails closed.
-            extra_path = "issues/demo-epic/02-extra.md"
-            extra_ctx = dict(
-                base_ctx,
-                changed_paths=[epic_path, slice_path, extra_path],
-                changed_file_blobs={epic_path: epic_blob, slice_path: slice_blob, extra_path: other_blob},
-            )
-            with self.assertRaises(VerdictError):
-                run_privileged_verdict(evidence_path=ev_path, context=extra_ctx)
-
-            # Bot actor fails closed.
-            bot_ctx = dict(
-                base_ctx,
-                judge_policy={
-                    "planning_approvals": [dict(appr_entry, approved_by="athurdekoos-bot")],
-                    "pr_assignments": [],
-                    "completed_slices": [],
-                },
-            )
-            with self.assertRaises(VerdictError):
-                run_privileged_verdict(evidence_path=ev_path, context=bot_ctx)
 
 
 if __name__ == "__main__":

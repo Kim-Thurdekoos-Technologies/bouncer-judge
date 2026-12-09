@@ -66,16 +66,6 @@ def main() -> int:
         "main_files": {slice_path: slice_md},
         "issue_metadata": {},
         "judge_policy": {
-            "planning_approvals": [
-                {
-                    "repository": repo,
-                    "pr_number": 1,
-                    "head_sha": args.plan_pr_head,
-                    "changed_paths": ["issues/fixture-demo/epic.md"],
-                    "approved_by": "athurdekoos",
-                    "approval_credential": "maintainer",
-                }
-            ],
             "pr_assignments": [],
             "completed_slices": [],
         },
@@ -122,15 +112,27 @@ def main() -> int:
     if res["overall_status"] != "PASS" or len(res["items"]) != 2:
         raise SystemExit(f"mixed merge group did not verify both constituent PRs: {res}")
 
-    # 2. Negative control on the same combined tree: stale head on PR #1 MUST FAIL CLOSED.
-    stale_plan = dict(plan_pr_ctx, head_sha="f" * 40)
-    stale_ctx = dict(mixed_ctx, constituent_prs=[stale_plan, impl_pr_ctx])
+    # 2. Negative control on the same combined tree: stale native override review on PR #2 MUST FAIL CLOSED.
+    stale_impl = dict(
+        impl_pr_ctx,
+        commit_messages=["Fixture PR #2 without Closes-slice"],
+        pr_author="athurdekoos-bot",
+        pr_reviews=[
+            {
+                "user_login": "athurdekoos",
+                "state": "APPROVED",
+                "commit_id": "f" * 40,
+                "body": "Override-slice: stale commit approval",
+            }
+        ],
+    )
+    stale_ctx = dict(mixed_ctx, constituent_prs=[plan_pr_ctx, stale_impl])
     try:
         run_privileged_verdict(evidence_path=args.evidence_file, context=stale_ctx)
     except VerdictError:
         pass
     else:
-        raise SystemExit("negative control failed: stale planning head in mixed merge group passed!")
+        raise SystemExit("negative control failed: stale review override in mixed merge group passed!")
 
     for ln in res["public_log_lines"]:
         print(ln)

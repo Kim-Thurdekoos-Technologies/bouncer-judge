@@ -55,10 +55,7 @@ echo "  ok  resolve-base resolves synthetic merge commit HEAD^1 on stale pull_re
 # 2. Mixed-PR and epic-completeness guards pass using effective base M1 (ignoring M1's governance diff).
 out=$(cd "$repo" && python3 "$mixed_pr" --base "$got_base" --head HEAD)
 printf '%s\n' "$out" | grep -qF "planning-only" || { echo "FAIL: unexpected mixed-pr output: $out" >&2; exit 1; }
-cat > "$tmp/epic-plans.json" <<'EOF'
-{"schema_version":1,"disallowed_approvers":["athurdekoos-bot"],"epics":{},"exceptions":[]}
-EOF
-ep_out=$(cd "$repo" && python3 "$epic_check" --base "$got_base" --head HEAD --repository "Kim-Thurdekoos-Technologies/bouncer" --pr 213 --policy "$tmp/epic-plans.json")
+ep_out=$(cd "$repo" && python3 "$epic_check" --base "$got_base" --head HEAD)
 printf '%s\n' "$ep_out" | grep -qF "owner-review gate" || { echo "FAIL: unexpected epic-check output: $ep_out" >&2; exit 1; }
 echo "  ok  mixed-pr and epic-completeness pass on stale-base synthetic merge commit"
 
