@@ -638,7 +638,9 @@ class DecisionModelCITests(unittest.TestCase):
         self.assertGreaterEqual(header_before_jobs.count("FASTINO_API_KEY"), 1)
         self.assertGreaterEqual(dm_block.count("FASTINO_API_KEY"), 1)
 
-        # Verify actions/decision-model@<40-hex-sha> pin resolves to a real ancestor commit.
+        # Verify actions/decision-model@<40-hex-sha> pin is a full 40-char commit SHA,
+        # and when full git history is available (non-shallow checkout), verify it resolves
+        # to a real ancestor commit with zero drift under actions/decision-model/.
         m_pin = re.search(
             r"uses:\s*Kim-Thurdekoos-Technologies/bouncer-judge/actions/decision-model@([0-9a-f]{40})\b",
             dm_block,
@@ -646,27 +648,38 @@ class DecisionModelCITests(unittest.TestCase):
         self.assertIsNotNone(m_pin, "decision-model action must be pinned to a full 40-char commit SHA")
         assert m_pin is not None
         pinned_sha = m_pin.group(1)
-        cat_proc = subprocess.run(
-            ["git", "-C", str(REPO_ROOT), "cat-file", "-e", f"{pinned_sha}^{{commit}}"],
-            capture_output=True,
-            text=True,
-            check=False,
+        self.assertRegex(pinned_sha, r"^[0-9a-f]{40}$")
+        is_shallow = (
+            subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "rev-parse", "--is-shallow-repository"],
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout.strip()
+            == "true"
         )
-        self.assertEqual(cat_proc.returncode, 0, f"pinned SHA {pinned_sha} does not resolve to a commit")
-        anc_proc = subprocess.run(
-            ["git", "-C", str(REPO_ROOT), "merge-base", "--is-ancestor", pinned_sha, "HEAD"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(anc_proc.returncode, 0, f"pinned SHA {pinned_sha} is not an ancestor of HEAD")
-        diff_proc = subprocess.run(
-            ["git", "-C", str(REPO_ROOT), "diff", "--quiet", pinned_sha, "HEAD", "--", "actions/decision-model/"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(diff_proc.returncode, 0, f"actions/decision-model/ drifted from pinned SHA {pinned_sha}")
+        if not is_shallow:
+            cat_proc = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "cat-file", "-e", f"{pinned_sha}^{{commit}}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cat_proc.returncode, 0, f"pinned SHA {pinned_sha} does not resolve to a commit")
+            anc_proc = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "merge-base", "--is-ancestor", pinned_sha, "HEAD"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(anc_proc.returncode, 0, f"pinned SHA {pinned_sha} is not an ancestor of HEAD")
+            diff_proc = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "diff", "--quiet", pinned_sha, "HEAD", "--", "actions/decision-model/"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(diff_proc.returncode, 0, f"actions/decision-model/ drifted from pinned SHA {pinned_sha}")
 
     def test_load_cli_inputs_diverged_git_repo_null_fields_and_merge_group(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
