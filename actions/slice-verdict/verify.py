@@ -462,12 +462,14 @@ def _load_live_context(args: argparse.Namespace, ev_path: Path) -> dict[str, Any
     event_name = args.event_name
 
     commit_obj = _gh_api_json(f"/repos/{repo}/git/commits/{head_sha}", token)
-    authoritative_tree = str((commit_obj.get("tree") or {}).get("sha", "")) if isinstance(commit_obj, dict) else ""
+    tree_obj = commit_obj.get("tree") if isinstance(commit_obj, dict) else None
+    authoritative_tree = str(tree_obj.get("sha", "")).strip() if isinstance(tree_obj, dict) else ""
     if not authoritative_tree:
         raise VerdictError("GitHub API returned no tree SHA for head commit")
 
     main_ref = _gh_api_json(f"/repos/{repo}/git/ref/heads/main", token)
-    main_sha = str((main_ref.get("object") or {}).get("sha", "")).strip() if isinstance(main_ref, dict) else ""
+    ref_obj = main_ref.get("object") if isinstance(main_ref, dict) else None
+    main_sha = str(ref_obj.get("sha", "")).strip() if isinstance(ref_obj, dict) else ""
     if not main_sha:
         raise VerdictError("GitHub API returned no SHA for refs/heads/main")
 

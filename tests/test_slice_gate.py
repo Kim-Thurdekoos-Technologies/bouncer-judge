@@ -962,6 +962,23 @@ class Slice30MainHistoryReplayGuardTests(unittest.TestCase):
         with self.assertRaises(VerdictError):
             self._run_live(event_name="pull_request", target_slice=self.SLICE_A, main_commits_by_page={1: p1}, verdicts_doc=vdoc)
 
+        # Multiline or exotic-whitespace Closes-slice cannot bypass main-history replay detection.
+        for tricky_msg in (f"Work\n\nCloses-slice:\n{self.SLICE_A}", f"Work\n\nCloses-slice:\xa0{self.SLICE_A}"):
+            with self.assertRaises(AssignmentError):
+                resolve_pr_assignment(
+                    event_name="pull_request",
+                    repository=REPO,
+                    pr_number=312,
+                    head_sha=self.HEAD_SHA,
+                    changed_paths=["crates/bouncer-core/src/lib.rs"],
+                    deleted_paths=[],
+                    commit_messages=[tricky_msg],
+                    main_sha=self.MAIN_SHA,
+                    main_files={self.SLICE_A: VALID_SLICE_MD},
+                    issue_metadata={self.SLICE_A: {"state": "open", "labels": ["approved-to-build"], "approved_by": "athurdekoos", "approval_credential": "maintainer"}},
+                    judge_policy={},
+                )
+
     def test_clean_first_time_pr_passes_with_other_slices_on_main(self) -> None:
         """First-time PR passes when main history and verdicts.json only contain other slices."""
         page1 = [

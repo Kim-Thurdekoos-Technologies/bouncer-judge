@@ -12,7 +12,7 @@ PLANNING_ISSUE_RE = re.compile(
     r"^issues/([a-z0-9][a-z0-9-]*)/(epic|[0-9]{2}-[a-z0-9][a-z0-9-]*)\.md$"
 )
 SLICE_PATH_RE = re.compile(r"^issues/[a-z0-9][a-z0-9-]*/[0-9]{2}-[a-z0-9][a-z0-9-]*\.md$")
-CLOSES_SLICE_RE = re.compile(r"^Closes-slice:\s*(\S+)\s*$", re.MULTILINE)
+CLOSES_SLICE_RE = re.compile(r"^Closes-slice:[ \t]*(\S+)[ \t]*\r?$", re.MULTILINE)
 OVERRIDE_SLICE_RE = re.compile(r"^Override-slice:\s*(\S.*?)\s*$", re.MULTILINE)
 DOCS_ONLY_RE = re.compile(r"^(docs/.*|README\.md)$")
 PRODUCT_RE = re.compile(r"^(crates/.*|Cargo\.toml|Cargo\.lock|.*\.rs)$")
@@ -301,7 +301,7 @@ def resolve_pr_assignment(
             raise AssignmentError(
                 f"implementation PR #{pr_number} has no protected assignment and no Closes-slice trailer"
             )
-        if not SLICE_PATH_RE.match(requested):
+        if not SLICE_PATH_RE.fullmatch(requested):
             raise AssignmentError(f"invalid slice path in Closes-slice: {requested!r}")
         slice_path = requested
         planning_sha = main_sha
