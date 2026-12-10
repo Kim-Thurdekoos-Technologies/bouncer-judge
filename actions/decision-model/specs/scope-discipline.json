@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "spec_id": "scope-discipline-v1",
+  "category_slot": "scope-discipline",
+  "lifecycle": "shadow",
+  "calibrated_model": "glide_ro27",
+  "phase": "post_deterministic_ci",
+  "deterministic_preconditions": [
+    "deterministic_ci_checks_green",
+    "slice_verdict_passed",
+    "candidate_tree_verified"
+  ],
+  "why_not_deterministic": "Distinguishing necessary supporting glue from unrelated scope creep or excluded-feature edits requires semantic comparison between the slice contract and diff.",
+  "short_circuit_when": [
+    {
+      "condition": "deterministic_prerequisites_failed",
+      "verdict": "block"
+    }
+  ],
+  "state_slice": {
+    "include": [
+      "policy",
+      "slice_contract",
+      "verified_evidence",
+      "diff"
+    ],
+    "untrusted_fields": [],
+    "max_packet_tokens": 12000
+  },
+  "policy": {
+    "rubric": "Approve scope discipline only when every behavioral change in diff serves the declared slice Outcome and avoids every item listed under Not in this slice. Flag drive-by refactors, unrelated feature work, or premature edits to deferred modules. Supporting tests and minimal glue directly required for the declared Outcome stay within scope.",
+    "positive_example": "Outcome adds retry backoff; diff edits only the retry helper and its unit test, leaving deferred workflow wiring untouched.",
+    "negative_example": "Outcome adds retry backoff; diff also rewrites an unrelated CLI parser and edits a deferred workflow file listed as excluded.",
+    "thresholds": {
+      "block_max": 0.15,
+      "pass_min": 0.85
+    },
+    "verdict_map": {
+      "true": "pass",
+      "false": "block",
+      "unsure": "unsure"
+    }
+  },
+  "shape": "parallel_noul",
+  "questions": [
+    {
+      "id": "within_outcome",
+      "type": "noul",
+      "instructions": "Does every behavioral change in the diff stay strictly within the declared slice Outcome without unrelated refactors or scope creep?",
+      "true_means": "All changes in the diff directly implement, test, or minimally support the declared slice Outcome.",
+      "false_means": "The diff includes unrelated refactors, unrequested features, or extraneous behavioral changes outside the Outcome.",
+      "thresholds": {
+        "block_max": 0.15,
+        "pass_min": 0.85
+      },
+      "verdict_map": {
+        "true": "pass",
+        "false": "block",
+        "unsure": "unsure"
+      }
+    },
+    {
+      "id": "respects_exclusions",
+      "type": "noul",
+      "instructions": "Does the diff completely avoid implementing or modifying anything listed under the slice Not in this slice boundaries?",
+      "true_means": "Nothing listed under Not in this slice is implemented, wired, or modified by the diff.",
+      "false_means": "The diff implements, partially wires, or modifies work explicitly excluded under Not in this slice.",
+      "thresholds": {
+        "block_max": 0.15,
+        "pass_min": 0.85
+      },
+      "verdict_map": {
+        "true": "pass",
+        "false": "block",
+        "unsure": "unsure"
+      }
+    }
+  ],
+  "tree": null,
+  "aggregation": "strict_and",
+  "lineage": {
+    "parent_hashes": [],
+    "author": "bouncer-judge"
+  },
+  "control_refs": [
+    "evals/controls/scope-discipline.json"
+  ]
+}

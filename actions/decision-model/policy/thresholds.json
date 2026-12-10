@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "calibrated_model": "glide_ro27",
+  "defaults": {
+    "block_max": 0.15,
+    "pass_min": 0.85
+  },
+  "categories": {
+    "promise-match": {
+      "block_max": 0.15,
+      "pass_min": 0.85
+    },
+    "scope-discipline": {
+      "block_max": 0.15,
+      "pass_min": 0.85
+    },
+    "pr-description-match": {
+      "block_max": 0.15,
+      "pass_min": 0.85
+    }
+  }
+}
