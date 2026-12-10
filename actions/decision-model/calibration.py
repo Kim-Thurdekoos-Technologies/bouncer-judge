@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import math
@@ -10,6 +11,7 @@ import os
 import stat
 import subprocess
 import sys
+import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence, Union
@@ -40,6 +42,10 @@ DEFAULT_MAX_HELD_OUT_FRACTION = 0.50
 DEFAULT_MAX_SHUFFLE_FLIP_RATE = 0.0
 DEFAULT_MAX_CONFIDENT_ERROR_RATE = 0.05
 DEFAULT_REDUNDANCY_THRESHOLD = 0.95
+DEFAULT_WORKERS = 1
+MAX_WORKERS = 16
+DEFAULT_SHUFFLE_MODE = "reversed"
+VALID_SHUFFLE_MODES = frozenset({"reversed", "cyclic"})
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_CONTROLS_DIR = REPO_ROOT / "evals" / "controls"
 DEFAULT_PRIVATE_LOCKBOX_DIR = Path.home() / ".config" / "bouncer-judge" / "private-eval"
@@ -55,6 +61,10 @@ class ControlLoadError(ValueError):
 class PrivateLockboxError(ControlLoadError):
     """Fail-closed error (exit 3) for unsafe Tier 2 private Lockbox directory or files."""
     exit_code: int = 3
+
+
+class _HardStopCancelled(Exception):
+    """Internal sentinel raised by worker threads after a sibling triggered exit-5 hard stop."""
 
 
 @dataclass(frozen=True)
@@ -98,6 +108,8 @@ class ShuffleCaseResult:
     shuffled_band: str
     delta_prob_l1: float
     decision_flipped: bool
+    permutations_tested: int = 1
+    flipped_permutations: int = 0
 
 
 @dataclass(frozen=True)
@@ -198,6 +210,7 @@ class CalibrationReport:
                     "error_code": c.error_code,
                     "shuffle_flipped": c.shuffle.decision_flipped if c.shuffle else None,
                     "shuffle_delta_l1": c.shuffle.delta_prob_l1 if c.shuffle else None,
+                    "shuffle_permutations_tested": c.shuffle.permutations_tested if c.shuffle else None,
                 }
                 for c in self.case_results
             ],
@@ -816,6 +829,26 @@ def _replay_client(
     )
 
 
+def _build_shuffle_orders(
+    default_order: tuple[str, ...],
+    shuffle_mode: str,
+) -> tuple[tuple[str, ...], ...]:
+    """Build deterministic non-identity option permutations for shuffle invariance."""
+    if not isinstance(shuffle_mode, str) or shuffle_mode not in VALID_SHUFFLE_MODES:
+        raise ValueError(f"shuffle_mode must be one of {sorted(VALID_SHUFFLE_MODES)}, got {shuffle_mode!r}")
+    rev = tuple(reversed(default_order))
+    if shuffle_mode == "reversed":
+        return (rev,)
+    candidates = [rev] + [
+        default_order[i:] + default_order[:i] for i in range(1, len(default_order))
+    ]
+    orders: list[tuple[str, ...]] = []
+    for order in candidates:
+        if order != default_order and order not in orders:
+            orders.append(order)
+    return tuple(orders)
+
+
 def _evaluate_noul_case(
     case: ControlCase,
     *,
@@ -823,7 +856,10 @@ def _evaluate_noul_case(
     live_client: client_mod.FastinoClient | None,
     thresholds_path: Union[PathLike, None],
     specs_dir: Union[PathLike, None],
+    stop_event: threading.Event | None = None,
 ) -> CaseEvaluation:
+    if stop_event is not None and stop_event.is_set():
+        raise _HardStopCancelled()
     inp = case.input_data
     if mode == "offline":
         serving = str(case.replay.get("serving_model", client_mod.PINNED_SERVING_MODEL))
@@ -847,6 +883,8 @@ def _evaluate_noul_case(
         specs_dir=specs_dir,
     )
     if res.exit_code == 5:
+        if stop_event is not None:
+            stop_event.set()
         raise client_mod.RetentionHardStopError(
             "stored" if res.error_code == "request_was_stored" else (res.retention or None)
         )
@@ -908,12 +946,18 @@ def _evaluate_choice_case(
     live_client: client_mod.FastinoClient | None,
     thresholds_path: Union[PathLike, None],
     spec_path: Union[PathLike, None],
-    telemetry: telemetry_mod.TelemetryWriter | None,
+    shuffle_mode: str = DEFAULT_SHUFFLE_MODE,
+    stop_event: threading.Event | None = None,
 ) -> CaseEvaluation:
-    inp = case.input_data
-    try:
-        qspec = triage_mod.load_mutant_triage_spec(spec_path)
-    except (checks_mod.SpecLintError, spec_mod.SpecValidationError) as exc:
+    if stop_event is not None and stop_event.is_set():
+        raise _HardStopCancelled()
+    def _choice_error(
+        error_code: str,
+        diagnostic: str,
+        *,
+        serving_model: str = "",
+        serving_model_ok: bool = False,
+    ) -> CaseEvaluation:
         return CaseEvaluation(
             case_id=case.case_id,
             category=case.category,
@@ -925,57 +969,69 @@ def _evaluate_choice_case(
             predicted_band="unsure",
             expected_choice=case.expected_choice,
             predicted_choice=None,
-            serving_model="",
-            serving_model_ok=False,
+            serving_model=serving_model,
+            serving_model_ok=serving_model_ok,
             confident=False,
             correct=False,
             packet_hash="",
             probability=None,
             probabilities={},
-            error_code=getattr(exc, "error_code", "spec_validation_error"),
-            diagnostic=str(exc),
+            error_code=error_code,
+            diagnostic=diagnostic,
         )
+
+    inp = case.input_data
+    try:
+        qspec = triage_mod.load_mutant_triage_spec(spec_path)
+    except (checks_mod.SpecLintError, spec_mod.SpecValidationError) as exc:
+        return _choice_error(getattr(exc, "error_code", "spec_validation_error"), str(exc))
     default_order = tuple(k for k, _ in triage_mod.extract_choice_options(qspec.questions[0]))
-    reversed_order = tuple(reversed(default_order))
+    shuffle_orders = _build_shuffle_orders(default_order, shuffle_mode)
 
     if mode == "offline":
         serving = str(case.replay.get("serving_model", client_mod.PINNED_SERVING_MODEL))
         ret = case.replay.get("retention", "not-stored")
         cli_orig = _replay_client(case.replay.get("answers", {}), serving_model=serving, retention=ret, request_id=f"replay-{case.case_id}")
-        shuf_ans = case.replay.get("shuffled_answers")
-        if not isinstance(shuf_ans, Mapping) or not shuf_ans:
-            return CaseEvaluation(
-                case_id=case.case_id,
-                category=case.category,
-                tier=case.tier,
-                split=case.split,
-                kind=case.kind,
-                question_type=case.question_type,
-                expected_band=case.expected_band,
-                predicted_band="unsure",
-                expected_choice=case.expected_choice,
-                predicted_choice=None,
-                serving_model=serving,
-                serving_model_ok=False,
-                confident=False,
-                correct=False,
-                packet_hash="",
-                probability=None,
-                probabilities={},
-                error_code="missing_shuffled_answers",
-                diagnostic="offline choice replay requires explicit non-empty shuffled_answers",
-            )
         shuf_serving = str(case.replay.get("shuffled_serving_model", serving))
         shuf_ret = case.replay.get("shuffled_retention", ret)
-        cli_shuf = _replay_client(shuf_ans, serving_model=shuf_serving, retention=shuf_ret, request_id=f"replay-{case.case_id}-shuf")
+        if shuffle_mode == "reversed":
+            shuf_ans = case.replay.get("shuffled_answers")
+            if not isinstance(shuf_ans, Mapping) or not shuf_ans:
+                return _choice_error(
+                    "missing_shuffled_answers",
+                    "offline choice replay requires explicit non-empty shuffled_answers",
+                    serving_model=serving,
+                )
+            shuf_clients = [
+                _replay_client(shuf_ans, serving_model=shuf_serving, retention=shuf_ret, request_id=f"replay-{case.case_id}-shuf")
+            ]
+        else:
+            raw_list = case.replay.get("shuffled_answers_list")
+            if (
+                isinstance(raw_list, (str, bytes, bytearray))
+                or not isinstance(raw_list, Sequence)
+                or len(raw_list) != len(shuffle_orders)
+                or any(not isinstance(item, Mapping) or not item for item in raw_list)
+            ):
+                return _choice_error(
+                    "missing_shuffled_answers",
+                    f"offline cyclic choice replay requires shuffled_answers_list with {len(shuffle_orders)} non-empty answer mappings",
+                    serving_model=serving,
+                )
+            shuf_clients = [
+                _replay_client(ans, serving_model=shuf_serving, retention=shuf_ret, request_id=f"replay-{case.case_id}-shuf-{idx}")
+                for idx, ans in enumerate(raw_list)
+            ]
     else:
         assert live_client is not None
         cli_orig = live_client
-        cli_shuf = live_client
+        shuf_clients = [live_client] * len(shuffle_orders)
 
     evidence = inp.get("deterministic_evidence")
     mutants = [inp["mutant"]] if isinstance(inp.get("mutant"), Mapping) else list(inp.get("surviving_mutants", ()))
 
+    if stop_event is not None and stop_event.is_set():
+        raise _HardStopCancelled()
     res_orig = triage_mod.evaluate_mutant_triage(
         glide_client=cli_orig,
         deterministic_evidence=evidence,
@@ -985,131 +1041,105 @@ def _evaluate_choice_case(
         spec_path=spec_path,
     )
     if res_orig.exit_code == 5:
+        if stop_event is not None:
+            stop_event.set()
         raise client_mod.RetentionHardStopError(
             "stored" if res_orig.error_code == "request_was_stored" else (res_orig.retention or None)
         )
     if res_orig.error_code is not None and res_orig.exit_code in (2, 3, 4):
-        return CaseEvaluation(
-            case_id=case.case_id,
-            category=case.category,
-            tier=case.tier,
-            split=case.split,
-            kind=case.kind,
-            question_type=case.question_type,
-            expected_band=case.expected_band,
-            predicted_band="unsure",
-            expected_choice=case.expected_choice,
-            predicted_choice=None,
+        return _choice_error(
+            res_orig.error_code,
+            res_orig.diagnostic,
             serving_model=res_orig.serving_model,
             serving_model_ok=(res_orig.serving_model == client_mod.PINNED_SERVING_MODEL),
-            confident=False,
-            correct=False,
-            packet_hash="",
-            probability=None,
-            probabilities={},
-            error_code=res_orig.error_code,
-            diagnostic=res_orig.diagnostic,
         )
-
-    res_shuf = triage_mod.evaluate_mutant_triage(
-        glide_client=cli_shuf,
-        deterministic_evidence=evidence,
-        surviving_mutants=mutants,
-        option_order=reversed_order,
-        thresholds_path=thresholds_path,
-        spec_path=spec_path,
-    )
-    if res_shuf.exit_code == 5:
-        raise client_mod.RetentionHardStopError(
-            "stored" if res_shuf.error_code == "request_was_stored" else (res_shuf.retention or None)
-        )
-    if res_shuf.error_code is not None and res_shuf.exit_code in (2, 3, 4):
-        return CaseEvaluation(
-            case_id=case.case_id,
-            category=case.category,
-            tier=case.tier,
-            split=case.split,
-            kind=case.kind,
-            question_type=case.question_type,
-            expected_band=case.expected_band,
-            predicted_band="unsure",
-            expected_choice=case.expected_choice,
-            predicted_choice=None,
-            serving_model=res_shuf.serving_model,
-            serving_model_ok=(res_shuf.serving_model == client_mod.PINNED_SERVING_MODEL),
-            confident=False,
-            correct=False,
-            packet_hash="",
-            probability=None,
-            probabilities={},
-            error_code=res_shuf.error_code,
-            diagnostic=f"shuffle pass failed: {res_shuf.diagnostic}",
-        )
-
-    if not res_orig.mutants or not res_shuf.mutants:
-        return CaseEvaluation(
-            case_id=case.case_id,
-            category=case.category,
-            tier=case.tier,
-            split=case.split,
-            kind=case.kind,
-            question_type=case.question_type,
-            expected_band=case.expected_band,
-            predicted_band="unsure",
-            expected_choice=case.expected_choice,
-            predicted_choice=None,
+    if not res_orig.mutants:
+        return _choice_error(
+            "empty_mutants_in_choice_case",
+            "choice control case must provide at least one surviving mutant",
             serving_model=res_orig.serving_model,
-            serving_model_ok=False,
-            confident=False,
-            correct=False,
-            packet_hash="",
-            probability=None,
-            probabilities={},
-            error_code="empty_mutants_in_choice_case",
-            diagnostic="choice control case must provide at least one surviving mutant",
         )
 
     mv_orig = res_orig.mutants[0]
-    mv_shuf = res_shuf.mutants[0]
-    delta_l1 = compute_l1_distance(mv_orig.probabilities, mv_shuf.probabilities)
-    flipped = (mv_orig.chosen_option != mv_shuf.chosen_option) or (mv_orig.band != mv_shuf.band)
+    flipped_permutations = 0
+    all_shuf_model_ok = True
+    first_shuf_error_code: str | None = None
+    first_shuf_diagnostic = ""
+    worst_rank: tuple[int, float] | None = None
+    worst_order: tuple[str, ...] = shuffle_orders[0]
+    worst_mv: Any = None
+    worst_delta_l1 = 0.0
 
+    for shuf_order, cli_shuf in zip(shuffle_orders, shuf_clients):
+        if stop_event is not None and stop_event.is_set():
+            raise _HardStopCancelled()
+        res_shuf = triage_mod.evaluate_mutant_triage(
+            glide_client=cli_shuf,
+            deterministic_evidence=evidence,
+            surviving_mutants=mutants,
+            option_order=shuf_order,
+            thresholds_path=thresholds_path,
+            spec_path=spec_path,
+        )
+        if res_shuf.exit_code == 5:
+            if stop_event is not None:
+                stop_event.set()
+            raise client_mod.RetentionHardStopError(
+                "stored" if res_shuf.error_code == "request_was_stored" else (res_shuf.retention or None)
+            )
+        if res_shuf.error_code is not None and res_shuf.exit_code in (2, 3, 4):
+            return _choice_error(
+                res_shuf.error_code,
+                f"shuffle pass failed: {res_shuf.diagnostic}",
+                serving_model=res_shuf.serving_model,
+                serving_model_ok=(res_shuf.serving_model == client_mod.PINNED_SERVING_MODEL),
+            )
+        if not res_shuf.mutants:
+            return _choice_error(
+                "empty_mutants_in_choice_case",
+                "choice control case must provide at least one surviving mutant",
+                serving_model=res_orig.serving_model,
+            )
+
+        mv_shuf = res_shuf.mutants[0]
+        delta_l1 = compute_l1_distance(mv_orig.probabilities, mv_shuf.probabilities)
+        perm_flipped = (mv_orig.chosen_option != mv_shuf.chosen_option) or (mv_orig.band != mv_shuf.band)
+        if perm_flipped:
+            flipped_permutations += 1
+        all_shuf_model_ok = all_shuf_model_ok and (mv_shuf.serving_model == client_mod.PINNED_SERVING_MODEL)
+        if first_shuf_error_code is None and mv_shuf.error_code:
+            first_shuf_error_code = mv_shuf.error_code
+        if not first_shuf_diagnostic and mv_shuf.diagnostic:
+            first_shuf_diagnostic = mv_shuf.diagnostic
+        rank = (1 if perm_flipped else 0, delta_l1)
+        if worst_rank is None or rank > worst_rank:
+            worst_rank = rank
+            worst_order = shuf_order
+            worst_mv = mv_shuf
+            worst_delta_l1 = delta_l1
+
+    assert worst_mv is not None
     shuffle_res = ShuffleCaseResult(
         case_id=case.case_id,
         category=case.category,
         original_order=default_order,
-        shuffled_order=reversed_order,
+        shuffled_order=worst_order,
         original_choice=mv_orig.chosen_option,
-        shuffled_choice=mv_shuf.chosen_option,
+        shuffled_choice=worst_mv.chosen_option,
         original_band=mv_orig.band,
-        shuffled_band=mv_shuf.band,
-        delta_prob_l1=delta_l1,
-        decision_flipped=flipped,
+        shuffled_band=worst_mv.band,
+        delta_prob_l1=worst_delta_l1,
+        decision_flipped=(flipped_permutations > 0),
+        permutations_tested=len(shuffle_orders),
+        flipped_permutations=flipped_permutations,
     )
-
-    if telemetry is not None:
-        pert_hash = hashlib.sha256(
-            json.dumps({"op": "reverse_option_order", "order": list(reversed_order)}, sort_keys=True).encode("utf-8")
-        ).hexdigest()
-        telemetry.record_control(
-            control_event_id=f"shuffle:{case.case_id}",
-            prediction_id=f"cal:{case.case_id}:shuffled",
-            baseline_prediction_id=f"cal:{case.case_id}:canonical",
-            run_id=f"calibration-{mode}",
-            control_kind="option_order_shuffle",
-            perturbation_spec_hash=pert_hash,
-            expected_relation="invariant",
-            delta_prob_l1=delta_l1,
-            decision_flipped=flipped,
-            relation_satisfied=(not flipped),
-        )
 
     confident = mv_orig.band != "unsure"
     band_ok = mv_orig.band == case.expected_band
     choice_ok = (case.expected_choice is None) or (mv_orig.chosen_option == case.expected_choice)
     model_ok = (
         mv_orig.serving_model == client_mod.PINNED_SERVING_MODEL
-        and mv_shuf.serving_model == client_mod.PINNED_SERVING_MODEL
+        and all_shuf_model_ok
     )
     return CaseEvaluation(
         case_id=case.case_id,
@@ -1129,8 +1159,8 @@ def _evaluate_choice_case(
         packet_hash=mv_orig.packet_sha256,
         probability=mv_orig.top_probability,
         probabilities=dict(mv_orig.probabilities),
-        error_code=mv_orig.error_code or mv_shuf.error_code,
-        diagnostic=mv_orig.diagnostic or mv_shuf.diagnostic,
+        error_code=mv_orig.error_code or first_shuf_error_code,
+        diagnostic=mv_orig.diagnostic or first_shuf_diagnostic,
         shuffle=shuffle_res,
     )
 
@@ -1140,8 +1170,11 @@ def _evaluate_score_case(
     *,
     mode: str,
     live_client: client_mod.FastinoClient | None,
+    stop_event: threading.Event | None = None,
 ) -> CaseEvaluation:
     """Evaluate a score control case (offline replay or live GLiDE)."""
+    if stop_event is not None and stop_event.is_set():
+        raise _HardStopCancelled()
     levels = case.levels
     if len(levels) < 2:
         return CaseEvaluation(
@@ -1161,6 +1194,8 @@ def _evaluate_score_case(
     else:
         assert live_client is not None
         cli = live_client
+    if stop_event is not None and stop_event.is_set():
+        raise _HardStopCancelled()
     try:
         resp = cli.decide(
             state=state,
@@ -1169,6 +1204,8 @@ def _evaluate_score_case(
             require_pinned_model=True,
         )
     except client_mod.RetentionHardStopError:
+        if stop_event is not None:
+            stop_event.set()
         raise
     except Exception as exc:  # noqa: BLE001
         return CaseEvaluation(
@@ -1179,6 +1216,8 @@ def _evaluate_score_case(
             error_code=getattr(exc, "error_code", "score_eval_error"), diagnostic=str(exc),
         )
     if resp.retention not in client_mod.ALLOWED_RETENTION_VALUES:
+        if stop_event is not None:
+            stop_event.set()
         raise client_mod.RetentionHardStopError(resp.retention)
     ans = resp.answers.get(qid)
     raw_probs = ans.get("probabilities") if isinstance(ans, Mapping) else None
@@ -1363,10 +1402,27 @@ def evaluate_calibration(
     max_held_out_fraction: float = DEFAULT_MAX_HELD_OUT_FRACTION,
     max_shuffle_flip_rate: float = DEFAULT_MAX_SHUFFLE_FLIP_RATE,
     max_confident_error_rate: float = DEFAULT_MAX_CONFIDENT_ERROR_RATE,
+    workers: int = DEFAULT_WORKERS,
+    shuffle_mode: str = DEFAULT_SHUFFLE_MODE,
+    min_category_held_out_binom_lb: float = 0.0,
 ) -> CalibrationReport:
     """Run full golden/control calibration, split accounting, and option-order shuffle checks."""
     if mode not in ("offline", "live"):
         raise ValueError(f"mode must be 'offline' or 'live', got {mode!r}")
+    if isinstance(workers, bool) or not isinstance(workers, int) or not (1 <= workers <= MAX_WORKERS):
+        raise ValueError(f"workers must be an integer in 1..{MAX_WORKERS}, got {workers!r}")
+    if not isinstance(shuffle_mode, str) or shuffle_mode not in VALID_SHUFFLE_MODES:
+        raise ValueError(f"shuffle_mode must be one of {sorted(VALID_SHUFFLE_MODES)}, got {shuffle_mode!r}")
+    if (
+        isinstance(min_category_held_out_binom_lb, bool)
+        or not isinstance(min_category_held_out_binom_lb, (int, float))
+        or not math.isfinite(float(min_category_held_out_binom_lb))
+        or not (0.0 <= float(min_category_held_out_binom_lb) <= 1.0)
+    ):
+        raise ValueError(
+            f"min_category_held_out_binom_lb must be a finite float in [0.0, 1.0], got {min_category_held_out_binom_lb!r}"
+        )
+    min_cat_ho_lb = float(min_category_held_out_binom_lb)
 
     bank = load_control_bank(controls_dir, private_dir=private_dir, repo_roots=repo_roots)
     case_map = {c.case_id: c for c in bank.cases}
@@ -1396,36 +1452,108 @@ def evaluate_calibration(
     else:
         client_for_live = None
 
-    results: list[CaseEvaluation] = []
-    for case in bank.cases:
-        if case.question_type == "noul":
-            ev = _evaluate_noul_case(
+    def _eval_one(case: ControlCase, stop_ev: threading.Event | None) -> CaseEvaluation:
+        try:
+            if case.question_type == "noul":
+                return _evaluate_noul_case(
+                    case,
+                    mode=mode,
+                    live_client=client_for_live,
+                    thresholds_path=thresholds_path,
+                    specs_dir=specs_dir,
+                    stop_event=stop_ev,
+                )
+            if case.question_type == "choice":
+                resolved_choice_spec = (
+                    mutant_spec_path
+                    if mutant_spec_path is not None
+                    else (Path(specs_dir) / Path(case.spec_ref).name if specs_dir is not None else None)
+                )
+                return _evaluate_choice_case(
+                    case,
+                    mode=mode,
+                    live_client=client_for_live,
+                    thresholds_path=thresholds_path,
+                    spec_path=resolved_choice_spec,
+                    shuffle_mode=shuffle_mode,
+                    stop_event=stop_ev,
+                )
+            return _evaluate_score_case(
                 case,
                 mode=mode,
                 live_client=client_for_live,
-                thresholds_path=thresholds_path,
-                specs_dir=specs_dir,
+                stop_event=stop_ev,
             )
-        elif case.question_type == "choice":
-            resolved_choice_spec = (
-                mutant_spec_path
-                if mutant_spec_path is not None
-                else (Path(specs_dir) / Path(case.spec_ref).name if specs_dir is not None else None)
-            )
-            ev = _evaluate_choice_case(
-                case,
-                mode=mode,
-                live_client=client_for_live,
-                thresholds_path=thresholds_path,
-                spec_path=resolved_choice_spec,
-                telemetry=telemetry,
-            )
-        else:
-            ev = _evaluate_score_case(case, mode=mode, live_client=client_for_live)
-        results.append(ev)
+        except client_mod.RetentionHardStopError:
+            if stop_ev is not None:
+                stop_ev.set()
+            raise
 
-    # Emit controls telemetry for INV perturbation pairs when telemetry is configured.
+    results: list[CaseEvaluation] = []
+    if workers == 1:
+        for case in bank.cases:
+            results.append(_eval_one(case, None))
+    else:
+        stop_event = threading.Event()
+        results_by_idx: list[CaseEvaluation | None] = [None] * len(bank.cases)
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+        future_to_idx: dict[concurrent.futures.Future[CaseEvaluation], int] = {}
+        shut_down = False
+        try:
+            future_to_idx = {
+                executor.submit(_eval_one, case, stop_event): idx
+                for idx, case in enumerate(bank.cases)
+            }
+            for fut in concurrent.futures.as_completed(future_to_idx):
+                idx = future_to_idx[fut]
+                try:
+                    results_by_idx[idx] = fut.result()
+                except _HardStopCancelled:
+                    continue
+        except BaseException:
+            stop_event.set()
+            for pending in future_to_idx:
+                pending.cancel()
+            executor.shutdown(wait=False, cancel_futures=True)
+            shut_down = True
+            raise
+        finally:
+            if not shut_down:
+                executor.shutdown(wait=True)
+        if any(item is None for item in results_by_idx):
+            raise client_mod.RetentionHardStopError(None)
+        results = [item for item in results_by_idx if item is not None]
+
+    # Emit controls telemetry for option-order shuffle and INV perturbation pairs
+    # on the main thread in deterministic bank.cases order.
     if telemetry is not None:
+        for ev in results:
+            if ev.shuffle is not None:
+                shuf = ev.shuffle
+                pert_payload: dict[str, Any] = (
+                    {"op": "reverse_option_order", "order": list(shuf.shuffled_order)}
+                    if shuffle_mode == "reversed"
+                    else {
+                        "op": "cyclic_option_order",
+                        "order": list(shuf.shuffled_order),
+                        "permutations_tested": shuf.permutations_tested,
+                    }
+                )
+                pert_hash = hashlib.sha256(
+                    json.dumps(pert_payload, sort_keys=True).encode("utf-8")
+                ).hexdigest()
+                telemetry.record_control(
+                    control_event_id=f"shuffle:{ev.case_id}",
+                    prediction_id=f"cal:{ev.case_id}:shuffled",
+                    baseline_prediction_id=f"cal:{ev.case_id}:canonical",
+                    run_id=f"calibration-{mode}",
+                    control_kind="option_order_shuffle",
+                    perturbation_spec_hash=pert_hash,
+                    expected_relation="invariant",
+                    delta_prob_l1=shuf.delta_prob_l1,
+                    decision_flipped=shuf.decision_flipped,
+                    relation_satisfied=(not shuf.decision_flipped),
+                )
         ev_by_id = {r.case_id: r for r in results}
         for case in bank.cases:
             if case.baseline_case_id and case.baseline_case_id in ev_by_id:
@@ -1495,6 +1623,19 @@ def evaluate_calibration(
             f"confident_error_rate_exceeded: {overall.confident_error_rate:.3f} > {max_confident_error_rate:.3f} "
             f"({overall.confident_errors}/{overall.confident_count})"
         )
+    for cat, sm in per_cat.items():
+        if sm.confident_error_rate > max_confident_error_rate:
+            failures.append(
+                f"category_confident_error_rate_exceeded:{cat}:{sm.confident_error_rate:.3f} > {max_confident_error_rate:.3f} "
+                f"({sm.confident_errors}/{sm.confident_count})"
+            )
+    if min_cat_ho_lb > 0.0:
+        for cat, sm in per_cat.items():
+            if sm.held_out_binomial_95_lower_bound < min_cat_ho_lb:
+                failures.append(
+                    f"category_held_out_binom_lb_below_min:{cat}:{sm.held_out_binomial_95_lower_bound:.4f} < {min_cat_ho_lb:.4f} "
+                    f"({sm.held_out_confident_correct}/{sm.held_out_confident_count})"
+                )
 
     return CalibrationReport(
         passed=(not failures),
@@ -1524,8 +1665,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--telemetry-dir", default=None, help="Optional directory for NDJSON telemetry output")
     parser.add_argument("--max-shuffle-flip-rate", type=float, default=DEFAULT_MAX_SHUFFLE_FLIP_RATE)
     parser.add_argument("--max-confident-error-rate", type=float, default=DEFAULT_MAX_CONFIDENT_ERROR_RATE)
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=DEFAULT_WORKERS,
+        help=f"Bounded concurrent case workers (1..{MAX_WORKERS}, default {DEFAULT_WORKERS})",
+    )
+    parser.add_argument(
+        "--shuffle-mode",
+        choices=sorted(VALID_SHUFFLE_MODES),
+        default=DEFAULT_SHUFFLE_MODE,
+        help=f"Option-order shuffle invariance mode ({', '.join(sorted(VALID_SHUFFLE_MODES))}; default {DEFAULT_SHUFFLE_MODE})",
+    )
+    parser.add_argument(
+        "--min-category-held-out-binom-lb",
+        type=float,
+        default=0.0,
+        help="Minimum per-category held-out Clopper-Pearson 95%% binomial lower bound in [0.0, 1.0] (default 0.0)",
+    )
     parser.add_argument("--report", action="store_true", help="Emit full structured JSON calibration report")
     args = parser.parse_args(argv)
+
+    if not (1 <= args.workers <= MAX_WORKERS):
+        parser.error(f"--workers must be an integer in 1..{MAX_WORKERS}, got {args.workers}")
+    if not math.isfinite(args.min_category_held_out_binom_lb) or not (0.0 <= args.min_category_held_out_binom_lb <= 1.0):
+        parser.error(
+            f"--min-category-held-out-binom-lb must be a finite float in [0.0, 1.0], got {args.min_category_held_out_binom_lb}"
+        )
 
     mode = "live" if args.live else "offline"
     try:
@@ -1539,6 +1705,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             telemetry=writer,
             max_shuffle_flip_rate=args.max_shuffle_flip_rate,
             max_confident_error_rate=args.max_confident_error_rate,
+            workers=args.workers,
+            shuffle_mode=args.shuffle_mode,
+            min_category_held_out_binom_lb=args.min_category_held_out_binom_lb,
         )
     except PrivateLockboxError as exc:
         print(json.dumps({"ok": False, "error": "private_lockbox_refused", "detail": str(exc)}, sort_keys=True), file=sys.stderr)
