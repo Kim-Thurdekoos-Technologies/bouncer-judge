@@ -679,6 +679,89 @@ class TestArenaLoopE2E(unittest.TestCase):
         self.assertEqual((ctx_bad.exception.exit_code, ctx_bad.exception.error_code), (3, "invalid_backend_spec"))
         self.assertEqual(arena_loop.main(["--self-test"]), 0)
 
+    # 7. Multi-model agy canonical family extraction & cross-family vs same-family routing
+    def test_extract_model_family_and_multi_model_agy_cross_family_routing(self) -> None:
+        env_ok = {arena.URL_ENV_VAR: "http://127.0.0.1:8080", arena.MODEL_ENV_VAR: "qwen4-32b", arena.API_KEY_ENV_VAR: "_".join(["arena", "unit", "tok"])}
+        cases = (
+            ("qwen4", "local"),
+            ("agy", "cli:agy"),
+            ("agy:claude-opus-5-5-high", "anthropic"),
+            ("agy:opus", "anthropic"),
+            ("agy:gemini-4-neon-high", "gemini"),
+            ("agy:gpt-5.4", "openai"),
+            ("agy:o3-mini", "openai"),
+            ("agy:google/claude-sonnet-4@high", "anthropic"),
+            ("agy:vertex/claude-opus-4", "anthropic"),
+            ("agy:google/custom-model", "gemini"),
+            ("agy:qwen-32b", "qwen"),
+            ("agy:deepseek-r1", "deepseek"),
+            ("agy:llama-3.3", "llama"),
+            ("agy:mistral-large", "mistral"),
+            ("agy:grok-3", "xai"),
+            ("agy:stub-model", "cli:agy"),
+            ("agy:foo3-bar", "cli:agy"),
+            ("claude:opus", "anthropic"),
+            ("codex:o3", "openai"),
+            ("api:anthropic:claude-opus-4", "anthropic"),
+            ("api:openai:gpt-5", "openai"),
+            ("api:gemini:gemini-2.5-pro", "gemini"),
+        )
+        for spec_str, expected_family in cases:
+            binding = arena_loop.parse_backend_spec(spec_str, env=env_ok)
+            self.assertEqual(binding.family, expected_family, f"spec={spec_str!r}")
+            self.assertEqual(arena_loop.extract_model_family(binding.backend), expected_family, f"spec={spec_str!r}")
+
+        def _two_family_scorer(sp: spec_mod.QuestionSpec, cs: Sequence[calibration.ControlCase]) -> arena_loop.SpecEvalResult:
+            sid = sp.spec_id
+            if "tree" in sid:
+                prof = {"t1": 0.96, "t2": 0.05, "t3": 0.94, "t4": 0.05}
+            elif "refined" in sid and "opus" in sid:
+                prof = {"t1": 0.94, "t2": 0.08, "t3": 0.78, "t4": 0.07}
+            elif "refined" in sid:
+                prof = {"t1": 0.78, "t2": 0.07, "t3": 0.95, "t4": 0.06}
+            elif "opus" in sid:
+                prof = {"t1": 0.91, "t2": 0.14, "t3": 0.68, "t4": 0.10}
+            else:
+                prof = {"t1": 0.66, "t2": 0.11, "t3": 0.93, "t4": 0.09}
+            probs = {c.case_id: prof[c.case_id] for c in cs}
+            ys = [1 if c.expected_band == "pass" else 0 for c in cs]
+            ps = [probs[c.case_id] for c in cs]
+            return arena_loop.SpecEvalResult(sp.spec_id, sp.question_spec_hash, calibration.compute_brier_binary(ps, ys), probs, len(cs), len(cs), 0, 0, ())
+
+        # Two agy models of DIFFERENT families (anthropic vs gemini) -> Stage 3 sparring/critique & Stage 4 crossbreed execute
+        agy_anth, anth_calls = _make_cli_binding(cli="agy", backend_id="agy:claude-opus-5-5-high", model="claude-opus-5-5-high", tag="opus")
+        agy_gem, gem_calls = _make_cli_binding(cli="agy", backend_id="agy:gemini-4-neon-high", model="gemini-4-neon-high", tag="gemini")
+        self.assertEqual((agy_anth.family, agy_gem.family), ("anthropic", "gemini"))
+        rep_xfam = arena_loop.run_arena_loop(
+            backends=[agy_anth, agy_gem], failure_mode="scope-discipline", context_summary="Cross-family agy test",
+            tuning_cases=self.tuning_cases, glide_scorer=_two_family_scorer,
+            max_rounds=1, max_frontier_calls=12, max_glide_calls=32, candidates_per_backend=1,
+        )
+        self.assertTrue(rep_xfam["ok"])
+        self.assertEqual(rep_xfam["rounds"][0]["stage2_survivors"], 2)
+        self.assertGreaterEqual(rep_xfam["rounds"][0]["stage3_refined"], 1)
+        self.assertEqual(rep_xfam["rounds"][0]["stage4_crossbred"], 1)
+        self.assertTrue(any("gemini-s1-r1" in c["user_prompt"] for c in anth_calls if c["role"] == "critique"))
+        self.assertTrue(any("opus-s1-r1" in c["user_prompt"] for c in gem_calls if c["role"] == "critique"))
+        self.assertTrue(any("gemini-s1-r1" in c["user_prompt"] for c in anth_calls if c["role"] == "sparring"))
+        self.assertTrue(any("opus-s1-r1" in c["user_prompt"] for c in gem_calls if c["role"] == "sparring"))
+
+        # Same-family (agy:claude-opus-5-5-high + claude:opus) -> neither cross-spars, cross-critiques, nor crossbreeds
+        agy_same, same_agy_calls = _make_cli_binding(cli="agy", backend_id="agy:claude-opus-5-5-high", model="claude-opus-5-5-high", tag="opus")
+        claude_same, same_cl_calls = _make_cli_binding(cli="claude", backend_id="claude:opus", model="opus", tag="claude")
+        self.assertEqual((agy_same.family, claude_same.family), ("anthropic", "anthropic"))
+        rep_same = arena_loop.run_arena_loop(
+            backends=[agy_same, claude_same], failure_mode="scope-discipline", context_summary="Same-family guard test",
+            tuning_cases=self.tuning_cases, glide_scorer=_two_family_scorer,
+            max_rounds=1, max_frontier_calls=12, max_glide_calls=32, candidates_per_backend=1,
+        )
+        self.assertTrue(rep_same["ok"])
+        self.assertEqual(rep_same["rounds"][0]["stage2_survivors"], 2)
+        self.assertEqual(rep_same["rounds"][0]["stage3_refined"], 0)
+        self.assertEqual(rep_same["rounds"][0]["stage4_crossbred"], 0)
+        self.assertEqual([c["role"] for c in same_agy_calls], ["generate"])
+        self.assertEqual([c["role"] for c in same_cl_calls], ["generate"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

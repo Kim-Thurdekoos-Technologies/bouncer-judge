@@ -7,6 +7,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -95,12 +96,71 @@ class BudgetTracker:
         with self._lock: return {k: getattr(self, k) for k in ("max_rounds", "rounds_completed", "max_frontier_calls", "frontier_calls_used", "frontier_budget_exhausted", "max_glide_calls", "glide_calls_used", "glide_budget_exhausted", "local_calls_used")}
 
 
+_SINGLE_VENDOR_FAMILIES: Mapping[str, str] = {
+    "cli:claude": "anthropic",
+    "api:anthropic": "anthropic",
+    "cli:codex": "openai",
+    "api:openai": "openai",
+    "api:gemini": "gemini",
+}
+_AGY_MODEL_FAMILY_TOKENS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+    ("anthropic", ("claude", "opus", "sonnet", "haiku"), ()),
+    ("gemini", ("gemini", "gemma"), ()),
+    ("openai", ("gpt", "codex"), ("o1", "o3", "o4")),
+    ("qwen", ("qwen",), ()),
+    ("deepseek", ("deepseek",), ()),
+    ("llama", ("llama",), ()),
+    ("mistral", ("mistral", "mixtral", "codestral"), ()),
+    ("xai", ("grok",), ()),
+)
+_AGY_PROVIDER_FALLBACK_TOKENS: Mapping[str, str] = {
+    "anthropic": "anthropic",
+    "google": "gemini",
+    "openai": "openai",
+    "xai": "xai",
+}
+
+
 def is_local_backend(backend: arena_mod.ArenaBackend) -> bool:
     return backend.provider_kind == "local_openai" and arena_mod.DATA_TIER_LOCAL_REAL in backend.allowed_data_tiers
 
+
+def extract_model_family(backend: arena_mod.ArenaBackend) -> str:
+    """Resolve canonical model family so multi-model CLI agy separates distinct model families."""
+    if is_local_backend(backend):
+        return "local"
+    kind = str(backend.provider_kind).strip().lower()
+    if kind in _SINGLE_VENDOR_FAMILIES:
+        return _SINGLE_VENDOR_FAMILIES[kind]
+    if kind == "cli:agy":
+        model_attr = getattr(backend, "model", None)
+        raw_model = model_attr if (isinstance(model_attr, str) and model_attr.strip()) else backend.model_id
+        if not isinstance(raw_model, str):
+            return "cli:agy"
+        cleaned = raw_model.strip()
+        if cleaned.lower().startswith("agy:"):
+            cleaned = cleaned[4:].strip()
+        cleaned = cleaned.split("@", 1)[0].strip()
+        if not cleaned or cleaned.lower() == "agy":
+            return "cli:agy"
+        tokens = [t for t in re.split(r"[^a-z0-9]+", cleaned.lower()) if t]
+        for tok in tokens:
+            for family, prefix_keys, exact_keys in _AGY_MODEL_FAMILY_TOKENS:
+                if tok in exact_keys or any(
+                    tok == kw or (tok.startswith(kw) and len(tok) > len(kw) and tok[len(kw)].isdigit())
+                    for kw in prefix_keys
+                ):
+                    return family
+        for tok in tokens:
+            if tok in _AGY_PROVIDER_FALLBACK_TOKENS:
+                return _AGY_PROVIDER_FALLBACK_TOKENS[tok]
+        return "cli:agy"
+    return backend.provider_kind
+
+
 def bind_backend(backend_id: str, backend: arena_mod.ArenaBackend) -> BackendBinding:
     local = is_local_backend(backend)
-    return BackendBinding(backend_id, "local" if local else backend.provider_kind, local, backend, arena_mod.ArenaRoleRunner(backend))
+    return BackendBinding(backend_id, extract_model_family(backend), local, backend, arena_mod.ArenaRoleRunner(backend))
 
 def parse_backend_spec(spec_str: str, *, env: Mapping[str, str] | None = None, timeout_seconds: float | None = None, policy_path: Path | None = None) -> BackendBinding:
     """Parse qwen4, agy[:model], claude[:model], codex[:model], or api:<provider>:<model>."""

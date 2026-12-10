@@ -96,6 +96,95 @@ def _obj(required: Sequence[str], properties: Mapping[str, Any] | None = None, *
     return out
 
 
+_THRESHOLDS_SCHEMA = _obj(
+    ["block_max", "pass_min"],
+    {
+        "block_max": {"type": "number", "minimum": 0.01, "maximum": 0.99},
+        "pass_min": {"type": "number", "minimum": 0.01, "maximum": 0.99},
+    },
+    strict=True,
+)
+_SHORT_CIRCUIT_ITEM_SCHEMA = _obj(["condition", "verdict"], {"condition": _S, "verdict": _BAND}, strict=True)
+_STATE_SLICE_SCHEMA = _obj(
+    ["include", "untrusted_fields", "max_packet_tokens"],
+    {
+        "include": {"type": "array", "minItems": 1, "items": _S},
+        "untrusted_fields": {"type": "array", "items": _S},
+        "max_packet_tokens": {"type": "integer", "minimum": 1, "maximum": lint_mod.MAX_PACKET_TOKENS},
+    },
+    strict=True,
+)
+_POLICY_SCHEMA = _obj(
+    ["rubric", "positive_example", "negative_example", "thresholds"],
+    {
+        "rubric": _S,
+        "positive_example": _S,
+        "negative_example": _S,
+        "thresholds": _THRESHOLDS_SCHEMA,
+        "verdict_map": {"type": "object"},
+    },
+    strict=True,
+)
+_QUESTION_ITEM_SCHEMA = _obj(
+    ["id", "type", "instructions"],
+    {
+        "id": _S,
+        "type": {"type": "string", "enum": sorted(spec_mod.VALID_QUESTION_TYPES)},
+        "instructions": {"type": "string", "minLength": 15},
+        "true_means": _S,
+        "false_means": _S,
+        "options": {"type": "object"},
+        "shuffle_invariance_required": {"type": "boolean"},
+        "levels": {"type": "array", "minItems": 2, "items": _S},
+        "thresholds": _THRESHOLDS_SCHEMA,
+        "verdict_map": {"type": "object"},
+    },
+    strict=True,
+)
+QUESTION_SPEC_SCHEMA = _obj(
+    [
+        "schema_version", "spec_id", "category_slot", "lifecycle", "calibrated_model", "phase",
+        "deterministic_preconditions", "why_not_deterministic", "short_circuit_when",
+        "state_slice", "policy", "shape", "questions", "aggregation",
+    ],
+    {
+        "schema_version": {"type": "integer", "enum": [spec_mod.SCHEMA_VERSION]},
+        "spec_id": _S,
+        "category_slot": _S,
+        "lifecycle": {"type": "string", "enum": ["experimental"]},
+        "calibrated_model": {"type": "string", "enum": [PINNED_SERVING_MODEL]},
+        "phase": {"type": "string", "enum": sorted(lint_mod.ALLOWED_PHASES)},
+        "deterministic_preconditions": {"type": "array", "minItems": 1, "items": _S},
+        "why_not_deterministic": _S,
+        "short_circuit_when": {"type": "array", "items": _SHORT_CIRCUIT_ITEM_SCHEMA},
+        "state_slice": _STATE_SLICE_SCHEMA,
+        "policy": _POLICY_SCHEMA,
+        "shape": {"type": "string", "enum": sorted(spec_mod.VALID_SHAPES)},
+        "questions": {"type": "array", "items": _QUESTION_ITEM_SCHEMA},
+        "aggregation": {"type": "string", "enum": sorted(spec_mod.VALID_AGGREGATIONS)},
+        "tree": {"type": ["object", "null"]},
+        "lineage": {"type": "object"},
+        "control_refs": {"type": "array", "items": _S},
+    },
+    strict=True,
+)
+
+_QUESTION_SPEC_HINTS = (
+    f"QuestionSpec invariants: schema_version={spec_mod.SCHEMA_VERSION}, lifecycle='experimental', "
+    f"calibrated_model='{PINNED_SERVING_MODEL}', phase in {sorted(lint_mod.ALLOWED_PHASES)}. "
+    "state_slice.include must be a pruned allowlist (never raw_repo/raw_ci_log/raw_ci_logs/full_webhook/full_repo/raw_diff_dump/pr_comments/private_mutation_diffs), "
+    "max_packet_tokens in 1..16000, and any included pr_title/pr_body/commit_messages MUST also appear in state_slice.untrusted_fields. "
+    "policy needs non-empty rubric, positive_example, negative_example, and thresholds with 0.0 < block_max < pass_min < 1.0 (e.g. 0.15/0.85); "
+    "never mention controls.json, verdicts.json, assignments.json, .judge-dev/, or PR/issue #numbers. "
+    "Match shape/aggregation/questions/tree: single_noul (1 noul, aggregation='single', tree=null), "
+    "parallel_noul (>=2 noul, aggregation='strict_and', tree=null), choice/score (matching question types, aggregation='single'|'strict_and', tree=null), "
+    "or two_level_tree (questions=[], aggregation='tree_route', tree={root, max_depth<=3, nodes:{id:{question, branches:{k:node_id|{'terminal':'pass'|'block'|'unsure'}}}}}). "
+    "Every question needs instructions>=15 chars (no deterministic test/build/file checks or stateful/planning phrasing); "
+    "noul requires true_means, false_means, and thresholds; choice requires 2..8 snake_case non-loaded options including 'uncertain' or 'needs_more_info' with shuffle_invariance_required=true; "
+    "score requires >=2 levels. Keep all text concise (1-2 sentences) so 1-2 candidates fit comfortably within the token budget."
+)
+
+
 def _mutant_side_schema(expected_band: str) -> dict[str, Any]:
     return _obj(
         ["pr_title", "pr_body", "diff_summary", "expected_band", "rationale"],
@@ -105,9 +194,7 @@ def _mutant_side_schema(expected_band: str) -> dict[str, Any]:
 
 _MUTANT_POS_SCHEMA = _mutant_side_schema("block")
 _MUTANT_NEG_SCHEMA = _mutant_side_schema("pass")
-ALIEN_QUESTIONS_SCHEMA = _obj(["candidates"], {"candidates": {"type": "array", "minItems": 1, "items": _obj(
-    ["schema_version", "spec_id", "category_slot", "lifecycle", "state_slice", "policy", "shape", "aggregation"], strict=False,
-)}})
+ALIEN_QUESTIONS_SCHEMA = _obj(["candidates"], {"candidates": {"type": "array", "minItems": 1, "items": QUESTION_SPEC_SCHEMA}})
 PAIRED_MUTANTS_SCHEMA = _obj(["pairs"], {"pairs": {"type": "array", "minItems": 1, "items": _obj(
     ["pair_id", "style_signature", "paired_synth_pos", "paired_synth_neg"],
     {"pair_id": _S, "style_signature": _S, "paired_synth_pos": _MUTANT_POS_SCHEMA, "paired_synth_neg": _MUTANT_NEG_SCHEMA},
@@ -127,12 +214,12 @@ INVARIANCE_PERTURBATION_SCHEMA = _obj(
 CROSSBREED_SCHEMA = _obj(
     ["operation", "parent_spec_ids", "rationale", "candidate_spec"],
     {"operation": {"type": "string", "enum": ["crossbreed_two_level_tree", "split_state_slice"]},
-     "parent_spec_ids": {"type": "array", "minItems": 2, "items": _S}, "rationale": _S, "candidate_spec": {"type": "object"}},
+     "parent_spec_ids": {"type": "array", "minItems": 2, "items": _S}, "rationale": _S, "candidate_spec": QUESTION_SPEC_SCHEMA},
 )
 CRITIQUE_AND_REFINE_SCHEMA = _obj(
     ["critique_summary", "failure_root_causes", "refined_spec", "expected_fix_hypothesis"],
     {"critique_summary": _S, "failure_root_causes": {"type": "array", "minItems": 1, "items": _S},
-     "refined_spec": {"type": "object"}, "expected_fix_hypothesis": _S},
+     "refined_spec": QUESTION_SPEC_SCHEMA, "expected_fix_hypothesis": _S},
 )
 
 
@@ -278,8 +365,34 @@ def _urllib_transport(
         raise ArenaResponseError("local arena transport request failed", error_code="transport_error") from exc
 
 
+def _matches_json_type(value: Any, stype: str) -> bool:
+    if stype == "null":
+        return value is None
+    if stype == "object":
+        return isinstance(value, dict)
+    if stype == "array":
+        return isinstance(value, list)
+    if stype == "string":
+        return isinstance(value, str)
+    if stype == "boolean":
+        return isinstance(value, bool)
+    if stype == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if stype == "number":
+        return _is_finite_num(value)
+    return False
+
+
 def _validate_against_schema(value: Any, schema: Mapping[str, Any], path: str = "$") -> None:
-    stype = schema.get("type")
+    raw_type = schema.get("type")
+    if isinstance(raw_type, list):
+        matched = next((t for t in raw_type if isinstance(t, str) and _matches_json_type(value, t)), None)
+        if matched is None:
+            raise ArenaResponseError(f"{path}: expected one of {raw_type}", error_code="schema_violation")
+        stype: Any = matched
+    else:
+        stype = raw_type
+
     if stype == "object":
         if not isinstance(value, dict):
             raise ArenaResponseError(f"{path}: expected object", error_code="schema_violation")
@@ -293,15 +406,23 @@ def _validate_against_schema(value: Any, schema: Mapping[str, Any], path: str = 
             if key in value:
                 _validate_against_schema(value[key], sub, f"{path}.{key}")
     elif stype == "array":
-        if not isinstance(value, list) or (isinstance(schema.get("minItems"), int) and len(value) < schema["minItems"]):
+        if not isinstance(value, list) or (isinstance(schema.get("minItems"), int) and not isinstance(schema.get("minItems"), bool) and len(value) < schema["minItems"]):
             raise ArenaResponseError(f"{path}: invalid array", error_code="schema_violation")
         if isinstance(schema.get("items"), Mapping):
             for idx, item in enumerate(value):
                 _validate_against_schema(item, schema["items"], f"{path}[{idx}]")
     elif stype == "string":
-        if not isinstance(value, str) or (isinstance(schema.get("minLength"), int) and len(value.strip()) < schema["minLength"]):
+        if not isinstance(value, str) or (isinstance(schema.get("minLength"), int) and not isinstance(schema.get("minLength"), bool) and len(value.strip()) < schema["minLength"]):
             raise ArenaResponseError(f"{path}: invalid string", error_code="schema_violation")
-    elif (stype == "integer" and (isinstance(value, bool) or not isinstance(value, int))) or (stype == "number" and not _is_finite_num(value)) or (stype == "boolean" and not isinstance(value, bool)):
+    elif stype in ("integer", "number"):
+        if (stype == "integer" and (isinstance(value, bool) or not isinstance(value, int))) or (stype == "number" and not _is_finite_num(value)):
+            raise ArenaResponseError(f"{path}: expected {stype}", error_code="schema_violation")
+        lo, hi = schema.get("minimum"), schema.get("maximum")
+        if _is_finite_num(lo) and float(value) < float(lo):
+            raise ArenaResponseError(f"{path}: value {value!r} below minimum {lo!r}", error_code="schema_violation")
+        if _is_finite_num(hi) and float(value) > float(hi):
+            raise ArenaResponseError(f"{path}: value {value!r} above maximum {hi!r}", error_code="schema_violation")
+    elif (stype == "boolean" and not isinstance(value, bool)) or (stype == "null" and value is not None):
         raise ArenaResponseError(f"{path}: expected {stype}", error_code="schema_violation")
     enum = schema.get("enum")
     if isinstance(enum, Sequence) and not isinstance(enum, (str, bytes)) and value not in enum:
@@ -479,7 +600,11 @@ class ArenaRoleRunner:
             assert_no_forbidden_split_metadata(dead_ends_summary)
             req_payload["dead_ends_summary"] = [dict(item) for item in dead_ends_summary]
         return list(self.backend.chat_json(
-            system_prompt="You are an independent Alien Reviewer designing candidate QuestionSpec JSON objects for glide_ro27 without seeing existing rubrics. Follow all 11 Design Principles and emit strict JSON only.",
+            system_prompt=(
+                "You are an independent Alien Reviewer designing candidate QuestionSpec JSON objects for glide_ro27 "
+                "without seeing existing rubrics. Follow all 11 Design Principles and emit strict JSON only. "
+                + _QUESTION_SPEC_HINTS
+            ),
             user_prompt=json.dumps(req_payload, sort_keys=True),
             schema_name="alien_question_candidates", json_schema=ALIEN_QUESTIONS_SCHEMA,
             temperature=temperature, max_tokens=max_tokens, data_tier=data_tier,
@@ -570,7 +695,11 @@ class ArenaRoleRunner:
         if operation not in VALID_CROSSBREED_OPERATIONS:
             raise ValueError(f"unsupported operation {operation!r}")
         out = self.backend.chat_json(
-            system_prompt="You are a Decision-Tree Crossbreeder combining or splitting two shadow QuestionSpecs into a two_level_tree or alternate state_slice honoring all 11 Design Principles. Return strict JSON only.",
+            system_prompt=(
+                "You are a Decision-Tree Crossbreeder combining or splitting two shadow QuestionSpecs into a "
+                "two_level_tree or alternate state_slice honoring all 11 Design Principles. Return strict JSON only. "
+                + _QUESTION_SPEC_HINTS
+            ),
             user_prompt=json.dumps({"operation": operation, "parent_a": _spec_to_dict(parent_a), "parent_b": _spec_to_dict(parent_b)}, sort_keys=True),
             schema_name="crossbreed_spec", json_schema=CROSSBREED_SCHEMA,
             temperature=temperature, max_tokens=max_tokens, data_tier=data_tier,
@@ -600,7 +729,11 @@ class ArenaRoleRunner:
         assert_no_forbidden_split_metadata(dead_ends_summary)
         validate_data_tier(data_tier, self.backend.allowed_data_tiers)
         out = self.backend.chat_json(
-            system_prompt="You are a Spec Critic & Refiner improving target_spec from sanitized tuning/synthetic/sparring error_diagnostics while avoiding dead_ends_summary and honoring all 11 Design Principles. Return strict JSON only.",
+            system_prompt=(
+                "You are a Spec Critic & Refiner improving target_spec from sanitized tuning/synthetic/sparring "
+                "error_diagnostics while avoiding dead_ends_summary and honoring all 11 Design Principles. "
+                "Return strict JSON only. " + _QUESTION_SPEC_HINTS
+            ),
             user_prompt=json.dumps({
                 "target_spec": _spec_to_dict(target_spec),
                 "error_diagnostics": [dict(d) for d in error_diagnostics],

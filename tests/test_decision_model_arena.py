@@ -593,6 +593,70 @@ class TestFiveQwen4ArenaRoles(unittest.TestCase):
         self.assertEqual(split_res["operation"], "split_state_slice")
         self.assertTrue(arena.screen_candidate_spec(split_res["candidate_spec"]).passed)
 
+    def test_question_spec_schema_strictness_and_role_prompt_hints(self) -> None:
+        self.assertIs(arena.ALIEN_QUESTIONS_SCHEMA["properties"]["candidates"]["items"], arena.QUESTION_SPEC_SCHEMA)
+        self.assertIs(arena.CRITIQUE_AND_REFINE_SCHEMA["properties"]["refined_spec"], arena.QUESTION_SPEC_SCHEMA)
+        self.assertIs(arena.CROSSBREED_SCHEMA["properties"]["candidate_spec"], arena.QUESTION_SPEC_SCHEMA)
+
+        # Accepts tree=None, tree={...}, and every checked-in spec forced to lifecycle="experimental"
+        arena._validate_against_schema(_valid_spec_dict(), arena.QUESTION_SPEC_SCHEMA)
+        arena._validate_against_schema(_valid_two_level_tree_spec(), arena.QUESTION_SPEC_SCHEMA)
+        spec_files = sorted((DM_DIR / "specs").glob("*.json"))
+        self.assertTrue(spec_files)
+        for path in spec_files:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw["lifecycle"] = "experimental"
+            arena._validate_against_schema(raw, arena.QUESTION_SPEC_SCHEMA)
+
+        # Rejects missing required fields, unknown top-level keys, unpinned model, non-experimental lifecycle,
+        # out-of-range bounds, short instructions, and invalid tree type
+        bad_mutators: list[tuple[str, Any]] = [
+            ("missing_calibrated_model", lambda d: d.pop("calibrated_model")),
+            ("missing_phase", lambda d: d.pop("phase")),
+            ("missing_questions", lambda d: d.pop("questions")),
+            ("unknown_top_level_key", lambda d: d.__setitem__("unexpected_extra", 1)),
+            ("unpinned_model", lambda d: d.__setitem__("calibrated_model", "other_model")),
+            ("non_experimental_lifecycle", lambda d: d.__setitem__("lifecycle", "shadow")),
+            ("max_packet_tokens_low", lambda d: d["state_slice"].__setitem__("max_packet_tokens", 0)),
+            ("max_packet_tokens_high", lambda d: d["state_slice"].__setitem__("max_packet_tokens", lint_mod.MAX_PACKET_TOKENS + 1)),
+            ("max_packet_tokens_bool", lambda d: d["state_slice"].__setitem__("max_packet_tokens", True)),
+            ("threshold_below_min", lambda d: d["policy"]["thresholds"].__setitem__("block_max", 0.0)),
+            ("threshold_above_max", lambda d: d["policy"]["thresholds"].__setitem__("pass_min", 1.0)),
+            ("short_instructions", lambda d: d["questions"][0].__setitem__("instructions", "too short")),
+            ("invalid_tree_type", lambda d: d.__setitem__("tree", "not_object_or_null")),
+        ]
+        for label, mutate in bad_mutators:
+            bad = _valid_spec_dict()
+            mutate(bad)
+            with self.assertRaises(arena.ArenaResponseError, msg=label) as ctx:
+                arena._validate_against_schema(bad, arena.QUESTION_SPEC_SCHEMA)
+            self.assertEqual(ctx.exception.error_code, "schema_violation", label)
+
+        # Role 1, Role 5, and Role 6 system prompts carry _QUESTION_SPEC_HINTS; Role 1 keeps legacy keys & blind wording
+        stub = RecordingStubTransport([
+            _chat_response({"candidates": [_valid_spec_dict("hint-r1")]}),
+            _chat_response({
+                "operation": "crossbreed_two_level_tree", "parent_spec_ids": ["p1", "p2"],
+                "rationale": "tree", "candidate_spec": _valid_two_level_tree_spec("hint-r5"),
+            }),
+            _chat_response({
+                "critique_summary": "tightened", "failure_root_causes": ["scope gap"],
+                "refined_spec": _valid_spec_dict("hint-r6"), "expected_fix_hypothesis": "better recall",
+            }),
+        ])
+        cli = arena.LocalArenaClient(env=_base_env(), transport=stub)
+        cli.generate_alien_questions(failure_mode="scope-discipline", pr_context_summary="ctx", count=1)
+        cli.crossbreed_or_split_spec(parent_a=_valid_spec_dict("p1"), parent_b=_valid_spec_dict("p2"))
+        cli.critique_and_refine_spec(target_spec=_valid_spec_dict("t1"), error_diagnostics=[{"case_id": "c1", "split": "tuning"}])
+        r1_sys, r1_usr = stub.calls[0]["body"]["messages"][0]["content"], json.loads(stub.calls[0]["body"]["messages"][1]["content"])
+        self.assertIn("without seeing existing rubrics", r1_sys)
+        self.assertEqual(set(r1_usr.keys()), {"failure_mode", "pr_context_summary", "count"})
+        for call in stub.calls:
+            sys_prompt = call["body"]["messages"][0]["content"]
+            self.assertIn("QuestionSpec invariants:", sys_prompt)
+            self.assertIn("untrusted_fields", sys_prompt)
+            self.assertEqual(call["body"]["max_tokens"], arena.DEFAULT_ROLE_MAX_TOKENS)
+
 
 class TestAntiShotgunningGuardrails(unittest.TestCase):
     def test_screen_candidate_spec_blocks_invalid_with_zero_glide_calls_and_logs_telemetry(self) -> None:
