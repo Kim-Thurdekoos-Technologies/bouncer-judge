@@ -603,11 +603,12 @@ def evaluate_mutant_triage(
     question = qspec.questions[0]
     qid = str(question["id"])
     verdict_map = dict(question.get("verdict_map") or qspec.policy.get("verdict_map") or {})
+    opt_map = dict(spec_options)
     wire_questions = {
         qid: {
             "type": "choice",
             "instructions": str(question["instructions"]),
-            "options": list(ordered_keys),
+            "criteria": {key: opt_map[key].strip() for key in ordered_keys},
         }
     }
 

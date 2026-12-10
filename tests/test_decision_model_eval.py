@@ -72,7 +72,7 @@ def _stub_client_sequence(
 
     def transport(url: str, body: bytes, headers: Mapping[str, str], timeout: float) -> client.TransportResponse:
         idx = len(calls)
-        calls.append({"url": url, "body": json.loads(body.decode("utf-8")), "headers": dict(headers), "timeout": timeout})
+        calls.append({"url": url, "raw_body": body, "body": json.loads(body.decode("utf-8")), "headers": dict(headers), "timeout": timeout})
         cfg = responses[min(idx, len(responses) - 1)]
         if cfg.get("raise_exc") is not None:
             raise cfg["raise_exc"]
@@ -360,7 +360,11 @@ class MutantTriageTests(unittest.TestCase):
         self.assertTrue(res.ok)
         self.assertEqual(len(calls), 1)
         sent_q = calls[0]["body"]["questions"]["classify_surviving_mutant"]
-        self.assertEqual(tuple(sent_q["options"]), reversed_order)
+        self.assertNotIn("options", sent_q)
+        self.assertEqual(tuple(sent_q["criteria"].keys()), reversed_order)
+        raw_wire = calls[0]["raw_body"].decode("utf-8")
+        wire_positions = [raw_wire.index(f'"{k}":') for k in reversed_order]
+        self.assertEqual(wire_positions, sorted(wire_positions), f"wire criteria key order altered: {raw_wire}")
         sent_state = calls[0]["body"]["state"]
         self.assertNotIn("SHOULD_NEVER_APPEAR_IN_PACKET", sent_state)
         self.assertNotIn("NEGATIVE_CONTROL", sent_state)

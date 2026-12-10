@@ -91,11 +91,20 @@ def _make_noul_answers(
     promise_p: float = 0.96,
     scope_p: float = 0.95,
     pr_desc_p: float = 0.94,
+    sufficiency_overrides: Mapping[str, float] | None = None,
     questions: Mapping[str, Any],
 ) -> dict[str, Any]:
     out: dict[str, Any] = {}
+    suff_map = sufficiency_overrides or {}
     for qid in questions:
-        if qid.startswith("promise_match__"):
+        if qid.endswith("__evidence_sufficient"):
+            if qid.startswith("promise_match__"):
+                p = suff_map.get("promise-match", 0.96)
+            elif qid.startswith("scope_discipline__"):
+                p = suff_map.get("scope-discipline", 0.96)
+            else:
+                p = suff_map.get("pr-description-match", 0.96)
+        elif qid.startswith("promise_match__"):
             p = promise_p
         elif qid.startswith("scope_discipline__"):
             p = scope_p
@@ -120,6 +129,7 @@ def _make_glide_transport(
     promise_p: float = 0.96,
     scope_p: float = 0.95,
     pr_desc_p: float = 0.94,
+    sufficiency_overrides: Mapping[str, float] | None = None,
     mutant_choice: str = "equivalent_mutant",
     mutant_prob: float = 0.94,
     calls: list[dict[str, Any]] | None = None,
@@ -133,7 +143,8 @@ def _make_glide_transport(
         qs = req_obj["questions"]
         is_choice = any(v.get("type") == "choice" for v in qs.values())
         answers = _make_choice_answers(qs, mutant_choice, mutant_prob) if is_choice else _make_noul_answers(
-            promise_p=promise_p, scope_p=scope_p, pr_desc_p=pr_desc_p, questions=qs
+            promise_p=promise_p, scope_p=scope_p, pr_desc_p=pr_desc_p,
+            sufficiency_overrides=sufficiency_overrides, questions=qs,
         )
         resp_hdrs: list[tuple[str, str]] = [("x-request-id", "req-ok-123")]
         if retention is not None:
@@ -220,6 +231,29 @@ class DecisionModelCITests(unittest.TestCase):
         self.assertIn("confidence_band: unsure", by_name["decision-model / pr-description-match"]["output"]["summary"])
         self.assertEqual(by_name["decision-model / mutant-triage"]["conclusion"], "success")
         self.assertEqual(by_name["decision-model / shadow"]["conclusion"], "neutral")
+
+        # Insufficient evidence escalates confident pass/block to fail-closed unsure Check Run.
+        client_unsure = self._client(
+            _make_glide_transport(
+                promise_p=0.98, scope_p=0.02, pr_desc_p=0.95,
+                sufficiency_overrides={"promise-match": 0.08, "scope-discipline": 0.09},
+            )
+        )
+        rep_unsure = run_ci.run_ci_checks(
+            glide_client=client_unsure,
+            slice_contract=SAMPLE_CONTRACT,
+            done_when_criteria=SAMPLE_CRITERIA,
+            deterministic_evidence=SAMPLE_EVIDENCE,
+            diff_files=SAMPLE_DIFF,
+            surviving_mutants=(),
+            head_sha=HEAD_SHA,
+        )
+        self.assertFalse(rep_unsure["ruleset_b_passed"])
+        by_u = {cr["name"]: cr for cr in rep_unsure["check_runs"]}
+        for check_name in ("decision-model / promise-match", "decision-model / scope-discipline"):
+            self.assertEqual(by_u[check_name]["conclusion"], "failure")
+            self.assertIn("confidence_band: unsure", by_u[check_name]["output"]["summary"])
+        self.assertEqual(by_u["decision-model / pr-description-match"]["conclusion"], "success")
 
     def test_missing_and_invalid_fastino_api_key_fail_closed(self) -> None:
         for bad_key, expected_err in ((None, "missing_api_key"), ("sk-wrong-provider-key-1234", "not_a_fastino_key")):
@@ -637,6 +671,11 @@ class DecisionModelCITests(unittest.TestCase):
         self.assertEqual(total_mentions, expected_mentions)
         self.assertGreaterEqual(header_before_jobs.count("FASTINO_API_KEY"), 1)
         self.assertGreaterEqual(dm_block.count("FASTINO_API_KEY"), 1)
+
+        # Caller workflow template grants checks: write and forwards FASTINO_API_KEY to judge.yml.
+        ci_tmpl = (REPO_ROOT / "actions" / "judge" / "templates" / "ci.yml.template").read_text(encoding="utf-8")
+        self.assertIn("checks: write", ci_tmpl)
+        self.assertIn("FASTINO_API_KEY: ${{ secrets.FASTINO_API_KEY }}", ci_tmpl)
 
         # Verify actions/decision-model@<40-hex-sha> pin is a full 40-char commit SHA,
         # and when full git history is available (non-shallow checkout), verify it resolves

@@ -74,6 +74,22 @@
         "false": "block",
         "unsure": "unsure"
       }
+    },
+    {
+      "id": "evidence_sufficient",
+      "type": "noul",
+      "instructions": "Does the packet show enough of the modified code and helper behavior to judge slice scope and exclusions definitively without guessing about omitted or external code?",
+      "true_means": "All modified behavior relevant to judging slice scope and exclusions is visible in the diff without needing unshown external code.",
+      "false_means": "Changed code delegates to unshown external modules, omits files, or is truncated so a human must inspect before judging scope.",
+      "thresholds": {
+        "block_max": 0.15,
+        "pass_min": 0.85
+      },
+      "verdict_map": {
+        "true": "pass",
+        "false": "unsure",
+        "unsure": "unsure"
+      }
     }
   ],
   "tree": null,

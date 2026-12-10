@@ -1164,7 +1164,7 @@ def _evaluate_score_case(
     try:
         resp = cli.decide(
             state=state,
-            questions={qid: {"type": "score", "instructions": instr, "levels": list(levels)}},
+            questions={qid: {"type": "score", "instructions": instr, "criteria": list(levels)}},
             store=False,
             require_pinned_model=True,
         )

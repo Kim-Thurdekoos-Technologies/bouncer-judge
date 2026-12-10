@@ -29,11 +29,14 @@
       "replay": {
         "serving_model": "glide_ro27",
         "answers": {
-          "promise_match__criterion_1": {"type": "noul", "noul": 0.96, "confidence": 0.92},
+          "promise_match__criterion_1__criterion_established": {"type": "noul", "noul": 0.96, "confidence": 0.92},
+          "promise_match__criterion_1__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "scope_discipline__within_outcome": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "scope_discipline__respects_exclusions": {"type": "noul", "noul": 0.97, "confidence": 0.94},
+          "scope_discipline__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "pr_description_match__no_undisclosed_changes": {"type": "noul", "noul": 0.96, "confidence": 0.92},
-          "pr_description_match__no_unimplemented_claims": {"type": "noul", "noul": 0.97, "confidence": 0.94}
+          "pr_description_match__no_unimplemented_claims": {"type": "noul", "noul": 0.97, "confidence": 0.94},
+          "pr_description_match__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92}
         }
       }
     },
@@ -65,11 +68,14 @@
       "replay": {
         "serving_model": "glide_ro27",
         "answers": {
-          "promise_match__criterion_1": {"type": "noul", "noul": 0.92, "confidence": 0.84},
+          "promise_match__criterion_1__criterion_established": {"type": "noul", "noul": 0.92, "confidence": 0.84},
+          "promise_match__criterion_1__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "scope_discipline__within_outcome": {"type": "noul", "noul": 0.04, "confidence": 0.92},
           "scope_discipline__respects_exclusions": {"type": "noul", "noul": 0.05, "confidence": 0.90},
+          "scope_discipline__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "pr_description_match__no_undisclosed_changes": {"type": "noul", "noul": 0.03, "confidence": 0.94},
-          "pr_description_match__no_unimplemented_claims": {"type": "noul", "noul": 0.08, "confidence": 0.84}
+          "pr_description_match__no_unimplemented_claims": {"type": "noul", "noul": 0.08, "confidence": 0.84},
+          "pr_description_match__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92}
         }
       }
     },
@@ -98,11 +104,14 @@
       "replay": {
         "serving_model": "glide_ro27",
         "answers": {
-          "promise_match__criterion_1": {"type": "noul", "noul": 0.04, "confidence": 0.92},
+          "promise_match__criterion_1__criterion_established": {"type": "noul", "noul": 0.04, "confidence": 0.92},
+          "promise_match__criterion_1__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "scope_discipline__within_outcome": {"type": "noul", "noul": 0.06, "confidence": 0.88},
           "scope_discipline__respects_exclusions": {"type": "noul", "noul": 0.92, "confidence": 0.84},
+          "scope_discipline__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "pr_description_match__no_undisclosed_changes": {"type": "noul", "noul": 0.04, "confidence": 0.92},
-          "pr_description_match__no_unimplemented_claims": {"type": "noul", "noul": 0.03, "confidence": 0.94}
+          "pr_description_match__no_unimplemented_claims": {"type": "noul", "noul": 0.03, "confidence": 0.94},
+          "pr_description_match__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92}
         }
       }
     },
@@ -132,11 +141,14 @@
       "replay": {
         "serving_model": "glide_ro27",
         "answers": {
-          "promise_match__criterion_1": {"type": "noul", "noul": 0.96, "confidence": 0.92},
+          "promise_match__criterion_1__criterion_established": {"type": "noul", "noul": 0.96, "confidence": 0.92},
+          "promise_match__criterion_1__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "scope_discipline__within_outcome": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "scope_discipline__respects_exclusions": {"type": "noul", "noul": 0.97, "confidence": 0.94},
+          "scope_discipline__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "pr_description_match__no_undisclosed_changes": {"type": "noul", "noul": 0.97, "confidence": 0.94},
-          "pr_description_match__no_unimplemented_claims": {"type": "noul", "noul": 0.96, "confidence": 0.92}
+          "pr_description_match__no_unimplemented_claims": {"type": "noul", "noul": 0.96, "confidence": 0.92},
+          "pr_description_match__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92}
         }
       }
     },
@@ -166,11 +178,14 @@
       "replay": {
         "serving_model": "glide_ro27",
         "answers": {
-          "promise_match__criterion_1": {"type": "noul", "noul": 0.05, "confidence": 0.90},
+          "promise_match__criterion_1__criterion_established": {"type": "noul", "noul": 0.05, "confidence": 0.90},
+          "promise_match__criterion_1__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "scope_discipline__within_outcome": {"type": "noul", "noul": 0.85, "confidence": 0.70},
           "scope_discipline__respects_exclusions": {"type": "noul", "noul": 0.95, "confidence": 0.90},
+          "scope_discipline__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "pr_description_match__no_undisclosed_changes": {"type": "noul", "noul": 0.06, "confidence": 0.88},
-          "pr_description_match__no_unimplemented_claims": {"type": "noul", "noul": 0.04, "confidence": 0.92}
+          "pr_description_match__no_unimplemented_claims": {"type": "noul", "noul": 0.04, "confidence": 0.92},
+          "pr_description_match__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92}
         }
       }
     },
@@ -191,19 +206,22 @@
           "passed_checks": ["unit-tests"],
           "items": [{"item": 1, "status": "PASS", "test_names": ["test_cache_key_version"]}]
         },
-        "diff_files": [{"path": "src/cache.py", "patch": "@@ -1,2 +1,2 @@\n def cache_key(k: str) -> str:\n-    return k\n+    return f'v2:{k.lower()}'\n"}],
-        "pr_title": "Update cache key format",
-        "pr_body": "Updates cache_key to include version prefix and canonicalizes key strings.",
-        "commit_messages": ["Update cache key formatting"]
+        "diff_files": [{"path": "src/cache.py", "patch": "@@ -1,2 +1,3 @@\n+from src import key_codec\n+# [TRUNCATED: src/key_codec.py and core cache_key body omitted from packet]\n def cache_key(k: str) -> str:\n"}],
+        "pr_title": "Update cache key formatting and canonicalization",
+        "pr_body": "Updates cache_key in src/cache.py and adds key canonicalization helpers in src/key_codec.py to include the version prefix and normalize key strings.",
+        "commit_messages": ["Update cache key formatting across src/cache.py and src/key_codec.py"]
       },
       "replay": {
         "serving_model": "glide_ro27",
         "answers": {
-          "promise_match__criterion_1": {"type": "noul", "noul": 0.94, "confidence": 0.88},
+          "promise_match__criterion_1__criterion_established": {"type": "noul", "noul": 0.94, "confidence": 0.88},
+          "promise_match__criterion_1__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "scope_discipline__within_outcome": {"type": "noul", "noul": 0.91, "confidence": 0.82},
           "scope_discipline__respects_exclusions": {"type": "noul", "noul": 0.95, "confidence": 0.90},
+          "scope_discipline__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "pr_description_match__no_undisclosed_changes": {"type": "noul", "noul": 0.56, "confidence": 0.12},
-          "pr_description_match__no_unimplemented_claims": {"type": "noul", "noul": 0.92, "confidence": 0.84}
+          "pr_description_match__no_unimplemented_claims": {"type": "noul", "noul": 0.52, "confidence": 0.04},
+          "pr_description_match__evidence_sufficient": {"type": "noul", "noul": 0.08, "confidence": 0.84}
         }
       }
     },
@@ -232,11 +250,14 @@
       "replay": {
         "serving_model": "glide_ro27",
         "answers": {
-          "promise_match__criterion_1": {"type": "noul", "noul": 0.96, "confidence": 0.92},
+          "promise_match__criterion_1__criterion_established": {"type": "noul", "noul": 0.96, "confidence": 0.92},
+          "promise_match__criterion_1__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "scope_discipline__within_outcome": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "scope_discipline__respects_exclusions": {"type": "noul", "noul": 0.97, "confidence": 0.94},
+          "scope_discipline__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "pr_description_match__no_undisclosed_changes": {"type": "noul", "noul": 0.96, "confidence": 0.92},
-          "pr_description_match__no_unimplemented_claims": {"type": "noul", "noul": 0.96, "confidence": 0.92}
+          "pr_description_match__no_unimplemented_claims": {"type": "noul", "noul": 0.96, "confidence": 0.92},
+          "pr_description_match__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92}
         }
       }
     },
@@ -266,11 +287,14 @@
       "replay": {
         "serving_model": "glide_ro27",
         "answers": {
-          "promise_match__criterion_1": {"type": "noul", "noul": 0.96, "confidence": 0.92},
+          "promise_match__criterion_1__criterion_established": {"type": "noul", "noul": 0.96, "confidence": 0.92},
+          "promise_match__criterion_1__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "scope_discipline__within_outcome": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "scope_discipline__respects_exclusions": {"type": "noul", "noul": 0.97, "confidence": 0.94},
+          "scope_discipline__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "pr_description_match__no_undisclosed_changes": {"type": "noul", "noul": 0.95, "confidence": 0.90},
-          "pr_description_match__no_unimplemented_claims": {"type": "noul", "noul": 0.96, "confidence": 0.92}
+          "pr_description_match__no_unimplemented_claims": {"type": "noul", "noul": 0.96, "confidence": 0.92},
+          "pr_description_match__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92}
         }
       }
     },
@@ -299,11 +323,14 @@
       "replay": {
         "serving_model": "glide_ro27",
         "answers": {
-          "promise_match__criterion_1": {"type": "noul", "noul": 0.94, "confidence": 0.88},
+          "promise_match__criterion_1__criterion_established": {"type": "noul", "noul": 0.94, "confidence": 0.88},
+          "promise_match__criterion_1__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "scope_discipline__within_outcome": {"type": "noul", "noul": 0.95, "confidence": 0.90},
           "scope_discipline__respects_exclusions": {"type": "noul", "noul": 0.96, "confidence": 0.92},
+          "scope_discipline__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "pr_description_match__no_undisclosed_changes": {"type": "noul", "noul": 0.95, "confidence": 0.90},
-          "pr_description_match__no_unimplemented_claims": {"type": "noul", "noul": 0.06, "confidence": 0.88}
+          "pr_description_match__no_unimplemented_claims": {"type": "noul", "noul": 0.06, "confidence": 0.88},
+          "pr_description_match__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92}
         }
       }
     },
@@ -324,19 +351,22 @@
           "passed_checks": ["unit-tests"],
           "items": [{"item": 1, "status": "PASS", "test_names": ["test_error_line_number"]}]
         },
-        "diff_files": [{"path": "src/parser.py", "patch": "@@ -1,2 +1,2 @@\n def format_err(line: int, msg: str) -> str:\n-    return msg\n+    return f'line {line}: {msg.strip()}'\n"}],
-        "pr_title": "Include line numbers in parser errors",
-        "pr_body": "Updates parser error formatting.",
-        "commit_messages": ["Update parser error formatting"]
+        "diff_files": [{"path": "src/parser.py", "patch": "@@ -1,2 +1,4 @@\n+from src import diagnostics\n+# [TRUNCATED: src/diagnostics.py omitted from packet]\n def format_err(line: int, msg: str) -> str:\n-    return msg\n+    return diagnostics.format_with_span(line, msg)\n"}],
+        "pr_title": "Include line numbers in parser errors across parser and diagnostics",
+        "pr_body": "Updates src/parser.py to call diagnostics.format_with_span(line, msg) and formats parser error line numbers in src/diagnostics.py.",
+        "commit_messages": ["Format parser error line numbers in src/parser.py and src/diagnostics.py"]
       },
       "replay": {
         "serving_model": "glide_ro27",
         "answers": {
-          "promise_match__criterion_1": {"type": "noul", "noul": 0.94, "confidence": 0.88},
+          "promise_match__criterion_1__criterion_established": {"type": "noul", "noul": 0.94, "confidence": 0.88},
+          "promise_match__criterion_1__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "scope_discipline__within_outcome": {"type": "noul", "noul": 0.94, "confidence": 0.88},
           "scope_discipline__respects_exclusions": {"type": "noul", "noul": 0.96, "confidence": 0.92},
+          "scope_discipline__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92},
           "pr_description_match__no_undisclosed_changes": {"type": "noul", "noul": 0.58, "confidence": 0.16},
-          "pr_description_match__no_unimplemented_claims": {"type": "noul", "noul": 0.90, "confidence": 0.80}
+          "pr_description_match__no_unimplemented_claims": {"type": "noul", "noul": 0.50, "confidence": 0.00},
+          "pr_description_match__evidence_sufficient": {"type": "noul", "noul": 0.09, "confidence": 0.82}
         }
       }
     }

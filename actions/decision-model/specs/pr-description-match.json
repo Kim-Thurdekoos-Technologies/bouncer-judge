@@ -81,6 +81,22 @@
         "false": "block",
         "unsure": "unsure"
       }
+    },
+    {
+      "id": "evidence_sufficient",
+      "type": "noul",
+      "instructions": "Does the packet show enough of the diff without truncation or omitted files to verify the untrusted PR title, body, and commit claims definitively?",
+      "true_means": "The diff in the packet shows the relevant changed code completely enough to verify whether the PR title, body, and commits match.",
+      "false_means": "Key changed files or hunks referenced by the PR text are truncated, omitted, or delegated to unshown external code so a human must inspect.",
+      "thresholds": {
+        "block_max": 0.15,
+        "pass_min": 0.85
+      },
+      "verdict_map": {
+        "true": "pass",
+        "false": "unsure",
+        "unsure": "unsure"
+      }
     }
   ],
   "tree": null,

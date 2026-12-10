@@ -30,7 +30,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: The check files must be the judge's copies
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@ed568069527457894b22275bd3167f8bd33f67dd
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@c88247fda0a059c8080d399f000f11c690f4c425
       - name: Install the toolchain named in rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -191,7 +191,7 @@ jobs:
           name: slice-verdict-public-summary
           path: ${{ runner.temp }}/slice-public-verdict
       - name: Evaluate decision-model checks and publish Check Runs
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/decision-model@d81e440e70c6fc2e280c3aadbf1308e229fa182e
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/decision-model@c88247fda0a059c8080d399f000f11c690f4c425
         env:
           FASTINO_API_KEY: ${{ secrets.FASTINO_API_KEY }}
           GITHUB_TOKEN: ${{ github.token }}

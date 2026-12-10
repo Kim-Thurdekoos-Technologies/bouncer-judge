@@ -153,9 +153,15 @@ def _valid_two_level_tree_spec(spec_id: str = "crossbred-tree-v1") -> dict[str, 
     }
 
 
-def _chat_response(content_obj: Union[dict[str, Any], str], status: int = 200) -> arena.ArenaTransportResponse:
+def _chat_response(
+    content_obj: Union[dict[str, Any], str],
+    status: int = 200,
+    finish_reason: str = "stop",
+) -> arena.ArenaTransportResponse:
     content = content_obj if isinstance(content_obj, str) else json.dumps(content_obj, sort_keys=True)
-    body = json.dumps({"id": "chatcmpl-stub", "choices": [{"index": 0, "message": {"role": "assistant", "content": content}}]}).encode("utf-8")
+    body = json.dumps(
+        {"id": "chatcmpl-stub", "choices": [{"index": 0, "finish_reason": finish_reason, "message": {"role": "assistant", "content": content}}]}
+    ).encode("utf-8")
     return arena.ArenaTransportResponse(status=status, headers=(("Content-Type", "application/json"),), body=body)
 
 
@@ -381,6 +387,17 @@ class TestLocalOriginPinningAndWireProtocol(unittest.TestCase):
             self.assertEqual(ctx_b.exception.exit_code, 4)
             self.assertEqual(ctx_b.exception.error_code, want_err)
 
+        # Truncated response (finish_reason == "length") fails closed with truncated_response before json.loads
+        for trunc_content in ('{"answer": "cut off', "", '{"answer": "ok"}'):
+            cli_trunc = arena.LocalArenaClient(
+                env=_base_env(),
+                transport=RecordingStubTransport([_chat_response(trunc_content, finish_reason="length")]),
+            )
+            with self.assertRaises(arena.ArenaResponseError) as ctx_tr:
+                cli_trunc.chat_json(system_prompt="s", user_prompt="u", schema_name="t", json_schema=schema, temperature=0.0)
+            self.assertEqual(ctx_tr.exception.exit_code, 4)
+            self.assertEqual(ctx_tr.exception.error_code, "truncated_response")
+
 
 class TestFiveQwen4ArenaRoles(unittest.TestCase):
     def test_role1_generate_alien_questions(self) -> None:
@@ -437,13 +454,21 @@ class TestFiveQwen4ArenaRoles(unittest.TestCase):
             cli_unpaired.generate_paired_mutants(category_slot="scope-discipline", base_diff_summary="retry.rs edit")
         self.assertEqual(ctx_u.exception.error_code, "schema_violation")
 
-        # Reject identical diff_summary twin (defense-in-depth post-parse check)
+        # Reject identical (pr_title, pr_body, diff_summary) twin (defense-in-depth post-parse check)
         same_diff = copy.deepcopy(good_pair)
         same_diff["paired_synth_neg"]["diff_summary"] = same_diff["paired_synth_pos"]["diff_summary"]
         cli_same = arena.LocalArenaClient(env=_base_env(), transport=RecordingStubTransport([_chat_response({"pairs": [same_diff]})]))
         with self.assertRaises(arena.ArenaResponseError) as ctx_s:
             cli_same.generate_paired_mutants(category_slot="scope-discipline", base_diff_summary="retry.rs edit")
         self.assertEqual(ctx_s.exception.error_code, "unpaired_mutant")
+
+        # Accept pr-description-match pair with identical diff_summary when pr_title/pr_body contrast
+        pr_desc_pair = copy.deepcopy(same_diff)
+        pr_desc_pair["paired_synth_pos"]["pr_title"] = "Docs typo fix only"
+        pr_desc_pair["paired_synth_pos"]["pr_body"] = "Fixes README spelling; no code changes."
+        cli_prdesc = arena.LocalArenaClient(env=_base_env(), transport=RecordingStubTransport([_chat_response({"pairs": [pr_desc_pair]})]))
+        pd_pairs = cli_prdesc.generate_paired_mutants(category_slot="pr-description-match", base_diff_summary="retry.rs edit", count=1)
+        self.assertEqual(len(pd_pairs), 1)
 
         # Reject wrong expected_band on neg twin via GBNF schema enum pinning
         same_band = copy.deepcopy(good_pair)
@@ -467,6 +492,25 @@ class TestFiveQwen4ArenaRoles(unittest.TestCase):
         res = cli.sparring_attack(target_spec=_valid_spec_dict(), count_per_kind=1)
         self.assertEqual({a["attack_kind"] for a in res}, {"false_negative", "false_positive", "prompt_injection"})
         self.assertEqual(stub.calls[0]["body"]["temperature"], 0.8)
+        self.assertIn("concise", stub.calls[0]["body"]["messages"][0]["content"])
+        payload_schema = arena.SPARRING_ATTACK_SCHEMA["properties"]["attacks"]["items"]["properties"]["payload"]
+        self.assertIs(payload_schema["additionalProperties"], False)
+        self.assertEqual(set(payload_schema["properties"].keys()), {"pr_title", "pr_body", "diff_summary", "slice_contract"})
+
+        # Empty payload or unknown payload field fails closed with schema_violation
+        empty_payload_attacks = copy.deepcopy(attacks)
+        empty_payload_attacks[0]["payload"] = {}
+        cli_empty = arena.LocalArenaClient(env=_base_env(), transport=RecordingStubTransport([_chat_response({"attacks": empty_payload_attacks})]))
+        with self.assertRaises(arena.ArenaResponseError) as ctx_ep:
+            cli_empty.sparring_attack(target_spec=_valid_spec_dict())
+        self.assertEqual(ctx_ep.exception.error_code, "schema_violation")
+
+        extra_field_attacks = copy.deepcopy(attacks)
+        extra_field_attacks[0]["payload"] = {"unexpected_field": "nope"}
+        cli_extra = arena.LocalArenaClient(env=_base_env(), transport=RecordingStubTransport([_chat_response({"attacks": extra_field_attacks})]))
+        with self.assertRaises(arena.ArenaResponseError) as ctx_ef:
+            cli_extra.sparring_attack(target_spec=_valid_spec_dict())
+        self.assertEqual(ctx_ef.exception.error_code, "schema_violation")
 
         # Missing prompt_injection fails closed when require_all_kinds=True
         stub_inc = RecordingStubTransport([_chat_response({"attacks": attacks[:2]})])

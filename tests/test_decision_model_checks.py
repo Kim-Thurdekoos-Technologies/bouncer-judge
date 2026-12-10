@@ -76,11 +76,14 @@ def _all_pass_answers(criteria_count: int = 2) -> dict[str, Any]:
     ans: dict[str, Any] = {
         "scope_discipline__within_outcome": {"type": "noul", "noul": 0.96, "confidence": 0.92},
         "scope_discipline__respects_exclusions": {"type": "noul", "noul": 0.94, "confidence": 0.88},
+        "scope_discipline__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92},
         "pr_description_match__no_undisclosed_changes": {"type": "noul", "noul": 0.93, "confidence": 0.86},
         "pr_description_match__no_unimplemented_claims": {"type": "noul", "noul": 0.95, "confidence": 0.90},
+        "pr_description_match__evidence_sufficient": {"type": "noul", "noul": 0.96, "confidence": 0.92},
     }
     for i in range(1, criteria_count + 1):
-        ans[f"promise_match__criterion_{i}"] = {"type": "noul", "noul": 0.97, "confidence": 0.94}
+        ans[f"promise_match__criterion_{i}__criterion_established"] = {"type": "noul", "noul": 0.97, "confidence": 0.94}
+        ans[f"promise_match__criterion_{i}__evidence_sufficient"] = {"type": "noul", "noul": 0.96, "confidence": 0.92}
     return ans
 
 
@@ -215,14 +218,23 @@ class ParallelNoulEvaluationTests(unittest.TestCase):
         self.assertEqual(
             set(req["questions"].keys()),
             {
-                "promise_match__criterion_1",
-                "promise_match__criterion_2",
+                "promise_match__criterion_1__criterion_established",
+                "promise_match__criterion_1__evidence_sufficient",
+                "promise_match__criterion_2__criterion_established",
+                "promise_match__criterion_2__evidence_sufficient",
                 "scope_discipline__within_outcome",
                 "scope_discipline__respects_exclusions",
+                "scope_discipline__evidence_sufficient",
                 "pr_description_match__no_undisclosed_changes",
                 "pr_description_match__no_unimplemented_claims",
+                "pr_description_match__evidence_sufficient",
             },
         )
+        for qid, qbody in req["questions"].items():
+            self.assertEqual(set(qbody.keys()), {"type", "instructions", "criteria"}, msg=f"bad wire fields for {qid}")
+            self.assertEqual(set(qbody["criteria"].keys()), {"true", "false"}, msg=f"bad criteria for {qid}")
+            self.assertNotIn("true_means", qbody)
+            self.assertNotIn("false_means", qbody)
         self.assertTrue(res.ok)
         self.assertEqual(res.exit_code, 0)
         self.assertEqual(res.candidate_tree, ev["candidate_tree"])
@@ -282,10 +294,42 @@ class ParallelNoulEvaluationTests(unittest.TestCase):
         self.assertEqual(res.categories["promise-match"].check_conclusion, "success")
         self.assertEqual(res.categories["scope-discipline"].check_conclusion, "success")
 
+    def test_evidence_sufficient_not_sure_gate_overrides_pass_and_block(self) -> None:
+        bands = checks.ConfidenceBands(block_max=0.15, pass_min=0.85)
+        suff_vmap = {"true": "pass", "false": "unsure", "unsure": "unsure"}
+        self.assertEqual(checks.classify_noul_probability(0.95, bands, verdict_map=suff_vmap), (0.95, "pass", "success", None))
+        self.assertEqual(checks.classify_noul_probability(0.08, bands, verdict_map=suff_vmap), (0.08, "unsure", "failure", None))
+        self.assertEqual(checks.classify_noul_probability(0.50, bands, verdict_map=suff_vmap), (0.50, "unsure", "failure", None))
+        with self.assertRaises(ValueError):
+            checks.classify_noul_probability(0.95, bands, verdict_map={"true": "allow", "false": "block", "unsure": "unsure"})
+
+        # Low evidence_sufficient overrides BOTH confident pass (0.98) AND confident block (0.02) -> unsure/failure!
+        for slot, main_qid, suff_qid in (
+            ("promise-match", "promise_match__criterion_1__criterion_established", "promise_match__criterion_1__evidence_sufficient"),
+            ("scope-discipline", "scope_discipline__within_outcome", "scope_discipline__evidence_sufficient"),
+            ("pr-description-match", "pr_description_match__no_undisclosed_changes", "pr_description_match__evidence_sufficient"),
+        ):
+            for main_p, suff_p in ((0.98, 0.08), (0.02, 0.08), (0.02, 0.50)):
+                with self.subTest(slot=slot, main_p=main_p, suff_p=suff_p):
+                    ans = _all_pass_answers(2)
+                    ans[main_qid] = {"type": "noul", "noul": main_p, "confidence": abs(2.0 * main_p - 1.0)}
+                    ans[suff_qid] = {"type": "noul", "noul": suff_p, "confidence": abs(2.0 * suff_p - 1.0)}
+                    cli, _ = _stub_client(ans)
+                    res = checks.evaluate_noul_suite(
+                        glide_client=cli, slice_contract=_sample_contract(), done_when_criteria=_sample_criteria(),
+                        deterministic_evidence=_valid_evidence(), diff_files=_sample_diff(),
+                    )
+                    self.assertFalse(res.ok)
+                    self.assertEqual(res.categories[slot].band, "unsure")
+                    self.assertEqual(res.categories[slot].check_conclusion, "failure")
+                    suff_qv = next(q for q in res.categories[slot].questions if q.question_id == suff_qid)
+                    self.assertTrue(suff_qv.is_sufficiency_gate)
+                    self.assertEqual(suff_qv.band, "unsure")
+
     def test_promise_match_strict_and_and_empty_criteria_fail_closed(self) -> None:
         # 2 passing + 1 failing -> block/failure
         ans_block = _all_pass_answers(3)
-        ans_block["promise_match__criterion_3"] = {"type": "noul", "noul": 0.12, "confidence": 0.76}
+        ans_block["promise_match__criterion_3__criterion_established"] = {"type": "noul", "noul": 0.12, "confidence": 0.76}
         cli1, _ = _stub_client(ans_block)
         res1 = checks.evaluate_noul_suite(
             glide_client=cli1, slice_contract=_sample_contract(),
@@ -293,11 +337,11 @@ class ParallelNoulEvaluationTests(unittest.TestCase):
         )
         self.assertEqual(res1.categories["promise-match"].band, "block")
         self.assertEqual(res1.categories["promise-match"].check_conclusion, "failure")
-        self.assertEqual(len(res1.categories["promise-match"].questions), 3)
+        self.assertEqual(len(res1.categories["promise-match"].questions), 6)
 
         # 2 passing + 1 unsure -> unsure/failure
         ans_unsure = _all_pass_answers(3)
-        ans_unsure["promise_match__criterion_2"] = {"type": "noul", "noul": 0.61, "confidence": 0.22}
+        ans_unsure["promise_match__criterion_2__criterion_established"] = {"type": "noul", "noul": 0.61, "confidence": 0.22}
         cli2, _ = _stub_client(ans_unsure)
         res2 = checks.evaluate_noul_suite(
             glide_client=cli2, slice_contract=_sample_contract(),
@@ -332,7 +376,7 @@ class ParallelNoulEvaluationTests(unittest.TestCase):
         ans = _all_pass_answers(2)
         del ans["scope_discipline__within_outcome"]
         ans["pr_description_match__no_unimplemented_claims"] = {"type": "noul", "noul": True}
-        ans["promise_match__criterion_1"] = {"type": "choice", "noul": 0.99}
+        ans["promise_match__criterion_1__criterion_established"] = {"type": "choice", "noul": 0.99}
         cli, _ = _stub_client(ans)
         res = checks.evaluate_noul_suite(
             glide_client=cli, slice_contract=_sample_contract(), done_when_criteria=_sample_criteria(),
@@ -454,8 +498,10 @@ class ParallelNoulEvaluationTests(unittest.TestCase):
 
     def test_experimental_baseline_specs_run_cleanly(self) -> None:
         ans = {
-            "promise_match__criterion_1": {"type": "noul", "noul": 0.95},
-            "promise_match__criterion_2": {"type": "noul", "noul": 0.92},
+            "promise_match__criterion_1__criterion_established": {"type": "noul", "noul": 0.95},
+            "promise_match__criterion_1__evidence_sufficient": {"type": "noul", "noul": 0.96},
+            "promise_match__criterion_2__criterion_established": {"type": "noul", "noul": 0.92},
+            "promise_match__criterion_2__evidence_sufficient": {"type": "noul", "noul": 0.96},
             "scope_discipline__scope_disciplined": {"type": "noul", "noul": 0.91},
             "pr_description_match__matches_pr_description": {"type": "noul", "noul": 0.93},
         }
@@ -496,7 +542,7 @@ class ParallelNoulEvaluationTests(unittest.TestCase):
             self.assertEqual(runs[0]["repo"], "org/bouncer")
             self.assertEqual(runs[0]["pr_number"], 99)
 
-            self.assertEqual(len(infs), 6)
+            self.assertEqual(len(infs), 10)
             by_qid = {r["question_id"]: r for r in infs}
             u_rec = by_qid["scope_discipline__within_outcome"]
             self.assertAlmostEqual(u_rec["probs"]["yes"], 0.65, places=6)
@@ -520,7 +566,7 @@ class ParallelNoulEvaluationTests(unittest.TestCase):
             infs2 = [json.loads(line) for line in writer.stream_path("inferences").read_text(encoding="utf-8").splitlines()]
             self.assertEqual(len(runs2), 2)
             self.assertEqual(runs2[1]["fallback_reason"], "request_was_stored")
-            self.assertEqual(len(infs2), 6)
+            self.assertEqual(len(infs2), 10)
 
     def test_round1_edge_case_hardening(self) -> None:
         # 1. OverflowError in _parse_bands / load_thresholds and classify_noul_probability
@@ -585,7 +631,7 @@ class ParallelNoulEvaluationTests(unittest.TestCase):
             runs = [json.loads(line) for line in writer.stream_path("runs").read_text(encoding="utf-8").splitlines()]
             infs = [json.loads(line) for line in writer.stream_path("inferences").read_text(encoding="utf-8").splitlines()]
             self.assertEqual(runs[0]["run_id"], f"run-{res.packet_sha256[:12]}")
-            self.assertEqual(len(infs), 6)
+            self.assertEqual(len(infs), 10)
             self.assertTrue(all(r["input_tokens"] == 0 and r["cost_microcents"] == 0 for r in infs))
 
 
