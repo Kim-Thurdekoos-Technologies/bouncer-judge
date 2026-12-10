@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  checks: write
   issues: read
   pull-requests: read
 
@@ -23,3 +24,5 @@ jobs:
   # commit named here. See docs/adr/0002-judge-repository.md.
   judge:
     uses: Kim-Thurdekoos-Technologies/bouncer-judge/.github/workflows/judge.yml@__JUDGE_SHA__
+    secrets:
+      FASTINO_API_KEY: ${{ secrets.FASTINO_API_KEY }}

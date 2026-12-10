@@ -62,6 +62,22 @@
         "false": "block",
         "unsure": "unsure"
       }
+    },
+    {
+      "id": "evidence_sufficient",
+      "type": "noul",
+      "instructions": "Does the packet contain enough visible implementation code and verified test details to judge definitively whether this Done when criterion is met without guessing about omitted or external code: {criterion}",
+      "true_means": "The diff and verified test evidence in the packet show the relevant implementation and checks clearly enough to decide pass or block without guessing.",
+      "false_means": "Deciding implementation code, files, or test details are omitted, truncated, or delegated to unshown external functions so a human must inspect.",
+      "thresholds": {
+        "block_max": 0.15,
+        "pass_min": 0.85
+      },
+      "verdict_map": {
+        "true": "pass",
+        "false": "unsure",
+        "unsure": "unsure"
+      }
     }
   ],
   "tree": null,

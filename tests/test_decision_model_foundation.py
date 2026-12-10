@@ -254,7 +254,7 @@ class FastinoClientTests(unittest.TestCase):
 
             cli = client.FastinoClient(env={client.API_KEY_ENV_VAR: _fake_fastino_key()}, transport=transport)
             with self.assertRaises(client.RedirectRefusedError) as ctx:
-                cli.decide(state="ok", questions={"q": {"type": "noul"}})
+                cli.decide(state="ok", questions={"q": {"type": "noul", "instructions": "Check?"}})
             self.assertEqual(ctx.exception.exit_code, 4)
             self.assertEqual(calls, 1)
 
@@ -278,7 +278,7 @@ class FastinoClientTests(unittest.TestCase):
                 sleep_fn=sleeps.append,
             )
             with self.assertRaises(client.ApiTransportError) as ctx:
-                cli.decide(state="ok", questions={"q": {"type": "noul"}})
+                cli.decide(state="ok", questions={"q": {"type": "noul", "instructions": "Check?"}})
             self.assertEqual(ctx.exception.exit_code, 4)
             self.assertEqual(calls, client.MAX_RETRIES + 1)
             self.assertEqual(len(sleeps), client.MAX_RETRIES)
@@ -296,7 +296,7 @@ class FastinoClientTests(unittest.TestCase):
             transport=transport_recover,
             sleep_fn=sleeps2.append,
         )
-        res = cli_ok.decide(state="ok", questions={"q": {"type": "noul"}})
+        res = cli_ok.decide(state="ok", questions={"q": {"type": "noul", "instructions": "Check?"}})
         self.assertEqual(res.attempts, 3)
         self.assertEqual(len(sleeps2), 2)
 
@@ -314,7 +314,7 @@ class FastinoClientTests(unittest.TestCase):
             sleep_fn=sleeps500.append,
         )
         with self.assertRaises(client.ApiTransportError) as ctx500:
-            cli_500.decide(state="ok", questions={"q": {"type": "noul"}})
+            cli_500.decide(state="ok", questions={"q": {"type": "noul", "instructions": "Check?"}})
         self.assertEqual(ctx500.exception.exit_code, 4)
         self.assertEqual(calls500, 1)
         self.assertEqual(sleeps500, [])
@@ -330,7 +330,7 @@ class FastinoClientTests(unittest.TestCase):
         cli = client.FastinoClient(env={client.API_KEY_ENV_VAR: _fake_fastino_key()}, transport=transport)
         leaked = "gh" + "p_" + "Z" * 36
         with self.assertRaises(privacy.PrivacyBlockError) as ctx:
-            cli.decide(state=f"diff + {leaked}", questions={"q": {"type": "noul"}})
+            cli.decide(state=f"diff + {leaked}", questions={"q": {"type": "noul", "instructions": "Check?"}})
         self.assertEqual(ctx.exception.exit_code, 3)
         self.assertNotIn(leaked, str(ctx.exception))
 
@@ -363,7 +363,16 @@ class FastinoClientTests(unittest.TestCase):
                     transport=lambda *_a, h=headers: client.TransportResponse(200, h, body),
                 )
                 with self.assertRaises(client.RetentionHardStopError) as ctx:
-                    cli.decide(state="ok", questions={"q": {"type": "choice"}})
+                    cli.decide(
+                        state="ok",
+                        questions={
+                            "q": {
+                                "type": "choice",
+                                "instructions": "Pick one option.",
+                                "criteria": {"opt_a": "Option A", "opt_b": "Option B"},
+                            }
+                        },
+                    )
                 self.assertEqual(ctx.exception.exit_code, 5)
                 self.assertIn("RETENTION UNCONFIRMED — HARD STOP", str(ctx.exception))
                 self.assertNotIn(secret_answer, str(ctx.exception))
@@ -381,7 +390,7 @@ class FastinoClientTests(unittest.TestCase):
             metadata_logger=logs.append,
         )
         with self.assertRaises(client.ApiTransportError):
-            cli_net.decide(state="DIFF_NEVER_LOGGED", questions={"q": {"type": "noul"}})
+            cli_net.decide(state="DIFF_NEVER_LOGGED", questions={"q": {"type": "noul", "instructions": "Check?"}})
         self.assertEqual(len(logs), 1)
         self.assertEqual(logs[0]["error_code"], "transport_error")
         self.assertNotIn("DIFF_NEVER_LOGGED", json.dumps(logs[0]))
@@ -393,7 +402,7 @@ class FastinoClientTests(unittest.TestCase):
             metadata_logger=logs.append,
         )
         with self.assertRaises(client.ApiTransportError) as ctx:
-            cli_bad_json.decide(state="DIFF_NEVER_LOGGED", questions={"q": {"type": "noul"}})
+            cli_bad_json.decide(state="DIFF_NEVER_LOGGED", questions={"q": {"type": "noul", "instructions": "Check?"}})
         self.assertEqual(ctx.exception.error_code, "invalid_json")
         self.assertEqual(len(logs), 1)
         self.assertEqual(logs[0]["error_code"], "invalid_json")
@@ -405,14 +414,92 @@ class FastinoClientTests(unittest.TestCase):
         )
         cli = client.FastinoClient(env={client.API_KEY_ENV_VAR: _fake_fastino_key()}, transport=transport)
         with self.assertRaises(client.ModelDriftError) as ctx:
-            cli.decide(state="ok", questions={"q": {"type": "noul"}})
+            cli.decide(state="ok", questions={"q": {"type": "noul", "instructions": "Check?"}})
         self.assertEqual(ctx.exception.serving_model, "glide_v2")
         self.assertEqual(ctx.exception.expected_model, client.PINNED_SERVING_MODEL)
         self.assertIs(ctx.exception.metadata["serving_model_ok"], False)
 
-        res = cli.decide(state="ok", questions={"q": {"type": "noul"}}, require_pinned_model=False)
+        res = cli.decide(state="ok", questions={"q": {"type": "noul", "instructions": "Check?"}}, require_pinned_model=False)
         self.assertFalse(res.serving_model_ok)
         self.assertEqual(res.serving_model, "glide_v2")
+
+    def test_wire_question_schema_validation_and_choice_option_order_preservation(self) -> None:
+        raw_bodies: list[bytes] = []
+
+        def transport(_url: str, body: bytes, _headers: Mapping[str, str], _timeout: float) -> client.TransportResponse:
+            raw_bodies.append(body)
+            return client.TransportResponse(200, {"X-Fastino-Data-Retention": "not-stored"}, _ok_body())
+
+        cli = client.FastinoClient(env={client.API_KEY_ENV_VAR: _fake_fastino_key("wire_01")}, transport=transport)
+
+        # Valid noul (with/without criteria), choice (preserving non-alphabetical order), and score.
+        choice_criteria = {
+            "uncertain": "Context is insufficient",
+            "unreachable_code": "Code cannot execute",
+            "equivalent_mutant": "Behavior is unchanged",
+            "real_test_gap": "Behavior changes and tests miss it",
+        }
+        cli.decide(
+            state="ok",
+            questions={
+                "n_plain": {"type": "noul", "instructions": "Plain noul check?"},
+                "n_crit": {"type": "noul", "instructions": "Criteria noul check?", "criteria": {"true": "yes", "false": "no"}},
+                "n_partial": {"type": "noul", "instructions": "True only?", "criteria": {"true": "yes"}},
+                "c_q": {"type": "choice", "instructions": "Classify mutant.", "criteria": choice_criteria},
+                "s_q": {"type": "score", "instructions": "Rate risk.", "criteria": ["low", "med", "high"]},
+            },
+        )
+        self.assertEqual(len(raw_bodies), 1)
+        wire_text = raw_bodies[0].decode("utf-8")
+        # Verify exact non-alphabetical option insertion order is preserved verbatim in raw JSON wire bytes.
+        idx_unc = wire_text.index('"uncertain":')
+        idx_unr = wire_text.index('"unreachable_code":')
+        idx_eq = wire_text.index('"equivalent_mutant":')
+        idx_gap = wire_text.index('"real_test_gap":')
+        self.assertTrue(idx_unc < idx_unr < idx_eq < idx_gap, f"choice criteria order was sorted on wire: {wire_text}")
+        parsed = json.loads(wire_text)
+        self.assertEqual(list(parsed["questions"]["c_q"]["criteria"].keys()), list(choice_criteria.keys()))
+        self.assertEqual(parsed["questions"]["s_q"]["criteria"], ["low", "med", "high"])
+
+        # Reject invalid wire questions offline before transport (exit 2, error_code="invalid_questions").
+        raw_bodies.clear()
+        bad_questions_cases: list[tuple[str, Mapping[str, Any]]] = [
+            ("empty_qid", {"   ": {"type": "noul", "instructions": "Ok?"}}),
+            ("non_mapping_q", {"q": "not-a-dict"}),  # type: ignore[dict-item]
+            ("noul_true_means", {"q": {"type": "noul", "instructions": "Ok?", "true_means": "yes", "false_means": "no"}}),
+            ("choice_options_key", {"q": {"type": "choice", "instructions": "Pick", "options": ["a", "b"]}}),
+            ("score_levels_key", {"q": {"type": "score", "instructions": "Rate", "levels": ["low", "high"]}}),
+            ("bad_type", {"q": {"type": "boolean", "instructions": "Ok?"}}),
+            ("missing_instructions", {"q": {"type": "noul"}}),
+            ("blank_instructions", {"q": {"type": "noul", "instructions": "   "}}),
+            ("noul_criteria_none", {"q": {"type": "noul", "instructions": "Ok?", "criteria": None}}),
+            ("noul_criteria_empty", {"q": {"type": "noul", "instructions": "Ok?", "criteria": {}}}),
+            ("noul_criteria_bad_key", {"q": {"type": "noul", "instructions": "Ok?", "criteria": {"maybe": "x"}}}),
+            ("noul_criteria_blank_val", {"q": {"type": "noul", "instructions": "Ok?", "criteria": {"true": "  "}}}),
+            ("choice_missing_criteria", {"q": {"type": "choice", "instructions": "Pick"}}),
+            ("choice_single_option", {"q": {"type": "choice", "instructions": "Pick", "criteria": {"only": "one"}}}),
+            ("choice_too_many", {"q": {"type": "choice", "instructions": "Pick", "criteria": {f"k{i}": f"v{i}" for i in range(256)}}}),
+            ("choice_blank_val", {"q": {"type": "choice", "instructions": "Pick", "criteria": {"a": "ok", "b": ""}}}),
+            ("score_missing_criteria", {"q": {"type": "score", "instructions": "Rate"}}),
+            ("score_str_criteria", {"q": {"type": "score", "instructions": "Rate", "criteria": "low_high"}}),
+            ("score_single_level", {"q": {"type": "score", "instructions": "Rate", "criteria": ["only"]}}),
+            ("score_too_many", {"q": {"type": "score", "instructions": "Rate", "criteria": [f"l{i}" for i in range(256)]}}),
+            ("score_blank_level", {"q": {"type": "score", "instructions": "Rate", "criteria": ["low", "  "]}}),
+        ]
+        for label, bad_qs in bad_questions_cases:
+            with self.subTest(bad_wire_question=label):
+                with self.assertRaises(client.BadRequestError) as ctx_bad:
+                    cli.decide(state="ok", questions=bad_qs)
+                self.assertEqual(ctx_bad.exception.exit_code, 2)
+                self.assertEqual(ctx_bad.exception.error_code, "invalid_questions")
+        self.assertEqual(len(raw_bodies), 0)
+
+        # Missing API key still raises WirePolicyError (exit 3) before question schema validation.
+        no_key_cli = client.FastinoClient(env={}, transport=transport)
+        with self.assertRaises(client.WirePolicyError) as ctx_key:
+            no_key_cli.decide(state="ok", questions={"q": {"type": "noul", "true_means": "legacy"}})
+        self.assertEqual(ctx_key.exception.exit_code, 3)
+        self.assertEqual(ctx_key.exception.error_code, "missing_api_key")
 
 
 class PacketPrunerTests(unittest.TestCase):

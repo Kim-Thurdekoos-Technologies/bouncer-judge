@@ -24,6 +24,8 @@ DEFAULT_SPECS_DIR = Path(__file__).resolve().parent / "specs"
 CHECK_NAME_PREFIX = "decision-model / "
 RETENTION_HARD_STOP_DIAGNOSTIC = "RETENTION UNCONFIRMED — HARD STOP"
 MICROCENTS_PER_INPUT_TOKEN = 4  # $0.04 / 1M input tokens = 4 microcents / token
+DEFAULT_NOUL_VERDICT_MAP: dict[str, str] = {"true": "pass", "false": "block", "unsure": "unsure"}
+_ALLOWED_VERDICT_BANDS = frozenset({"pass", "block", "unsure"})
 _CTRL_WS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 PathLike = Union[str, Path]
@@ -81,12 +83,15 @@ class QuestionVerdict:
     criterion_text: str | None = None
     error_code: str | None = None
     diagnostic: str = ""
+    is_sufficiency_gate: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out = asdict(self)
         for opt in ("criterion_index", "criterion_text"):
             if out.get(opt) is None:
                 out.pop(opt, None)
+        if not out.get("is_sufficiency_gate"):
+            out.pop("is_sufficiency_gate", None)
         return out
 
 
@@ -222,8 +227,29 @@ def compose_shared_policy(specs: Mapping[str, spec_mod.QuestionSpec]) -> str:
     return combined
 
 
-def classify_noul_probability(raw_value: Any, thresholds: ConfidenceBands) -> tuple[float | None, str, str, str | None]:
-    """Map a noul probability via 3-band confidence rules (never rounding at 0.50)."""
+def _resolve_noul_verdict_map(verdict_map: Mapping[str, Any] | None) -> dict[str, str]:
+    if verdict_map is None:
+        return dict(DEFAULT_NOUL_VERDICT_MAP)
+    if not isinstance(verdict_map, Mapping):
+        raise ValueError("verdict_map must be a mapping")
+    resolved = {
+        "true": verdict_map.get("true", DEFAULT_NOUL_VERDICT_MAP["true"]),
+        "false": verdict_map.get("false", DEFAULT_NOUL_VERDICT_MAP["false"]),
+        "unsure": verdict_map.get("unsure", DEFAULT_NOUL_VERDICT_MAP["unsure"]),
+    }
+    for k, val in resolved.items():
+        if not isinstance(val, str) or val not in _ALLOWED_VERDICT_BANDS:
+            raise ValueError(f"verdict_map[{k!r}]={val!r} must be in {sorted(_ALLOWED_VERDICT_BANDS)}")
+    return resolved
+
+
+def classify_noul_probability(
+    raw_value: Any,
+    thresholds: ConfidenceBands,
+    verdict_map: Mapping[str, str] | None = None,
+) -> tuple[float | None, str, str, str | None]:
+    """Map a noul probability via 3-band confidence rules and verdict_map (never rounding at 0.50)."""
+    vmap = _resolve_noul_verdict_map(verdict_map)
     if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
         return None, "unsure", "failure", "malformed_probability"
     try:
@@ -233,16 +259,20 @@ def classify_noul_probability(raw_value: Any, thresholds: ConfidenceBands) -> tu
     if not math.isfinite(prob) or prob < 0.0 or prob > 1.0:
         return None, "unsure", "failure", "malformed_probability"
     if prob >= thresholds.pass_min:
-        return prob, "pass", "success", None
+        band = vmap["true"]
+        return prob, band, ("success" if band == "pass" else "failure"), None
     if prob <= thresholds.block_max:
-        return prob, "block", "failure", None
-    return prob, "unsure", "failure", None
+        band = vmap["false"]
+        return prob, band, ("success" if band == "pass" else "failure"), None
+    return prob, vmap["unsure"], "failure", None
 
 
 def aggregate_strict_and(verdicts: Sequence[QuestionVerdict]) -> tuple[str, str]:
     """Deterministic strict-AND aggregation across atomic noul verdicts."""
     if not verdicts:
         return "block", "failure"
+    if any(v.is_sufficiency_gate and v.band != "pass" for v in verdicts):
+        return "unsure", "failure"
     if all(v.band == "pass" and v.check_conclusion == "success" for v in verdicts):
         return "pass", "success"
     return ("block", "failure") if any(v.band == "block" for v in verdicts) else ("unsure", "failure")
@@ -263,19 +293,37 @@ def _build_parallel_questions(
 
     wire, meta = {}, []
     pm_qs = specs["promise-match"].questions
+    pm_policy_vmap = specs["promise-match"].policy.get("verdict_map")
     for idx, criterion in enumerate(clean_criteria, start=1):
         for q in pm_qs:
             qid = f"promise_match__criterion_{idx}" if len(pm_qs) == 1 else f"promise_match__criterion_{idx}__{q['id']}"
             tmpl = str(q["instructions"])
             instr = tmpl.replace("{criterion}", criterion) if "{criterion}" in tmpl else f"{tmpl} Criterion: {criterion}"
-            wire[qid] = {"type": "noul", "instructions": instr, "true_means": str(q["true_means"]), "false_means": str(q["false_means"])}
-            meta.append({"question_id": qid, "spec_question_id": str(q["id"]), "category": "promise-match", "criterion_index": idx, "criterion_text": criterion})
+            vmap = _resolve_noul_verdict_map(q.get("verdict_map") or pm_policy_vmap)
+            wire[qid] = {
+                "type": "noul",
+                "instructions": instr,
+                "criteria": {"true": str(q["true_means"]), "false": str(q["false_means"])},
+            }
+            meta.append({
+                "question_id": qid, "spec_question_id": str(q["id"]), "category": "promise-match",
+                "criterion_index": idx, "criterion_text": criterion, "verdict_map": vmap,
+            })
     for slot in ("scope-discipline", "pr-description-match"):
         prefix = slot.replace("-", "_")
+        slot_policy_vmap = specs[slot].policy.get("verdict_map")
         for q in specs[slot].questions:
             qid = f"{prefix}__{q['id']}"
-            wire[qid] = {"type": "noul", "instructions": str(q["instructions"]), "true_means": str(q["true_means"]), "false_means": str(q["false_means"])}
-            meta.append({"question_id": qid, "spec_question_id": str(q["id"]), "category": slot, "criterion_index": None, "criterion_text": None})
+            vmap = _resolve_noul_verdict_map(q.get("verdict_map") or slot_policy_vmap)
+            wire[qid] = {
+                "type": "noul",
+                "instructions": str(q["instructions"]),
+                "criteria": {"true": str(q["true_means"]), "false": str(q["false_means"])},
+            }
+            meta.append({
+                "question_id": qid, "spec_question_id": str(q["id"]), "category": slot,
+                "criterion_index": None, "criterion_text": None, "verdict_map": vmap,
+            })
     return wire, meta, not clean_criteria
 
 
@@ -399,10 +447,18 @@ def evaluate_noul_suite(
     for entry in q_meta:
         qid, slot = str(entry["question_id"]), str(entry["category"])
         bands, ans = thresholds.for_category(slot), resp.answers.get(qid)
+        vmap = entry["verdict_map"]
+        is_suff = vmap.get("false") == "unsure"
         raw_prob: Any = ans.get("noul") if (isinstance(ans, Mapping) and ans.get("type") in (None, "noul")) else None
-        prob, band, conclusion, err_code = classify_noul_probability(raw_prob, bands)
+        prob, band, conclusion, err_code = classify_noul_probability(raw_prob, bands, verdict_map=vmap)
         diag = f"malformed or missing noul probability for {qid}" if err_code else ""
-        per_category[slot].append(QuestionVerdict(qid, str(entry["spec_question_id"]), slot, prob, band, conclusion, bands, entry["criterion_index"], entry["criterion_text"], err_code, diag))
+        per_category[slot].append(
+            QuestionVerdict(
+                qid, str(entry["spec_question_id"]), slot, prob, band, conclusion, bands,
+                entry["criterion_index"], entry["criterion_text"], err_code, diag,
+                is_sufficiency_gate=is_suff,
+            )
+        )
 
     cat_verdicts: dict[str, CategoryVerdict] = {}
     for slot in CATEGORY_SLOTS:

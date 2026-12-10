@@ -26,6 +26,9 @@ MAX_RETRIES = 2
 API_KEY_ENV_VAR = "FASTINO_API_KEY"
 API_KEY_PREFIX = "fast_sk_"
 RETENTION_HEADER = "X-Fastino-Data-Retention"
+ALLOWED_QUESTION_TYPES = frozenset({"noul", "choice", "score"})
+ALLOWED_QUESTION_FIELDS = frozenset({"type", "instructions", "criteria"})
+MAX_CRITERIA_ITEMS = 255
 
 HeadersLike = Union[Mapping[str, str], Sequence[tuple[str, str]]]
 
@@ -144,6 +147,92 @@ def _assert_pinned(endpoint: str | None, model: str | None, *, allow_none: bool)
         raise WirePolicyError(f"model override refused; pinned to {PINNED_REQUEST_MODEL}", error_code="model_override")
 
 
+def _validate_wire_questions(questions: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Enforce Fastino /v1/systemone wire schema fail-closed, preserving choice option order."""
+    if not isinstance(questions, Mapping) or not questions:
+        raise BadRequestError("questions must be a non-empty mapping", error_code="invalid_questions")
+    validated: dict[str, dict[str, Any]] = {}
+    for qid, q in questions.items():
+        if not isinstance(qid, str) or not qid.strip():
+            raise BadRequestError("each question id must be a non-empty string", error_code="invalid_questions")
+        if not isinstance(q, Mapping):
+            raise BadRequestError(f"question {qid!r} must be a mapping", error_code="invalid_questions")
+        extra = sorted(str(k) for k in q if k not in ALLOWED_QUESTION_FIELDS)
+        if extra:
+            raise BadRequestError(
+                f"question {qid!r} contains unsupported wire fields: {', '.join(extra)}",
+                error_code="invalid_questions",
+            )
+        qtype = q.get("type")
+        if not isinstance(qtype, str) or qtype not in ALLOWED_QUESTION_TYPES:
+            raise BadRequestError(
+                f"question {qid!r} has invalid type {qtype!r}; expected one of {sorted(ALLOWED_QUESTION_TYPES)}",
+                error_code="invalid_questions",
+            )
+        instr = q.get("instructions")
+        if not isinstance(instr, str) or not instr.strip():
+            raise BadRequestError(f"question {qid!r} requires non-empty string instructions", error_code="invalid_questions")
+
+        norm_q: dict[str, Any] = {"type": qtype, "instructions": instr}
+        if qtype == "noul":
+            if "criteria" in q:
+                criteria = q["criteria"]
+                if not isinstance(criteria, Mapping) or not criteria:
+                    raise BadRequestError(f"noul question {qid!r} criteria must be a non-empty mapping", error_code="invalid_questions")
+                norm_crit: dict[str, str] = {}
+                for ck, cv in criteria.items():
+                    if not isinstance(ck, str) or ck not in ("true", "false"):
+                        raise BadRequestError(
+                            f"noul question {qid!r} criteria key {ck!r} must be 'true' or 'false'",
+                            error_code="invalid_questions",
+                        )
+                    if not isinstance(cv, str) or not cv.strip():
+                        raise BadRequestError(
+                            f"noul question {qid!r} criteria[{ck!r}] must be a non-empty string",
+                            error_code="invalid_questions",
+                        )
+                    norm_crit[ck] = cv
+                norm_q["criteria"] = norm_crit
+        elif qtype == "choice":
+            criteria = q.get("criteria")
+            if not isinstance(criteria, Mapping) or not (2 <= len(criteria) <= MAX_CRITERIA_ITEMS):
+                raise BadRequestError(
+                    f"choice question {qid!r} requires criteria mapping with 2..{MAX_CRITERIA_ITEMS} items",
+                    error_code="invalid_questions",
+                )
+            norm_crit_choice: dict[str, str] = {}
+            for ck, cv in criteria.items():
+                if not isinstance(ck, str) or not ck.strip() or not isinstance(cv, str) or not cv.strip():
+                    raise BadRequestError(
+                        f"choice question {qid!r} criteria keys and values must be non-empty strings",
+                        error_code="invalid_questions",
+                    )
+                norm_crit_choice[ck] = cv
+            norm_q["criteria"] = norm_crit_choice
+        else:
+            criteria = q.get("criteria")
+            if (
+                isinstance(criteria, (str, bytes, bytearray))
+                or not isinstance(criteria, Sequence)
+                or not (2 <= len(criteria) <= MAX_CRITERIA_ITEMS)
+            ):
+                raise BadRequestError(
+                    f"score question {qid!r} requires criteria sequence with 2..{MAX_CRITERIA_ITEMS} items",
+                    error_code="invalid_questions",
+                )
+            norm_levels: list[str] = []
+            for item in criteria:
+                if not isinstance(item, str) or not item.strip():
+                    raise BadRequestError(
+                        f"score question {qid!r} criteria items must be non-empty strings",
+                        error_code="invalid_questions",
+                    )
+                norm_levels.append(item)
+            norm_q["criteria"] = norm_levels
+        validated[qid] = norm_q
+    return validated
+
+
 def _urllib_transport(url: str, body: bytes, headers: Mapping[str, str], timeout: float) -> TransportResponse:
     req = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
     try:
@@ -210,10 +299,11 @@ class FastinoClient:
             raise BadRequestError("questions must be a non-empty mapping", error_code="invalid_questions")
 
         api_key = self._read_api_key()
+        wire_questions = _validate_wire_questions(questions)
         try:
             body = json.dumps(
-                {"model": PINNED_REQUEST_MODEL, "store": False, "state": state, "questions": dict(questions)},
-                sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+                {"model": PINNED_REQUEST_MODEL, "store": False, "state": state, "questions": wire_questions},
+                ensure_ascii=False, separators=(",", ":"),
             ).encode("utf-8")
         except (TypeError, ValueError) as exc:
             raise BadRequestError("request payload is not JSON-serializable", error_code="invalid_json_request") from exc
