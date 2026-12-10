@@ -9,6 +9,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -877,6 +879,233 @@ class CalibrationMathAndHarnessTests(unittest.TestCase):
                     (bad_dir / "score.json").write_text(json.dumps(bad_sc), encoding="utf-8")
                     with self.assertRaises(calibration.ControlLoadError):
                         calibration.load_control_bank(bad_dir)
+
+    def test_parallel_workers_deterministic_order_telemetry_and_concurrent_exit5_abort(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            t1, t4 = base / "tel-w1", base / "tel-w4"
+            rep1 = calibration.evaluate_calibration(
+                mode="offline",
+                controls_dir=REPO_ROOT / "evals" / "controls",
+                telemetry=telemetry.TelemetryWriter(t1),
+                workers=1,
+            )
+            rep4 = calibration.evaluate_calibration(
+                mode="offline",
+                controls_dir=REPO_ROOT / "evals" / "controls",
+                telemetry=telemetry.TelemetryWriter(t4),
+                workers=4,
+            )
+            self.assertTrue(rep1.passed and rep4.passed)
+            self.assertEqual([c.case_id for c in rep4.case_results], [c.case_id for c in rep1.case_results])
+            self.assertEqual(rep4.case_results, rep1.case_results)
+            self.assertEqual(rep4.overall, rep1.overall)
+
+            def _norm_ctrl(path: Path) -> list[dict[str, Any]]:
+                rows = [json.loads(ln) for ln in (path / "controls.jsonl").read_text(encoding="utf-8").splitlines()]
+                for r in rows:
+                    r.pop("recorded_at", None)
+                return rows
+
+            self.assertEqual(_norm_ctrl(t4), _norm_ctrl(t1))
+
+            # Concurrent exit-5 RetentionHardStopError aborts immediately and prevents later calls.
+            lock = threading.Lock()
+            call_count = 0
+
+            def _concurrent_transport(url: str, body: bytes, headers: Mapping[str, str], timeout: float) -> client.TransportResponse:
+                nonlocal call_count
+                del url, body, headers, timeout
+                with lock:
+                    call_count += 1
+                    idx = call_count
+                if idx == 1:
+                    ret = "stored"
+                else:
+                    time.sleep(0.05)
+                    ret = "not-stored"
+                payload = json.dumps(
+                    {
+                        "model": client.PINNED_SERVING_MODEL,
+                        "request_id": f"req-conc-{idx}",
+                        "answers": {},
+                        "usage": {"input_tokens": 100, "output_tokens": 0},
+                    }
+                ).encode("utf-8")
+                return client.TransportResponse(
+                    status=200,
+                    headers=(("X-Fastino-Data-Retention", ret), ("X-Request-Id", f"req-conc-{idx}")),
+                    body=payload,
+                )
+
+            cli = client.FastinoClient(
+                env={client.API_KEY_ENV_VAR: _fake_api_key("conc_exit5")},
+                transport=_concurrent_transport,
+                sleep_fn=lambda _: None,
+            )
+            with self.assertRaises(client.RetentionHardStopError) as ctx:
+                calibration.evaluate_calibration(
+                    mode="live",
+                    controls_dir=REPO_ROOT / "evals" / "controls",
+                    live_client=cli,
+                    workers=4,
+                )
+            self.assertEqual(ctx.exception.exit_code, 5)
+            # 40 cases total; with workers=4 and immediate hard-stop abort, far fewer than 40 calls are issued.
+            self.assertLess(call_count, 15)
+
+    def test_cyclic_shuffle_mode_offline_and_live(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            orig_raw = json.loads((REPO_ROOT / "evals" / "controls" / "mutant-triage.json").read_text(encoding="utf-8"))
+
+            # 1. Offline cyclic without shuffled_answers_list fails closed with missing_shuffled_answers.
+            cdir_miss = base / "cyclic-missing"
+            cdir_miss.mkdir()
+            (cdir_miss / "mutant-triage.json").write_text(json.dumps(orig_raw), encoding="utf-8")
+            rep_miss = calibration.evaluate_calibration(mode="offline", controls_dir=cdir_miss, shuffle_mode="cyclic")
+            self.assertFalse(rep_miss.passed)
+            self.assertEqual(rep_miss.case_results[0].error_code, "missing_shuffled_answers")
+
+            # 2. Offline cyclic pass with 4-element shuffled_answers_list.
+            cyclic_raw = json.loads(json.dumps(orig_raw))
+            for c in cyclic_raw["cases"]:
+                c["replay"]["shuffled_answers_list"] = [dict(c["replay"]["shuffled_answers"]) for _ in range(4)]
+            cdir_ok = base / "cyclic-ok"
+            cdir_ok.mkdir()
+            (cdir_ok / "mutant-triage.json").write_text(json.dumps(cyclic_raw), encoding="utf-8")
+            rep_ok = calibration.evaluate_calibration(mode="offline", controls_dir=cdir_ok, shuffle_mode="cyclic")
+            self.assertTrue(rep_ok.passed, rep_ok.failures)
+            self.assertEqual(rep_ok.overall.shuffle_tested_count, 10)
+            self.assertEqual(rep_ok.overall.shuffle_flip_count, 0)
+            self.assertTrue(all(c.shuffle is not None and c.shuffle.permutations_tested == 4 for c in rep_ok.case_results))
+            summaries = rep_ok.to_dict()["case_summaries"]
+            self.assertTrue(all(s["shuffle_permutations_tested"] == 4 for s in summaries))
+
+            # 3. Flip detection on a non-reversed cyclic rotation (index 2) while index 0 (reversed) passes.
+            flip_raw = json.loads(json.dumps(cyclic_raw))
+            flip_raw["cases"][0]["replay"]["shuffled_answers_list"][2] = _choice_answer(
+                "real_test_gap",
+                {"real_test_gap": 0.92, "equivalent_mutant": 0.04, "unreachable_code": 0.02, "uncertain": 0.02},
+            )
+            cdir_flip = base / "cyclic-flip"
+            cdir_flip.mkdir()
+            (cdir_flip / "mutant-triage.json").write_text(json.dumps(flip_raw), encoding="utf-8")
+            rep_flip = calibration.evaluate_calibration(mode="offline", controls_dir=cdir_flip, shuffle_mode="cyclic")
+            self.assertFalse(rep_flip.passed)
+            self.assertTrue(any("shuffle_bias_detected" in f for f in rep_flip.failures))
+            sh0 = rep_flip.case_results[0].shuffle
+            self.assertIsNotNone(sh0)
+            assert sh0 is not None
+            self.assertTrue(sh0.decision_flipped)
+            self.assertEqual(sh0.permutations_tested, 4)
+            self.assertEqual(sh0.flipped_permutations, 1)
+            self.assertEqual(sh0.shuffled_order, calibration._build_shuffle_orders(sh0.original_order, "cyclic")[2])
+
+            # 4. Live cyclic with 1 case: stub client verifies 5 calls (1 canonical + 4 distinct permutations).
+            one_case = json.loads(json.dumps(orig_raw))
+            one_case["cases"] = [one_case["cases"][0]]
+            one_case["cases"][0]["split"] = "held_out"
+            cdir_live = base / "cyclic-live"
+            cdir_live.mkdir()
+            (cdir_live / "mutant-triage.json").write_text(json.dumps(one_case), encoding="utf-8")
+            ans_ok = _choice_answer(
+                "equivalent_mutant",
+                {"real_test_gap": 0.02, "equivalent_mutant": 0.94, "unreachable_code": 0.02, "uncertain": 0.02},
+            )
+            cli_live, calls_live = _stub_client_sequence([{"answers": ans_ok}] * 5)
+            rep_live = calibration.evaluate_calibration(
+                mode="live",
+                controls_dir=cdir_live,
+                live_client=cli_live,
+                shuffle_mode="cyclic",
+                validate_splits=False,
+            )
+            self.assertTrue(rep_live.passed, rep_live.failures)
+            self.assertEqual(len(calls_live), 5)
+            sent_orders = [
+                tuple(call["body"]["questions"]["classify_surviving_mutant"]["criteria"].keys())
+                for call in calls_live
+            ]
+            self.assertEqual(len(set(sent_orders)), 5)
+            all_opts = set(sent_orders[0])
+            self.assertEqual({o[0] for o in sent_orders}, all_opts)
+            self.assertEqual({o[-1] for o in sent_orders}, all_opts)
+
+    def test_per_category_error_rate_and_held_out_binom_lb_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "per-cat"
+            cdir.mkdir()
+            for fname in ("mutant-triage.json", "pr-description-match.json", "promise-match.json", "scope-discipline.json"):
+                raw = json.loads((REPO_ROOT / "evals" / "controls" / fname).read_text(encoding="utf-8"))
+                if fname == "promise-match.json":
+                    # Flip 1 confident case in promise-match (keep evidence_sufficient high so band is confident block).
+                    for c in raw["cases"]:
+                        if c["expected_band"] == "pass":
+                            c["replay"]["answers"] = {
+                                k: {"type": "noul", "noul": 0.96 if k.endswith("__evidence_sufficient") else 0.05}
+                                for k in c["replay"]["answers"]
+                            }
+                            break
+                (cdir / fname).write_text(json.dumps(raw), encoding="utf-8")
+
+            rep_err = calibration.evaluate_calibration(mode="offline", controls_dir=cdir)
+            self.assertFalse(rep_err.passed)
+            self.assertLessEqual(rep_err.overall.confident_error_rate, 0.05)
+            self.assertFalse(any(f.startswith("confident_error_rate_exceeded:") for f in rep_err.failures))
+            self.assertTrue(any(f.startswith("category_confident_error_rate_exceeded:promise-match:") for f in rep_err.failures))
+
+            # min_category_held_out_binom_lb gating: pass when threshold <= min category LB, fail when above.
+            rep_base = calibration.evaluate_calibration(mode="offline", controls_dir=REPO_ROOT / "evals" / "controls")
+            min_lb = min(sm.held_out_binomial_95_lower_bound for sm in rep_base.per_category.values())
+            rep_lb_pass = calibration.evaluate_calibration(
+                mode="offline",
+                controls_dir=REPO_ROOT / "evals" / "controls",
+                min_category_held_out_binom_lb=max(0.0, min_lb - 0.01),
+            )
+            self.assertTrue(rep_lb_pass.passed, rep_lb_pass.failures)
+
+            rep_lb_fail = calibration.evaluate_calibration(
+                mode="offline",
+                controls_dir=REPO_ROOT / "evals" / "controls",
+                min_category_held_out_binom_lb=0.95,
+            )
+            self.assertFalse(rep_lb_fail.passed)
+            for cat in rep_lb_fail.per_category:
+                self.assertTrue(
+                    any(f.startswith(f"category_held_out_binom_lb_below_min:{cat}:") for f in rep_lb_fail.failures),
+                    rep_lb_fail.failures,
+                )
+
+    def test_invalid_workers_shuffle_mode_and_binom_lb_validation(self) -> None:
+        for bad_workers in (0, -1, calibration.MAX_WORKERS + 1, True, False, "4"):
+            with self.subTest(bad_workers=bad_workers):
+                with self.assertRaises(ValueError):
+                    calibration.evaluate_calibration(mode="offline", workers=bad_workers)  # type: ignore[arg-type]
+        for bad_mode in ("random", "", None, 123):
+            with self.subTest(bad_mode=bad_mode):
+                with self.assertRaises(ValueError):
+                    calibration.evaluate_calibration(mode="offline", shuffle_mode=bad_mode)  # type: ignore[arg-type]
+        for bad_lb in (-0.01, 1.01, float("nan"), float("inf"), True, False):
+            with self.subTest(bad_lb=bad_lb):
+                with self.assertRaises(ValueError):
+                    calibration.evaluate_calibration(mode="offline", min_category_held_out_binom_lb=bad_lb)
+
+        for cli_args in (
+            ["--workers", "0"],
+            ["--workers", str(calibration.MAX_WORKERS + 1)],
+            ["--shuffle-mode", "random"],
+            ["--min-category-held-out-binom-lb", "-0.1"],
+            ["--min-category-held-out-binom-lb", "1.5"],
+            ["--min-category-held-out-binom-lb", "nan"],
+        ):
+            with self.subTest(cli_args=cli_args):
+                proc = subprocess.run(
+                    [sys.executable, "-B", str(DM_DIR / "calibration.py"), "--offline", *cli_args],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":
