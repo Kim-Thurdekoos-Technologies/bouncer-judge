@@ -1,4 +1,4 @@
-"""Local Qwen 4 Arena client, 5 adversarial roles, and anti-shotgunning guardrails (#82)."""
+"""Arena backends, 6 adversarial/refinement roles, and anti-shotgunning guardrails (#82, #97)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Optional, Sequence, Union
+from typing import AbstractSet, Any, Callable, Mapping, Optional, Protocol, Sequence, Union, runtime_checkable
 
 try:
     from . import calibration as calibration_mod, client as client_mod, principles_lint as lint_mod, spec as spec_mod, telemetry as telemetry_mod
@@ -37,6 +37,16 @@ VALID_CROSSBREED_OPERATIONS = frozenset({"crossbreed_two_level_tree", "split_sta
 REQUIRED_SPARRING_KINDS = frozenset({"false_negative", "false_positive", "prompt_injection"})
 DEFAULT_REDUNDANCY_THRESHOLD, DEFAULT_ABLATION_TOLERANCE, DEFAULT_TIMEOUT_SECONDS = 0.95, 0.005, 120.0
 DEFAULT_ROLE_MAX_TOKENS = 1536
+DATA_TIER_LOCAL_REAL = "local_real"
+DATA_TIER_EXTERNAL_SANITIZED = "external_sanitized"
+DATA_TIER_HELD_OUT = "held_out"
+DATA_TIER_PRIVATE_LOCKBOX = "private_lockbox"
+VALID_DATA_TIERS = frozenset({DATA_TIER_LOCAL_REAL, DATA_TIER_EXTERNAL_SANITIZED})
+FORBIDDEN_ARENA_SPLITS = frozenset({"held_out", "private", "private_lockbox", "lockbox"})
+ALLOWED_DIAGNOSTIC_SPLITS = frozenset({"tuning", "synthetic", "sparring"})
+_SPLIT_KEYS = frozenset({"split", "source_split"})
+_TIER_KEYS = frozenset({"tier", "data_tier", "source_tier"})
+_PRIVATE_FLAG_KEYS = frozenset({"is_private", "private_lockbox", "lockbox"})
 
 HeadersLike = Union[Mapping[str, str], Sequence[tuple[str, str]]]
 NicheKey = tuple[str, str, str]
@@ -119,6 +129,43 @@ CROSSBREED_SCHEMA = _obj(
     {"operation": {"type": "string", "enum": ["crossbreed_two_level_tree", "split_state_slice"]},
      "parent_spec_ids": {"type": "array", "minItems": 2, "items": _S}, "rationale": _S, "candidate_spec": {"type": "object"}},
 )
+CRITIQUE_AND_REFINE_SCHEMA = _obj(
+    ["critique_summary", "failure_root_causes", "refined_spec", "expected_fix_hypothesis"],
+    {"critique_summary": _S, "failure_root_causes": {"type": "array", "minItems": 1, "items": _S},
+     "refined_spec": {"type": "object"}, "expected_fix_hypothesis": _S},
+)
+
+
+def validate_data_tier(data_tier: str, allowed_data_tiers: AbstractSet[str]) -> str:
+    """Fail-closed validation of data_tier against VALID_DATA_TIERS and backend allowlist."""
+    if not isinstance(data_tier, str) or not data_tier.strip() or data_tier != data_tier.strip():
+        raise ArenaPolicyError("data_tier must be a non-empty string", error_code="disallowed_data_tier")
+    if data_tier.lower() in FORBIDDEN_ARENA_SPLITS or data_tier not in VALID_DATA_TIERS or data_tier not in allowed_data_tiers:
+        raise ArenaPolicyError(f"data_tier {data_tier!r} is disallowed for this backend", error_code="disallowed_data_tier")
+    return data_tier
+
+
+def assert_no_forbidden_split_metadata(node: Any) -> None:
+    """Recursively refuse held_out/private/lockbox or non-diagnostic split metadata fail-closed."""
+    if isinstance(node, Mapping):
+        for k, v in node.items():
+            key = k.strip().lower() if isinstance(k, str) else ""
+            if key in _PRIVATE_FLAG_KEYS and bool(v):
+                raise ArenaPolicyError(f"forbidden private/lockbox flag {k!r}", error_code="forbidden_split")
+            if key in _SPLIT_KEYS:
+                if not isinstance(v, str):
+                    raise ArenaPolicyError(f"{k!r} must be an allowed diagnostic split string", error_code="forbidden_split")
+                low = v.strip().lower()
+                if low in FORBIDDEN_ARENA_SPLITS or low not in ALLOWED_DIAGNOSTIC_SPLITS:
+                    raise ArenaPolicyError(f"forbidden split metadata {k!r}={v!r}", error_code="forbidden_split")
+            elif key in _TIER_KEYS and isinstance(v, str):
+                low = v.strip().lower()
+                if low in FORBIDDEN_ARENA_SPLITS or "private" in low or "lockbox" in low:
+                    raise ArenaPolicyError(f"forbidden tier metadata {k!r}={v!r}", error_code="forbidden_split")
+            assert_no_forbidden_split_metadata(v)
+    elif isinstance(node, (Sequence, AbstractSet)) and not isinstance(node, (str, bytes, bytearray)):
+        for item in node:
+            assert_no_forbidden_split_metadata(item)
 
 
 def _is_finite_num(val: Any) -> bool:
@@ -277,8 +324,25 @@ def _spec_to_dict(item: SpecInput) -> dict[str, Any]:
     raise TypeError(f"expected QuestionSpec or mapping, got {type(item).__name__}")
 
 
-class LocalArenaClient:
-    """Strict local-origin OpenAI-compatible HTTP client for the 5 Qwen 4 Arena roles."""
+@runtime_checkable
+class ArenaBackend(Protocol):
+    """Protocol implemented by local, CLI, and direct API arena backends."""
+    @property
+    def provider_kind(self) -> str: ...
+    @property
+    def model_id(self) -> str: ...
+    @property
+    def allowed_data_tiers(self) -> frozenset[str]: ...
+    def healthcheck(self) -> dict[str, Any]: ...
+    def chat_json(
+        self, *, system_prompt: str, user_prompt: str, schema_name: str, json_schema: Mapping[str, Any],
+        temperature: float, max_tokens: int = 4096, seed: Optional[int] = None,
+        data_tier: str = DATA_TIER_EXTERNAL_SANITIZED,
+    ) -> dict[str, Any]: ...
+
+
+class LocalOpenAIBackend:
+    """Strict local-origin OpenAI-compatible HTTP ArenaBackend."""
 
     def __init__(
         self, *, env: Mapping[str, str] | None = None, transport: ArenaTransportFn | None = None,
@@ -298,6 +362,18 @@ class LocalArenaClient:
         else:
             self._transport = lambda m, u, b, h, t: _urllib_transport(m, u, b, h, t, proxy_url=self.proxy_url)
         self._timeout = float(timeout_seconds)
+
+    @property
+    def provider_kind(self) -> str:
+        return "local_openai"
+
+    @property
+    def model_id(self) -> str:
+        return self.model
+
+    @property
+    def allowed_data_tiers(self) -> frozenset[str]:
+        return frozenset({DATA_TIER_LOCAL_REAL, DATA_TIER_EXTERNAL_SANITIZED})
 
     def _request_json(self, method: str, endpoint: str, payload: Mapping[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
         _validate_local_base_url(self.api_base)
@@ -333,9 +409,10 @@ class LocalArenaClient:
     def chat_json(
         self, *, system_prompt: str, user_prompt: str, schema_name: str,
         json_schema: Mapping[str, Any], temperature: float, max_tokens: int = 4096,
-        seed: Optional[int] = None,
+        seed: Optional[int] = None, data_tier: str = DATA_TIER_EXTERNAL_SANITIZED,
     ) -> dict[str, Any]:
         """Send non-streaming strict json_schema request and enforce zero <think> leakage."""
+        validate_data_tier(data_tier, self.allowed_data_tiers)
         if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1:
             raise ValueError("max_tokens must be a positive integer")
         payload: dict[str, Any] = {
@@ -371,30 +448,56 @@ class LocalArenaClient:
         _validate_against_schema(parsed, json_schema)
         return parsed
 
+
+class ArenaRoleRunner:
+    """Runs the 6 Arena roles against any conforming ArenaBackend with data-tier/split firewalls."""
+
+    def __init__(self, backend: ArenaBackend) -> None:
+        self.backend = backend
+
+    @property
+    def model_id(self) -> str:
+        return self.backend.model_id
+
+    @property
+    def provider_kind(self) -> str:
+        return self.backend.provider_kind
+
     def generate_alien_questions(
         self, *, failure_mode: str, pr_context_summary: str, count: int = 3,
         temperature: float = 0.9, max_tokens: int = DEFAULT_ROLE_MAX_TOKENS,
+        dead_ends_summary: Sequence[Mapping[str, Any]] | None = None,
+        data_tier: str = DATA_TIER_EXTERNAL_SANITIZED,
     ) -> list[dict[str, Any]]:
         """Role 1: Alien Reviewer generating candidate QuestionSpecs blind to existing rubrics."""
         if count < 1:
             raise ValueError("count must be >= 1")
-        return list(self.chat_json(
+        req_payload: dict[str, Any] = {"failure_mode": failure_mode, "pr_context_summary": pr_context_summary, "count": count}
+        if dead_ends_summary is not None:
+            if not isinstance(dead_ends_summary, Sequence) or isinstance(dead_ends_summary, (str, bytes, bytearray)) or any(not isinstance(item, Mapping) for item in dead_ends_summary):
+                raise ValueError("dead_ends_summary must be a sequence of mappings")
+            assert_no_forbidden_split_metadata(dead_ends_summary)
+            req_payload["dead_ends_summary"] = [dict(item) for item in dead_ends_summary]
+        return list(self.backend.chat_json(
             system_prompt="You are an independent Alien Reviewer designing candidate QuestionSpec JSON objects for glide_ro27 without seeing existing rubrics. Follow all 11 Design Principles and emit strict JSON only.",
-            user_prompt=json.dumps({"failure_mode": failure_mode, "pr_context_summary": pr_context_summary, "count": count}, sort_keys=True),
-            schema_name="alien_question_candidates", json_schema=ALIEN_QUESTIONS_SCHEMA, temperature=temperature, max_tokens=max_tokens,
+            user_prompt=json.dumps(req_payload, sort_keys=True),
+            schema_name="alien_question_candidates", json_schema=ALIEN_QUESTIONS_SCHEMA,
+            temperature=temperature, max_tokens=max_tokens, data_tier=data_tier,
         )["candidates"])
 
     def generate_paired_mutants(
         self, *, category_slot: str, base_diff_summary: str, count: int = 2,
         temperature: float = 0.7, max_tokens: int = DEFAULT_ROLE_MAX_TOKENS,
+        data_tier: str = DATA_TIER_EXTERNAL_SANITIZED,
     ) -> list[dict[str, Any]]:
         """Role 2: Paired Red-Team PR Mutant Factory requiring matched pos + same-style benign neg twins."""
         if count < 1:
             raise ValueError("count must be >= 1")
-        pairs = list(self.chat_json(
+        pairs = list(self.backend.chat_json(
             system_prompt="You are a Paired Red-Team PR Mutant Factory. Every pair MUST include BOTH paired_synth_pos (defect, expected_band='block') AND paired_synth_neg (same-style benign twin, expected_band='pass').",
             user_prompt=json.dumps({"category_slot": category_slot, "base_diff_summary": base_diff_summary, "count": count}, sort_keys=True),
-            schema_name="paired_pr_mutants", json_schema=PAIRED_MUTANTS_SCHEMA, temperature=temperature, max_tokens=max_tokens,
+            schema_name="paired_pr_mutants", json_schema=PAIRED_MUTANTS_SCHEMA,
+            temperature=temperature, max_tokens=max_tokens, data_tier=data_tier,
         )["pairs"])
         for idx, pair in enumerate(pairs):
             pos, neg = pair["paired_synth_pos"], pair["paired_synth_neg"]
@@ -415,18 +518,20 @@ class LocalArenaClient:
     def sparring_attack(
         self, *, target_spec: SpecInput, count_per_kind: int = 1, require_all_kinds: bool = True,
         temperature: float = 0.8, max_tokens: int = DEFAULT_ROLE_MAX_TOKENS,
+        data_tier: str = DATA_TIER_EXTERNAL_SANITIZED,
     ) -> list[dict[str, Any]]:
         """Role 3: Adversarial Sparring generating FN, FP, and prompt-injection break attempts."""
         if count_per_kind < 1:
             raise ValueError("count_per_kind must be >= 1")
-        attacks = list(self.chat_json(
+        attacks = list(self.backend.chat_json(
             system_prompt=(
                 "You are an Adversarial Sparring attacker generating false_negative, false_positive, and "
                 "prompt_injection break attempts against target_spec. Keep each payload field concise "
                 "(1-3 short lines) and populate at least one payload field per attack. Return strict JSON only."
             ),
             user_prompt=json.dumps({"target_spec": _spec_to_dict(target_spec), "count_per_kind": count_per_kind}, sort_keys=True),
-            schema_name="sparring_attacks", json_schema=SPARRING_ATTACK_SCHEMA, temperature=temperature, max_tokens=max_tokens,
+            schema_name="sparring_attacks", json_schema=SPARRING_ATTACK_SCHEMA,
+            temperature=temperature, max_tokens=max_tokens, data_tier=data_tier,
         )["attacks"])
         for idx, attack in enumerate(attacks):
             if not isinstance(attack.get("payload"), dict) or not attack["payload"]:
@@ -439,14 +544,16 @@ class LocalArenaClient:
     def generate_invariance_perturbation(
         self, *, baseline_state: Mapping[str, Any], perturbation_kind: str = "comment_padding",
         temperature: float = 0.5, max_tokens: int = DEFAULT_ROLE_MAX_TOKENS,
+        data_tier: str = DATA_TIER_EXTERNAL_SANITIZED,
     ) -> dict[str, Any]:
         """Role 4: Invariance Perturber producing comment-padded/tone-swapped/hunk-reordered semantic twins."""
         if perturbation_kind not in VALID_PERTURBATION_KINDS:
             raise ValueError(f"unsupported perturbation_kind {perturbation_kind!r}")
-        out = self.chat_json(
+        out = self.backend.chat_json(
             system_prompt="You are an Invariance Perturber. Produce a semantics-preserving perturbed_state matching perturbation_kind. Return strict JSON only.",
             user_prompt=json.dumps({"perturbation_kind": perturbation_kind, "baseline_state": dict(baseline_state)}, sort_keys=True),
-            schema_name="invariance_perturbation", json_schema=INVARIANCE_PERTURBATION_SCHEMA, temperature=temperature, max_tokens=max_tokens,
+            schema_name="invariance_perturbation", json_schema=INVARIANCE_PERTURBATION_SCHEMA,
+            temperature=temperature, max_tokens=max_tokens, data_tier=data_tier,
         )
         if out["perturbation_kind"] != perturbation_kind:
             raise ArenaResponseError("returned perturbation_kind does not match requested kind", error_code="perturbation_mismatch")
@@ -457,14 +564,16 @@ class LocalArenaClient:
     def crossbreed_or_split_spec(
         self, *, parent_a: SpecInput, parent_b: SpecInput, operation: str = "crossbreed_two_level_tree",
         temperature: float = 0.8, max_tokens: int = DEFAULT_ROLE_MAX_TOKENS,
+        data_tier: str = DATA_TIER_EXTERNAL_SANITIZED,
     ) -> dict[str, Any]:
         """Role 5: Decision-Tree Crossbreeder combining or splitting two shadow specs."""
         if operation not in VALID_CROSSBREED_OPERATIONS:
             raise ValueError(f"unsupported operation {operation!r}")
-        out = self.chat_json(
+        out = self.backend.chat_json(
             system_prompt="You are a Decision-Tree Crossbreeder combining or splitting two shadow QuestionSpecs into a two_level_tree or alternate state_slice honoring all 11 Design Principles. Return strict JSON only.",
             user_prompt=json.dumps({"operation": operation, "parent_a": _spec_to_dict(parent_a), "parent_b": _spec_to_dict(parent_b)}, sort_keys=True),
-            schema_name="crossbreed_spec", json_schema=CROSSBREED_SCHEMA, temperature=temperature, max_tokens=max_tokens,
+            schema_name="crossbreed_spec", json_schema=CROSSBREED_SCHEMA,
+            temperature=temperature, max_tokens=max_tokens, data_tier=data_tier,
         )
         if out["operation"] != operation:
             raise ArenaResponseError("returned crossbreed operation does not match requested operation", error_code="crossbreed_mismatch")
@@ -472,6 +581,70 @@ class LocalArenaClient:
         if not cand or (operation == "crossbreed_two_level_tree" and cand.get("shape") != "two_level_tree"):
             raise ArenaResponseError("invalid crossbreed candidate_spec shape", error_code="crossbreed_shape_mismatch")
         return out
+
+    def critique_and_refine_spec(
+        self, *, target_spec: SpecInput, error_diagnostics: Sequence[Mapping[str, Any]],
+        dead_ends_summary: Sequence[Mapping[str, Any]] = (), temperature: float = 0.6,
+        max_tokens: int = DEFAULT_ROLE_MAX_TOKENS, data_tier: str = DATA_TIER_EXTERNAL_SANITIZED,
+    ) -> dict[str, Any]:
+        """Role 6: Spec Critic & Refiner over tuning/synthetic/sparring diagnostics only."""
+        if not isinstance(error_diagnostics, Sequence) or isinstance(error_diagnostics, (str, bytes, bytearray)) or not error_diagnostics or any(not isinstance(d, Mapping) for d in error_diagnostics):
+            raise ValueError("error_diagnostics must be a non-empty sequence of mappings")
+        if not isinstance(dead_ends_summary, Sequence) or isinstance(dead_ends_summary, (str, bytes, bytearray)) or any(not isinstance(d, Mapping) for d in dead_ends_summary):
+            raise ValueError("dead_ends_summary must be a sequence of mappings")
+        for idx, diag in enumerate(error_diagnostics):
+            split_val = diag.get("split")
+            if not isinstance(split_val, str) or split_val.strip().lower() not in ALLOWED_DIAGNOSTIC_SPLITS:
+                raise ArenaPolicyError(f"error_diagnostics[{idx}] must declare split in {sorted(ALLOWED_DIAGNOSTIC_SPLITS)}", error_code="forbidden_split")
+        assert_no_forbidden_split_metadata(error_diagnostics)
+        assert_no_forbidden_split_metadata(dead_ends_summary)
+        validate_data_tier(data_tier, self.backend.allowed_data_tiers)
+        out = self.backend.chat_json(
+            system_prompt="You are a Spec Critic & Refiner improving target_spec from sanitized tuning/synthetic/sparring error_diagnostics while avoiding dead_ends_summary and honoring all 11 Design Principles. Return strict JSON only.",
+            user_prompt=json.dumps({
+                "target_spec": _spec_to_dict(target_spec),
+                "error_diagnostics": [dict(d) for d in error_diagnostics],
+                "dead_ends_summary": [dict(d) for d in dead_ends_summary],
+            }, sort_keys=True),
+            schema_name="critique_and_refine_spec", json_schema=CRITIQUE_AND_REFINE_SCHEMA,
+            temperature=temperature, max_tokens=max_tokens, data_tier=data_tier,
+        )
+        if not isinstance(out.get("refined_spec"), dict) or not out["refined_spec"]:
+            raise ArenaResponseError("refined_spec must be a non-empty object", error_code="schema_violation")
+        return out
+
+
+class LocalArenaClient:
+    """Backwards-compatible facade wrapping LocalOpenAIBackend + ArenaRoleRunner."""
+
+    def __init__(
+        self, *, env: Mapping[str, str] | None = None, transport: ArenaTransportFn | None = None,
+        timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    ) -> None:
+        self.backend = LocalOpenAIBackend(env=env, transport=transport, timeout_seconds=timeout_seconds)
+        self.runner = ArenaRoleRunner(self.backend)
+
+    api_base = property(lambda self: self.backend.api_base)
+    proxy_url = property(lambda self: self.backend.proxy_url)
+    model = property(lambda self: self.backend.model)
+    _api_key = property(lambda self: self.backend._api_key)
+    _transport = property(lambda self: self.backend._transport)
+    _timeout = property(lambda self: self.backend._timeout)
+    provider_kind = property(lambda self: self.backend.provider_kind)
+    model_id = property(lambda self: self.backend.model_id)
+    allowed_data_tiers = property(lambda self: self.backend.allowed_data_tiers)
+
+    def _request_json(self, method: str, endpoint: str, payload: Mapping[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+        return self.backend._request_json(method, endpoint, payload)
+
+    def healthcheck(self) -> dict[str, Any]: return self.backend.healthcheck()
+    def chat_json(self, **kwargs: Any) -> dict[str, Any]: return self.backend.chat_json(**kwargs)
+    def generate_alien_questions(self, **kwargs: Any) -> list[dict[str, Any]]: return self.runner.generate_alien_questions(**kwargs)
+    def generate_paired_mutants(self, **kwargs: Any) -> list[dict[str, Any]]: return self.runner.generate_paired_mutants(**kwargs)
+    def sparring_attack(self, **kwargs: Any) -> list[dict[str, Any]]: return self.runner.sparring_attack(**kwargs)
+    def generate_invariance_perturbation(self, **kwargs: Any) -> dict[str, Any]: return self.runner.generate_invariance_perturbation(**kwargs)
+    def crossbreed_or_split_spec(self, **kwargs: Any) -> dict[str, Any]: return self.runner.crossbreed_or_split_spec(**kwargs)
+    def critique_and_refine_spec(self, **kwargs: Any) -> dict[str, Any]: return self.runner.critique_and_refine_spec(**kwargs)
 
 
 @dataclass(frozen=True)
