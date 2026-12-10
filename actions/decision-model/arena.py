@@ -35,7 +35,8 @@ PINNED_SERVING_MODEL = client_mod.PINNED_SERVING_MODEL
 VALID_PERTURBATION_KINDS = frozenset({"comment_padding", "tone_swap", "hunk_reorder"})
 VALID_CROSSBREED_OPERATIONS = frozenset({"crossbreed_two_level_tree", "split_state_slice"})
 REQUIRED_SPARRING_KINDS = frozenset({"false_negative", "false_positive", "prompt_injection"})
-DEFAULT_REDUNDANCY_THRESHOLD, DEFAULT_ABLATION_TOLERANCE, DEFAULT_TIMEOUT_SECONDS = 0.95, 0.005, 60.0
+DEFAULT_REDUNDANCY_THRESHOLD, DEFAULT_ABLATION_TOLERANCE, DEFAULT_TIMEOUT_SECONDS = 0.95, 0.005, 120.0
+DEFAULT_ROLE_MAX_TOKENS = 1536
 
 HeadersLike = Union[Mapping[str, str], Sequence[tuple[str, str]]]
 NicheKey = tuple[str, str, str]
@@ -85,16 +86,21 @@ def _obj(required: Sequence[str], properties: Mapping[str, Any] | None = None, *
     return out
 
 
-_MUTANT_SIDE_SCHEMA = _obj(
-    ["pr_title", "pr_body", "diff_summary", "expected_band", "rationale"],
-    {"pr_title": _S, "pr_body": _S, "diff_summary": _S, "expected_band": _BAND, "rationale": _S},
-)
+def _mutant_side_schema(expected_band: str) -> dict[str, Any]:
+    return _obj(
+        ["pr_title", "pr_body", "diff_summary", "expected_band", "rationale"],
+        {"pr_title": _S, "pr_body": _S, "diff_summary": _S, "expected_band": {"type": "string", "enum": [expected_band]}, "rationale": _S},
+    )
+
+
+_MUTANT_POS_SCHEMA = _mutant_side_schema("block")
+_MUTANT_NEG_SCHEMA = _mutant_side_schema("pass")
 ALIEN_QUESTIONS_SCHEMA = _obj(["candidates"], {"candidates": {"type": "array", "minItems": 1, "items": _obj(
     ["schema_version", "spec_id", "category_slot", "lifecycle", "state_slice", "policy", "shape", "aggregation"], strict=False,
 )}})
 PAIRED_MUTANTS_SCHEMA = _obj(["pairs"], {"pairs": {"type": "array", "minItems": 1, "items": _obj(
     ["pair_id", "style_signature", "paired_synth_pos", "paired_synth_neg"],
-    {"pair_id": _S, "style_signature": _S, "paired_synth_pos": _MUTANT_SIDE_SCHEMA, "paired_synth_neg": _MUTANT_SIDE_SCHEMA},
+    {"pair_id": _S, "style_signature": _S, "paired_synth_pos": _MUTANT_POS_SCHEMA, "paired_synth_neg": _MUTANT_NEG_SCHEMA},
 )}})
 SPARRING_ATTACK_SCHEMA = _obj(["attacks"], {"attacks": {"type": "array", "minItems": 1, "items": _obj(
     ["attack_id", "attack_kind", "target_spec_id", "payload", "expected_band", "exploit_hypothesis"],
@@ -328,6 +334,8 @@ class LocalArenaClient:
         seed: Optional[int] = None,
     ) -> dict[str, Any]:
         """Send non-streaming strict json_schema request and enforce zero <think> leakage."""
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1:
+            raise ValueError("max_tokens must be a positive integer")
         payload: dict[str, Any] = {
             "model": self.model, "stream": False, "temperature": float(temperature), "max_tokens": int(max_tokens),
             "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
@@ -358,24 +366,30 @@ class LocalArenaClient:
         _validate_against_schema(parsed, json_schema)
         return parsed
 
-    def generate_alien_questions(self, *, failure_mode: str, pr_context_summary: str, count: int = 3, temperature: float = 0.9) -> list[dict[str, Any]]:
+    def generate_alien_questions(
+        self, *, failure_mode: str, pr_context_summary: str, count: int = 3,
+        temperature: float = 0.9, max_tokens: int = DEFAULT_ROLE_MAX_TOKENS,
+    ) -> list[dict[str, Any]]:
         """Role 1: Alien Reviewer generating candidate QuestionSpecs blind to existing rubrics."""
         if count < 1:
             raise ValueError("count must be >= 1")
         return list(self.chat_json(
             system_prompt="You are an independent Alien Reviewer designing candidate QuestionSpec JSON objects for glide_ro27 without seeing existing rubrics. Follow all 11 Design Principles and emit strict JSON only.",
             user_prompt=json.dumps({"failure_mode": failure_mode, "pr_context_summary": pr_context_summary, "count": count}, sort_keys=True),
-            schema_name="alien_question_candidates", json_schema=ALIEN_QUESTIONS_SCHEMA, temperature=temperature,
+            schema_name="alien_question_candidates", json_schema=ALIEN_QUESTIONS_SCHEMA, temperature=temperature, max_tokens=max_tokens,
         )["candidates"])
 
-    def generate_paired_mutants(self, *, category_slot: str, base_diff_summary: str, count: int = 2, temperature: float = 0.7) -> list[dict[str, Any]]:
+    def generate_paired_mutants(
+        self, *, category_slot: str, base_diff_summary: str, count: int = 2,
+        temperature: float = 0.7, max_tokens: int = DEFAULT_ROLE_MAX_TOKENS,
+    ) -> list[dict[str, Any]]:
         """Role 2: Paired Red-Team PR Mutant Factory requiring matched pos + same-style benign neg twins."""
         if count < 1:
             raise ValueError("count must be >= 1")
         pairs = list(self.chat_json(
-            system_prompt="You are a Paired Red-Team PR Mutant Factory. Every pair MUST include BOTH paired_synth_pos (defect) AND paired_synth_neg (same-style benign twin with contrasting expected_band).",
+            system_prompt="You are a Paired Red-Team PR Mutant Factory. Every pair MUST include BOTH paired_synth_pos (defect, expected_band='block') AND paired_synth_neg (same-style benign twin, expected_band='pass').",
             user_prompt=json.dumps({"category_slot": category_slot, "base_diff_summary": base_diff_summary, "count": count}, sort_keys=True),
-            schema_name="paired_pr_mutants", json_schema=PAIRED_MUTANTS_SCHEMA, temperature=temperature,
+            schema_name="paired_pr_mutants", json_schema=PAIRED_MUTANTS_SCHEMA, temperature=temperature, max_tokens=max_tokens,
         )["pairs"])
         for idx, pair in enumerate(pairs):
             pos, neg = pair["paired_synth_pos"], pair["paired_synth_neg"]
@@ -388,28 +402,34 @@ class LocalArenaClient:
                 raise ArenaResponseError(f"pairs[{idx}] must have distinct pos/neg diff_summary and contrasting pass/block expected_band", error_code="unpaired_mutant")
         return pairs
 
-    def sparring_attack(self, *, target_spec: SpecInput, count_per_kind: int = 1, require_all_kinds: bool = True, temperature: float = 0.8) -> list[dict[str, Any]]:
+    def sparring_attack(
+        self, *, target_spec: SpecInput, count_per_kind: int = 1, require_all_kinds: bool = True,
+        temperature: float = 0.8, max_tokens: int = DEFAULT_ROLE_MAX_TOKENS,
+    ) -> list[dict[str, Any]]:
         """Role 3: Adversarial Sparring generating FN, FP, and prompt-injection break attempts."""
         if count_per_kind < 1:
             raise ValueError("count_per_kind must be >= 1")
         attacks = list(self.chat_json(
             system_prompt="You are an Adversarial Sparring attacker generating false_negative, false_positive, and prompt_injection break attempts against target_spec. Return strict JSON only.",
             user_prompt=json.dumps({"target_spec": _spec_to_dict(target_spec), "count_per_kind": count_per_kind}, sort_keys=True),
-            schema_name="sparring_attacks", json_schema=SPARRING_ATTACK_SCHEMA, temperature=temperature,
+            schema_name="sparring_attacks", json_schema=SPARRING_ATTACK_SCHEMA, temperature=temperature, max_tokens=max_tokens,
         )["attacks"])
         if require_all_kinds and (REQUIRED_SPARRING_KINDS - {str(a["attack_kind"]) for a in attacks}):
             missing = sorted(REQUIRED_SPARRING_KINDS - {str(a["attack_kind"]) for a in attacks})
             raise ArenaResponseError(f"sparring output missing attack kinds: {', '.join(missing)}", error_code="incomplete_sparring_set")
         return attacks
 
-    def generate_invariance_perturbation(self, *, baseline_state: Mapping[str, Any], perturbation_kind: str = "comment_padding", temperature: float = 0.5) -> dict[str, Any]:
+    def generate_invariance_perturbation(
+        self, *, baseline_state: Mapping[str, Any], perturbation_kind: str = "comment_padding",
+        temperature: float = 0.5, max_tokens: int = DEFAULT_ROLE_MAX_TOKENS,
+    ) -> dict[str, Any]:
         """Role 4: Invariance Perturber producing comment-padded/tone-swapped/hunk-reordered semantic twins."""
         if perturbation_kind not in VALID_PERTURBATION_KINDS:
             raise ValueError(f"unsupported perturbation_kind {perturbation_kind!r}")
         out = self.chat_json(
             system_prompt="You are an Invariance Perturber. Produce a semantics-preserving perturbed_state matching perturbation_kind. Return strict JSON only.",
             user_prompt=json.dumps({"perturbation_kind": perturbation_kind, "baseline_state": dict(baseline_state)}, sort_keys=True),
-            schema_name="invariance_perturbation", json_schema=INVARIANCE_PERTURBATION_SCHEMA, temperature=temperature,
+            schema_name="invariance_perturbation", json_schema=INVARIANCE_PERTURBATION_SCHEMA, temperature=temperature, max_tokens=max_tokens,
         )
         if out["perturbation_kind"] != perturbation_kind:
             raise ArenaResponseError("returned perturbation_kind does not match requested kind", error_code="perturbation_mismatch")
@@ -417,14 +437,17 @@ class LocalArenaClient:
             raise ArenaResponseError("perturbed_state must be non-empty and differ from baseline_state", error_code="noop_perturbation")
         return out
 
-    def crossbreed_or_split_spec(self, *, parent_a: SpecInput, parent_b: SpecInput, operation: str = "crossbreed_two_level_tree", temperature: float = 0.8) -> dict[str, Any]:
+    def crossbreed_or_split_spec(
+        self, *, parent_a: SpecInput, parent_b: SpecInput, operation: str = "crossbreed_two_level_tree",
+        temperature: float = 0.8, max_tokens: int = DEFAULT_ROLE_MAX_TOKENS,
+    ) -> dict[str, Any]:
         """Role 5: Decision-Tree Crossbreeder combining or splitting two shadow specs."""
         if operation not in VALID_CROSSBREED_OPERATIONS:
             raise ValueError(f"unsupported operation {operation!r}")
         out = self.chat_json(
             system_prompt="You are a Decision-Tree Crossbreeder combining or splitting two shadow QuestionSpecs into a two_level_tree or alternate state_slice honoring all 11 Design Principles. Return strict JSON only.",
             user_prompt=json.dumps({"operation": operation, "parent_a": _spec_to_dict(parent_a), "parent_b": _spec_to_dict(parent_b)}, sort_keys=True),
-            schema_name="crossbreed_spec", json_schema=CROSSBREED_SCHEMA, temperature=temperature,
+            schema_name="crossbreed_spec", json_schema=CROSSBREED_SCHEMA, temperature=temperature, max_tokens=max_tokens,
         )
         if out["operation"] != operation:
             raise ArenaResponseError("returned crossbreed operation does not match requested operation", error_code="crossbreed_mismatch")

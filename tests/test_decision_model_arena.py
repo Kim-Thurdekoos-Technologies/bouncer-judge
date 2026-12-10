@@ -390,8 +390,15 @@ class TestFiveQwen4ArenaRoles(unittest.TestCase):
         out = cli.generate_alien_questions(failure_mode="scope-creep", pr_context_summary="Rust parser fix", count=1)
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0]["spec_id"], "alien-new-v1")
+        self.assertEqual(stub.calls[0]["timeout"], 120.0)
         self.assertEqual(stub.calls[0]["body"]["temperature"], 0.9)
+        self.assertEqual(stub.calls[0]["body"]["max_tokens"], 1536)
         self.assertIn("without seeing existing rubrics", stub.calls[0]["body"]["messages"][0]["content"])
+
+        stub_custom = RecordingStubTransport([_chat_response({"candidates": [cand]})])
+        cli_custom = arena.LocalArenaClient(env=_base_env(), transport=stub_custom)
+        cli_custom.generate_alien_questions(failure_mode="scope-creep", pr_context_summary="Rust parser fix", count=1, max_tokens=2048)
+        self.assertEqual(stub_custom.calls[0]["body"]["max_tokens"], 2048)
 
     def test_role2_generate_paired_mutants_enforces_matched_twins(self) -> None:
         good_pair = {
@@ -417,6 +424,10 @@ class TestFiveQwen4ArenaRoles(unittest.TestCase):
         pairs = cli.generate_paired_mutants(category_slot="scope-discipline", base_diff_summary="retry.rs edit", count=1)
         self.assertEqual(len(pairs), 1)
         self.assertEqual(stub.calls[0]["body"]["temperature"], 0.7)
+        self.assertEqual(stub.calls[0]["body"]["max_tokens"], 1536)
+        pair_props = arena.PAIRED_MUTANTS_SCHEMA["properties"]["pairs"]["items"]["properties"]
+        self.assertEqual(pair_props["paired_synth_pos"]["properties"]["expected_band"]["enum"], ["block"])
+        self.assertEqual(pair_props["paired_synth_neg"]["properties"]["expected_band"]["enum"], ["pass"])
 
         # Reject unpaired mutant missing paired_synth_neg
         unpaired = copy.deepcopy(good_pair)
@@ -426,7 +437,7 @@ class TestFiveQwen4ArenaRoles(unittest.TestCase):
             cli_unpaired.generate_paired_mutants(category_slot="scope-discipline", base_diff_summary="retry.rs edit")
         self.assertEqual(ctx_u.exception.error_code, "schema_violation")
 
-        # Reject identical diff_summary twin
+        # Reject identical diff_summary twin (defense-in-depth post-parse check)
         same_diff = copy.deepcopy(good_pair)
         same_diff["paired_synth_neg"]["diff_summary"] = same_diff["paired_synth_pos"]["diff_summary"]
         cli_same = arena.LocalArenaClient(env=_base_env(), transport=RecordingStubTransport([_chat_response({"pairs": [same_diff]})]))
@@ -434,13 +445,13 @@ class TestFiveQwen4ArenaRoles(unittest.TestCase):
             cli_same.generate_paired_mutants(category_slot="scope-discipline", base_diff_summary="retry.rs edit")
         self.assertEqual(ctx_s.exception.error_code, "unpaired_mutant")
 
-        # Reject same expected_band on pos and neg
+        # Reject wrong expected_band on neg twin via GBNF schema enum pinning
         same_band = copy.deepcopy(good_pair)
         same_band["paired_synth_neg"]["expected_band"] = "block"
         cli_band = arena.LocalArenaClient(env=_base_env(), transport=RecordingStubTransport([_chat_response({"pairs": [same_band]})]))
         with self.assertRaises(arena.ArenaResponseError) as ctx_b:
             cli_band.generate_paired_mutants(category_slot="scope-discipline", base_diff_summary="retry.rs edit")
-        self.assertEqual(ctx_b.exception.error_code, "unpaired_mutant")
+        self.assertEqual(ctx_b.exception.error_code, "schema_violation")
 
     def test_role3_sparring_attack_requires_fn_fp_and_injection(self) -> None:
         attacks = [
