@@ -191,7 +191,7 @@ jobs:
           name: slice-verdict-public-summary
           path: ${{ runner.temp }}/slice-public-verdict
       - name: Evaluate decision-model checks and publish Check Runs
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/decision-model@c88247fda0a059c8080d399f000f11c690f4c425
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/decision-model@5804de0e910c119daf3d3e40215dd09488e85254
         env:
           FASTINO_API_KEY: ${{ secrets.FASTINO_API_KEY }}
           GITHUB_TOKEN: ${{ github.token }}
