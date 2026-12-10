@@ -24,7 +24,9 @@ if str(DM_DIR) not in sys.path:
 import arena  # noqa: E402
 import arena_backends  # noqa: E402
 import arena_loop  # noqa: E402
+import arena_scorer  # noqa: E402
 import calibration  # noqa: E402
+import client as client_mod  # noqa: E402
 import privacy  # noqa: E402
 import spec as spec_mod  # noqa: E402
 import telemetry as telemetry_mod  # noqa: E402
@@ -761,6 +763,139 @@ class TestArenaLoopE2E(unittest.TestCase):
         self.assertEqual(rep_same["rounds"][0]["stage4_crossbred"], 0)
         self.assertEqual([c["role"] for c in same_agy_calls], ["generate"])
         self.assertEqual([c["role"] for c in same_cl_calls], ["generate"])
+
+    # 8. LiveGlideScorer integration: per-API-call budget enforcement, hard-stop exit codes (5/4/3), & CLI fail-closed checks (#117)
+    def test_live_glide_budget_hard_stops_env_file_and_cli_fail_closed(self) -> None:
+        fake_key = "fast_" + "sk_" + "arena_loop_live_unit"
+        controls_dir = REPO_ROOT / "evals" / "controls"
+        bank = calibration.load_control_bank(controls_dir)
+        scope_tuning, scope_held = arena_loop.split_control_cases(
+            [c for c in bank.cases if c.category == "scope-discipline"]
+        )
+        self.assertGreaterEqual(len(scope_tuning), 3)
+
+        def _make_stub_glide(
+            *,
+            retention: str = "not-stored",
+            serving_model: str = client_mod.PINNED_SERVING_MODEL,
+            api_key: str = fake_key,
+        ) -> tuple[client_mod.FastinoClient, list[dict[str, Any]]]:
+            req_log: list[dict[str, Any]] = []
+
+            def _transport(url: str, body: bytes, headers: Mapping[str, str], timeout: float) -> client_mod.TransportResponse:
+                del url, headers, timeout
+                req = json.loads(body.decode("utf-8"))
+                req_log.append(req)
+                answers = {qid: {"type": "noul", "noul": 0.92 if "true_positive" in req["state"] or "timeout" in req["state"].lower() else 0.08} for qid in req["questions"]}
+                payload = json.dumps({"model": serving_model, "request_id": "req-loop", "answers": answers, "usage": {"input_tokens": 100}}).encode("utf-8")
+                return client_mod.TransportResponse(200, (("X-Fastino-Data-Retention", retention), ("X-Request-Id", "req-loop")), payload)
+
+            return client_mod.FastinoClient(env={client_mod.API_KEY_ENV_VAR: api_key}, transport=_transport, sleep_fn=lambda _: None), req_log
+
+        # 8a. Per-API-call budget exhaustion mid-spec stops cleanly without entering partial candidate in MapElitesArchive
+        cli_cap, cap_calls = _make_stub_glide()
+        loc_b, _ = _make_local_binding()
+        rep_cap = arena_loop.run_arena_loop(
+            backends=[loc_b],
+            failure_mode="scope-discipline",
+            context_summary="Mid-spec budget cap test",
+            tuning_cases=scope_tuning[:4],
+            held_out_cases=scope_held[:2],
+            glide_scorer=arena_scorer.LiveGlideScorer(cli_cap, workers=1),
+            max_rounds=1,
+            max_glide_calls=2,
+            candidates_per_backend=1,
+        )
+        self.assertTrue(rep_cap["ok"])
+        self.assertEqual(len(cap_calls), 2)
+        self.assertEqual(rep_cap["budget"]["glide_calls_used"], 2)
+        self.assertTrue(rep_cap["budget"]["glide_budget_exhausted"])
+        self.assertEqual(rep_cap["archive_elites"], [])
+        self.assertEqual(rep_cap["held_out_report"], {})
+
+        # 8b. Mid-held-out budget exhaustion keeps elite in archive_elites but omits partial held_out_report
+        cli_ho, ho_calls = _make_stub_glide()
+        loc_ho, _ = _make_local_binding()
+        rep_ho = arena_loop.run_arena_loop(
+            backends=[loc_ho],
+            failure_mode="scope-discipline",
+            context_summary="Held-out budget cap test",
+            tuning_cases=scope_tuning[:2],
+            held_out_cases=scope_held[:2],
+            glide_scorer=arena_scorer.LiveGlideScorer(cli_ho, workers=1),
+            max_rounds=1,
+            max_glide_calls=3,  # 2 calls complete tuning, 1 call exhausts mid-held-out
+            candidates_per_backend=1,
+        )
+        self.assertTrue(rep_ho["ok"])
+        self.assertEqual(len(ho_calls), 3)
+        self.assertEqual(rep_ho["budget"]["glide_calls_used"], 3)
+        self.assertEqual(len(rep_ho["archive_elites"]), 1)
+        self.assertEqual(rep_ho["held_out_report"], {})
+
+        # 8c. CLI fail-closed exit 2 checks
+        loc_cli, _ = _make_local_binding()
+        with mock.patch.object(arena_loop, "parse_backend_spec", return_value=loc_cli):
+            # --controls-dir without --live-glide or --offline-replay -> exit 2
+            self.assertEqual(arena_loop.main(["--backend", "qwen4", "--controls-dir", str(controls_dir)]), 2)
+            # mutually exclusive --live-glide --offline-replay -> exit 2
+            self.assertEqual(arena_loop.main(["--backend", "qwen4", "--controls-dir", str(controls_dir), "--live-glide", "--offline-replay"]), 2)
+            # invalid --glide-workers -> exit 2
+            self.assertEqual(arena_loop.main(["--backend", "qwen4", "--controls-dir", str(controls_dir), "--live-glide", "--glide-workers", "9"]), 2)
+            # unknown/empty --failure-mode category -> exit 2
+            self.assertEqual(arena_loop.main(["--backend", "qwen4", "--controls-dir", str(controls_dir), "--offline-replay", "--failure-mode", "no-such-category"]), 2)
+
+        # 8d. Category filtering isolates only --failure-mode cases
+        seen_case_categories: list[set[str]] = []
+
+        def _capture_run(**kwargs: Any) -> dict[str, Any]:
+            all_c = list(kwargs.get("tuning_cases", ())) + list(kwargs.get("held_out_cases", ()))
+            seen_case_categories.append({c.category for c in all_c})
+            return {"ok": True, "auto_promoted": False, "rounds_completed": 0, "budget": {}, "backends": [], "archive_elites": [], "held_out_report": {}, "backend_errors": [], "rounds": [], "dead_ends_count": 0}
+
+        with mock.patch.object(arena_loop, "parse_backend_spec", return_value=loc_cli), mock.patch.object(arena_loop, "run_arena_loop", side_effect=_capture_run):
+            rc = arena_loop.main(["--backend", "qwen4", "--controls-dir", str(controls_dir), "--offline-replay", "--failure-mode", "mutant-triage"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen_case_categories, [{"mutant-triage"}])
+
+        # 8e. Hard-stop propagation via main(): exit 5 (RetentionHardStopError), exit 4 (ModelDriftError), exit 3 (WirePolicyError & unsafe --env-file)
+        cli_ret5, _ = _make_stub_glide(retention="stored")
+        with mock.patch.object(arena_loop, "parse_backend_spec", return_value=_make_local_binding()[0]), mock.patch.object(arena_loop.client_mod, "FastinoClient", return_value=cli_ret5):
+            self.assertEqual(arena_loop.main(["--backend", "qwen4", "--controls-dir", str(controls_dir), "--live-glide", "--glide-workers", "2", "--failure-mode", "scope-discipline"]), 5)
+
+        cli_drift4, _ = _make_stub_glide(serving_model="glide_ro99")
+        with mock.patch.object(arena_loop, "parse_backend_spec", return_value=_make_local_binding()[0]), mock.patch.object(arena_loop.client_mod, "FastinoClient", return_value=cli_drift4):
+            self.assertEqual(arena_loop.main(["--backend", "qwen4", "--controls-dir", str(controls_dir), "--live-glide", "--failure-mode", "scope-discipline"]), 4)
+
+        cli_nokey3, _ = _make_stub_glide(api_key="")
+        with mock.patch.object(arena_loop, "parse_backend_spec", return_value=_make_local_binding()[0]), mock.patch.object(arena_loop.client_mod, "FastinoClient", return_value=cli_nokey3):
+            self.assertEqual(arena_loop.main(["--backend", "qwen4", "--controls-dir", str(controls_dir), "--live-glide", "--failure-mode", "scope-discipline"]), 3)
+
+        # Unsafe --env-file checks -> exit 3 (inside repo, loose mode 0644, symlink) and safe 0600/0400 -> ok
+        with tempfile.TemporaryDirectory() as td:
+            outside = Path(td)
+            loose = outside / "loose.env"
+            loose.write_text(f"FASTINO_API_KEY={fake_key}\n", encoding="utf-8")
+            os.chmod(loose, 0o644)
+            self.assertEqual(arena_loop.main(["--backend", "qwen4", "--controls-dir", str(controls_dir), "--live-glide", "--env-file", str(loose)]), 3)
+
+            good = outside / "eval.env"
+            good.write_text(f"export FASTINO_API_KEY='{fake_key}'\n", encoding="utf-8")
+            os.chmod(good, 0o600)
+            loaded = arena_loop.load_env_file(good)
+            self.assertEqual(loaded["FASTINO_API_KEY"], fake_key)
+
+            os.chmod(good, 0o400)
+            self.assertEqual(arena_loop.load_env_file(good)["FASTINO_API_KEY"], fake_key)
+
+            sym = outside / "sym.env"
+            os.symlink(good, sym)
+            self.assertEqual(arena_loop.main(["--backend", "qwen4", "--controls-dir", str(controls_dir), "--live-glide", "--env-file", str(sym)]), 3)
+
+            # Inside-repo file rejected even if 0600
+            with self.assertRaises(arena.ArenaPolicyError) as ctx_in:
+                arena_loop.load_env_file(REPO_ROOT / "README.md")
+            self.assertEqual((ctx_in.exception.exit_code, ctx_in.exception.error_code), (3, "unsafe_env_file"))
 
 
 if __name__ == "__main__":

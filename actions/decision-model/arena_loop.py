@@ -18,37 +18,26 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, Sequence, Union
 
 try:
-    from . import arena as arena_mod, arena_backends as backends_mod, calibration as calibration_mod, privacy as privacy_mod, spec as spec_mod, telemetry as telemetry_mod
+    from . import arena as arena_mod, arena_backends as backends_mod, arena_scorer as scorer_mod, calibration as calibration_mod, client as client_mod, privacy as privacy_mod, spec as spec_mod, telemetry as telemetry_mod
 except ImportError:  # pragma: no cover - direct sys.path / CLI invocation
-    import arena as arena_mod, arena_backends as backends_mod, calibration as calibration_mod, privacy as privacy_mod, spec as spec_mod, telemetry as telemetry_mod  # type: ignore[no-redef]
+    import arena as arena_mod, arena_backends as backends_mod, arena_scorer as scorer_mod, calibration as calibration_mod, client as client_mod, privacy as privacy_mod, spec as spec_mod, telemetry as telemetry_mod  # type: ignore[no-redef]
 
 VALID_ROLES = frozenset({"generate", "critique", "sparring", "crossbreed"})
 LOCAL_PACKET_EXTENSIONS = frozenset({".json", ".xml", ".txt"})
 FORBIDDEN_LEDGER_KEYS = frozenset({"raw_diff", "diff_text", "api_key", "fastino_api_key", "secret", "prompt_text", "patch"})
 TUNING_BRIER_REJECT_THRESHOLD, DEFAULT_MAX_INGEST_BYTES = 0.50, 16_000
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 PathLike = Union[str, Path]
 
+_GlideBudgetStop = scorer_mod._GlideBudgetStop
+SpecEvalResult = scorer_mod.SpecEvalResult
 
-class _GlideBudgetStop(Exception):
-    pass
 
 class IngestedContext(NamedTuple):
     source: str
     data_tier: str
     summary: str
     byte_length: int
-
-class SpecEvalResult(NamedTuple):
-    spec_id: str
-    question_spec_hash: str
-    brier_score: float
-    case_probs: dict[str, float]
-    confident_count: int
-    confident_correct: int
-    confident_errors: int
-    unsure_count: int
-    error_diagnostics: tuple[dict[str, Any], ...] = ()
-    split_label: str = "tuning"
 
 GlideScorerFn = Callable[[spec_mod.QuestionSpec, Sequence[calibration_mod.ControlCase]], SpecEvalResult]
 
@@ -317,6 +306,72 @@ def _check_dominated_duplicate(archive: arena_mod.MapElitesArchive, peers: Seque
 def _spec_niche(spec_obj: spec_mod.QuestionSpec, fallback_mode: str) -> tuple[str, str, str]:
     return (spec_obj.category_slot or fallback_mode, "+".join(sorted(str(x).strip().lower() for x in spec_obj.state_slice.get("include", ()) if str(x).strip()))[:48] or "default_slice", spec_obj.shape)
 
+def load_env_file(path: PathLike, *, repo_roots: Sequence[PathLike] | None = None) -> dict[str, str]:
+    """Load container-only KEY=VALUE env file fail-closed (outside git, non-symlink, mode 0600/0400)."""
+    p = Path(path)
+    roots = tuple(Path(r) for r in repo_roots) if repo_roots is not None else calibration_mod._detect_git_roots()
+    if calibration_mod._is_inside_any(p, roots):
+        raise arena_mod.ArenaPolicyError(f"env file must live outside repository: {p}", error_code="unsafe_env_file")
+    cur = Path(os.path.abspath(p)).parent
+    while cur != cur.parent:
+        try:
+            ast = os.lstat(cur)
+        except OSError as exc:
+            raise arena_mod.ArenaPolicyError(f"env file ancestor unreadable: {cur}", error_code="unsafe_env_file") from exc
+        if stat.S_ISLNK(ast.st_mode) and str(cur) not in ("/var", "/tmp", "/etc"):
+            raise arena_mod.ArenaPolicyError(f"env file ancestor must not be a symlink: {cur}", error_code="unsafe_env_file")
+        cur = cur.parent
+    try:
+        st = os.lstat(p)
+    except OSError as exc:
+        raise arena_mod.ArenaPolicyError(f"env file unreadable: {p}", error_code="unsafe_env_file") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise arena_mod.ArenaPolicyError(f"env file must be a regular non-symlink file: {p}", error_code="unsafe_env_file")
+    fd = -1
+    try:
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise arena_mod.ArenaPolicyError(f"env file is not regular: {p}", error_code="unsafe_env_file")
+        mode = stat.S_IMODE(fst.st_mode)
+        if mode not in (0o600, 0o400):
+            raise arena_mod.ArenaPolicyError(
+                f"env file {p} has unsafe mode {oct(mode)[2:]} (must be 600 or 400)",
+                error_code="unsafe_env_file",
+            )
+        with os.fdopen(fd, "r", encoding="utf-8") as h:
+            fd = -1
+            content = h.read()
+    except arena_mod.ArenaPolicyError:
+        raise
+    except (OSError, UnicodeDecodeError) as exc:
+        raise arena_mod.ArenaPolicyError(f"cannot read env file: {p}", error_code="unsafe_env_file") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if not content.strip():
+        raise arena_mod.ArenaPolicyError(f"env file is empty: {p}", error_code="unsafe_env_file")
+    parsed: dict[str, str] = {}
+    for lineno, raw_line in enumerate(content.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            raise arena_mod.ArenaPolicyError(f"env file line {lineno} missing '='", error_code="unsafe_env_file")
+        key, val = line.split("=", 1)
+        key, val = key.strip(), val.strip()
+        if not _ENV_KEY_RE.match(key):
+            raise arena_mod.ArenaPolicyError(f"env file line {lineno} has invalid key", error_code="unsafe_env_file")
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        parsed[key] = val
+    if not parsed:
+        raise arena_mod.ArenaPolicyError(f"env file defines no entries: {p}", error_code="unsafe_env_file")
+    return parsed
+
+
 def default_offline_glide_scorer(spec_obj: spec_mod.QuestionSpec, cases: Sequence[calibration_mod.ControlCase]) -> SpecEvalResult:
     """Deterministic offline GLiDE replay scorer over ControlCase.replay answers."""
     if not cases: return SpecEvalResult(spec_obj.spec_id, spec_obj.question_spec_hash, 0.0, {}, 0, 0, 0, 0, (), "empty")
@@ -351,6 +406,13 @@ def run_arena_loop(
             raise arena_mod.ArenaPolicyError(f"case {c.case_id!r} forbidden in tuning/LLM loop", error_code="forbidden_split")
     safe_extra = assert_diagnostic_cases_allowed(extra_critique_diagnostics) if extra_critique_diagnostics else []
     scorer, by_id = glide_scorer or default_offline_glide_scorer, {b.backend_id: b for b in backends}
+    use_per_call_budget = isinstance(scorer, scorer_mod.LiveGlideScorer)
+    if use_per_call_budget:
+        scorer = scorer.with_budget(budget)
+    def _score_cases(sp: spec_mod.QuestionSpec, cases: Sequence[calibration_mod.ControlCase]) -> SpecEvalResult:
+        if not use_per_call_budget and not budget.try_consume_glide_call():
+            raise _GlideBudgetStop()
+        return scorer(sp, cases)
     if local_contexts and (any(c.data_tier != arena_mod.DATA_TIER_LOCAL_REAL for c in local_contexts) or not any(b.is_local for b in backends)):
         raise arena_mod.ArenaPolicyError("local_real contexts require DATA_TIER_LOCAL_REAL and a local backend", error_code="disallowed_data_tier")
     for bid, ctx in (backend_contexts or {}).items():
@@ -370,7 +432,14 @@ def run_arena_loop(
             if not budget.try_consume_frontier_call(): return None
         else: budget.record_local_call()
         try: return fn()
-        except (arena_mod.ArenaPolicyError, privacy_mod.PrivacyBlockError, calibration_mod.PrivateLockboxError): raise
+        except (
+            arena_mod.ArenaPolicyError,
+            privacy_mod.PrivacyBlockError,
+            calibration_mod.PrivateLockboxError,
+            client_mod.RetentionHardStopError,
+            client_mod.ModelDriftError,
+            client_mod.WirePolicyError,
+        ): raise
         except arena_mod.ArenaResponseError as exc:
             evt = {"round_index": round_idx, "stage": stage, "backend_id": binding.backend_id, "provider_kind": binding.backend.provider_kind, "error_code": exc.error_code}
             with err_lock:
@@ -385,8 +454,10 @@ def run_arena_loop(
         if not scr.passed or scr.spec is None:
             _log_dead(spec_id=scr.spec_id, question_spec_hash=scr.question_spec_hash, generator_model=binding.backend.model_id, stage=f"{stage_prefix}_screen", reason_code="principles_lint_failed" if scr.lint_report else "spec_validation_failed", lint_codes=[v.code for v in scr.lint_report.violations] if scr.lint_report else ["spec_validation_error"])
             return None
-        if not budget.try_consume_glide_call(): return None
-        ev = scorer(scr.spec, tuning_cases)
+        try:
+            ev = _score_cases(scr.spec, tuning_cases)
+        except _GlideBudgetStop:
+            return None
         if ev.error_diagnostics: assert_diagnostic_cases_allowed(ev.error_diagnostics)
         niche = _spec_niche(scr.spec, failure_mode)
         dup_id = _check_dominated_duplicate(archive, peers, arena_mod.ArchiveEntry(scr.spec.spec_id, scr.spec.question_spec_hash, niche, ev.brier_score, ev.case_probs), redundancy_threshold)
@@ -453,8 +524,7 @@ def run_arena_loop(
                     def _ablate_score(sp: spec_mod.QuestionSpec) -> float:
                         nonlocal best_sp, best_ev
                         if sp.question_spec_hash == base_h: return best_ev.brier_score
-                        if not budget.try_consume_glide_call(): raise _GlideBudgetStop()
-                        ev_a = scorer(sp, tuning_cases)
+                        ev_a = _score_cases(sp, tuning_cases)
                         if ev_a.error_diagnostics: assert_diagnostic_cases_allowed(ev_a.error_diagnostics)
                         if ev_a.brier_score <= cb_st.eval_result.brier_score + ablation_tolerance: best_sp, best_ev = sp, ev_a
                         return ev_a.brier_score
@@ -479,9 +549,13 @@ def run_arena_loop(
     for niche, elite in sorted(archive.elites().items()):
         meta = elite_meta.get(elite.spec_id)
         archive_elites.append({"spec_id": elite.spec_id, "question_spec_hash": elite.question_spec_hash, "niche": list(niche), "tuning_brier_score": elite.brier_score, "generator_model": meta.binding.backend.model_id if meta else "", "parent_spec_hashes": list(meta.parent_spec_hashes) if meta else [], "lifecycle": "experimental"})
-        if held_out_cases and meta is not None and budget.try_consume_glide_call():
-            ref = scorer(meta.spec, held_out_cases)
-            held_out_report[elite.spec_id] = {"brier_score": ref.brier_score, "confident_count": ref.confident_count, "confident_correct": ref.confident_correct, "confident_errors": ref.confident_errors, "unsure_count": ref.unsure_count, "case_count": len(held_out_cases), "private_case_count": priv_cnt}
+        if held_out_cases and meta is not None and not budget.glide_budget_exhausted:
+            try:
+                ref = _score_cases(meta.spec, held_out_cases)
+            except _GlideBudgetStop:
+                pass
+            else:
+                held_out_report[elite.spec_id] = {"brier_score": ref.brier_score, "confident_count": ref.confident_count, "confident_correct": ref.confident_correct, "confident_errors": ref.confident_errors, "unsure_count": ref.unsure_count, "case_count": len(held_out_cases), "private_case_count": priv_cnt}
     return {"ok": True, "auto_promoted": False, "rounds_completed": budget.rounds_completed, "budget": budget.snapshot(), "backends": [{"backend_id": b.backend_id, "provider_kind": b.backend.provider_kind, "model_id": b.backend.model_id, "family": b.family, "is_local": b.is_local} for b in backends], "archive_elites": archive_elites, "held_out_report": held_out_report, "backend_errors": backend_errors, "rounds": round_summaries, "dead_ends_count": len(dead_ends_ledger.load_entries()) if dead_ends_ledger is not None else 0}
 
 
@@ -519,15 +593,22 @@ def _run_self_test() -> dict[str, Any]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="5-stage cross-family Arena loop CLI (#98).")
+    p = argparse.ArgumentParser(description="5-stage cross-family Arena loop CLI (#98, #117).")
     for flag in ("--backend", "--role-backend"): p.add_argument(flag, action="append", default=[])
-    for flag in ("--gen-backend", "--critique-backend", "--sparring-backend", "--crossbreed-backend", "--local-repo", "--local-packets", "--controls-dir", "--private-dir", "--dead-ends", "--telemetry-dir"): p.add_argument(flag, default=None)
-    for flag, kw in (("--git-ref", {"default": "HEAD"}), ("--failure-mode", {"default": "scope-discipline"}), ("--context-summary", {"default": "Evaluate PR diff alignment against declared slice objective."}), ("--max-rounds", {"type": int, "default": 1}), ("--max-frontier-calls", {"type": int, "default": 8}), ("--max-glide-calls", {"type": int, "default": 32}), ("--offline-replay", {"action": "store_true"}), ("--self-test", {"action": "store_true"})): p.add_argument(flag, **kw)
+    for flag in ("--gen-backend", "--critique-backend", "--sparring-backend", "--crossbreed-backend", "--local-repo", "--local-packets", "--controls-dir", "--private-dir", "--dead-ends", "--telemetry-dir", "--env-file"): p.add_argument(flag, default=None)
+    for flag, kw in (("--git-ref", {"default": "HEAD"}), ("--failure-mode", {"default": "scope-discipline"}), ("--context-summary", {"default": "Evaluate PR diff alignment against declared slice objective."}), ("--max-rounds", {"type": int, "default": 1}), ("--max-frontier-calls", {"type": int, "default": 8}), ("--max-glide-calls", {"type": int, "default": 32}), ("--glide-workers", {"type": int, "default": scorer_mod.DEFAULT_WORKERS}), ("--live-glide", {"action": "store_true"}), ("--offline-replay", {"action": "store_true"}), ("--self-test", {"action": "store_true"})): p.add_argument(flag, **kw)
     args = p.parse_args(argv)
     try:
         if args.self_test:
             print(json.dumps(_run_self_test(), sort_keys=True))
             return 0
+        if args.live_glide and args.offline_replay:
+            raise ValueError("--live-glide and --offline-replay are mutually exclusive")
+        if args.glide_workers < 1 or args.glide_workers > scorer_mod.MAX_WORKERS:
+            raise ValueError(f"--glide-workers must be in 1..{scorer_mod.MAX_WORKERS}, got {args.glide_workers}")
+        if (args.controls_dir or args.private_dir) and not (args.live_glide or args.offline_replay):
+            raise ValueError("--controls-dir/--private-dir requires explicit --live-glide or --offline-replay")
+        loaded_env = load_env_file(args.env_file) if args.env_file else None
         specs, role_routes = list(args.backend) or ["qwen4"], {}
         for item in args.role_backend:
             if "=" not in item: raise arena_mod.ArenaPolicyError(f"invalid --role-backend {item!r}", error_code="invalid_role_route")
@@ -541,18 +622,36 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if val not in specs: specs.append(val)
         bindings = [parse_backend_spec(s) for s in dict.fromkeys(specs)]
         local_ctxs = (ingest_local_repo(args.local_repo, git_ref=args.git_ref) if args.local_repo else []) + (ingest_local_packets(args.local_packets) if args.local_packets else [])
-        tuning_cases, held_out_cases = split_control_cases(calibration_mod.load_control_bank(args.controls_dir, private_dir=args.private_dir).cases) if (args.controls_dir or args.private_dir or args.offline_replay) else ([], [])
-        report = run_arena_loop(backends=bindings, failure_mode=args.failure_mode, context_summary=args.context_summary, role_routes=role_routes or None, local_contexts=local_ctxs, tuning_cases=tuning_cases, held_out_cases=held_out_cases, dead_ends_ledger=DeadEndsLedger(args.dead_ends) if args.dead_ends else None, telemetry=telemetry_mod.TelemetryWriter(args.telemetry_dir) if args.telemetry_dir else None, max_rounds=args.max_rounds, max_frontier_calls=args.max_frontier_calls, max_glide_calls=args.max_glide_calls)
+        if args.controls_dir or args.private_dir or args.live_glide or args.offline_replay:
+            bank = calibration_mod.load_control_bank(args.controls_dir, private_dir=args.private_dir)
+            matched_cases = [c for c in bank.cases if c.category == args.failure_mode]
+            if not matched_cases:
+                raise ValueError(f"no control cases found matching --failure-mode={args.failure_mode!r}")
+            tuning_cases, held_out_cases = split_control_cases(matched_cases)
+        else:
+            tuning_cases, held_out_cases = [], []
+        if args.live_glide:
+            client_env = {**os.environ, **loaded_env} if loaded_env is not None else None
+            glide_client = client_mod.FastinoClient(env=client_env)
+            if hasattr(glide_client, "_read_api_key"):
+                glide_client._read_api_key()
+            glide_scorer: GlideScorerFn = scorer_mod.LiveGlideScorer(glide_client, workers=args.glide_workers)
+        else:
+            glide_scorer = default_offline_glide_scorer
+        report = run_arena_loop(backends=bindings, failure_mode=args.failure_mode, context_summary=args.context_summary, role_routes=role_routes or None, local_contexts=local_ctxs, tuning_cases=tuning_cases, held_out_cases=held_out_cases, dead_ends_ledger=DeadEndsLedger(args.dead_ends) if args.dead_ends else None, telemetry=telemetry_mod.TelemetryWriter(args.telemetry_dir) if args.telemetry_dir else None, glide_scorer=glide_scorer, max_rounds=args.max_rounds, max_frontier_calls=args.max_frontier_calls, max_glide_calls=args.max_glide_calls)
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0
-    except (arena_mod.ArenaPolicyError, privacy_mod.PrivacyBlockError, calibration_mod.PrivateLockboxError, telemetry_mod.TelemetryError) as exc:
+    except client_mod.RetentionHardStopError as exc:
+        print(json.dumps({"ok": False, "error_code": exc.error_code, "exit_code": 5}, sort_keys=True), file=sys.stderr)
+        return 5
+    except (arena_mod.ArenaPolicyError, privacy_mod.PrivacyBlockError, client_mod.WirePolicyError, calibration_mod.PrivateLockboxError, telemetry_mod.TelemetryError) as exc:
         print(json.dumps({"ok": False, "error_code": getattr(exc, "error_code", "policy_error"), "exit_code": 3}, sort_keys=True), file=sys.stderr)
         return 3
-    except arena_mod.ArenaResponseError as exc:
+    except (client_mod.ModelDriftError, arena_mod.ArenaResponseError) as exc:
         print(json.dumps({"ok": False, "error_code": exc.error_code, "exit_code": 4}, sort_keys=True), file=sys.stderr)
         return 4
-    except (calibration_mod.ControlLoadError, spec_mod.SpecValidationError, ValueError) as exc:
-        print(json.dumps({"ok": False, "error_code": "invalid_input", "detail": str(exc), "exit_code": 2}, sort_keys=True), file=sys.stderr)
+    except (calibration_mod.ControlLoadError, spec_mod.SpecValidationError, client_mod.BadRequestError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error_code": getattr(exc, "error_code", "invalid_input"), "detail": str(exc), "exit_code": 2}, sort_keys=True), file=sys.stderr)
         return 2
 
 
