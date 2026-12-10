@@ -1,0 +1,104 @@
+name: Bouncer Judge Privileged Decision Model Checks
+description: Evaluates Fastino GLiDE decision-model checks without executing PR code and emits isolated GitHub Check Runs.
+inputs:
+  repository:
+    description: GitHub repository owner/name
+    required: true
+  head-sha:
+    description: Authoritative 40-char commit SHA to attach Check Runs to
+    required: true
+  base-sha:
+    description: Authoritative base commit SHA for read-only git diff inspection
+    required: false
+    default: ""
+  pr-number:
+    description: Pull request number when available
+    required: false
+    default: ""
+  evidence-file:
+    description: Path to downloaded public-verdict-summary.json evidence file
+    required: true
+  output-dir:
+    description: Directory to write isolated check-runs.json output
+    required: false
+    default: ""
+  telemetry-dir:
+    description: Directory to write sanitized NDJSON telemetry streams
+    required: false
+    default: ""
+  publish-github:
+    description: Set to "true" to publish Check Runs to the GitHub Checks API
+    required: false
+    default: "false"
+  event-json:
+    description: Optional path to GitHub event payload JSON
+    required: false
+    default: ""
+  diff-file:
+    description: Optional path to precomputed diff JSON or unified diff
+    required: false
+    default: ""
+  contract-file:
+    description: Optional path to slice contract markdown or JSON
+    required: false
+    default: ""
+  mutants-file:
+    description: Optional path to surviving mutants JSON
+    required: false
+    default: ""
+  fail-on-red:
+    description: Set to "true" to fail the step even after publishing red Check Runs
+    required: false
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        DM_REPOSITORY: ${{ inputs.repository }}
+        DM_HEAD_SHA: ${{ inputs.head-sha }}
+        DM_BASE_SHA: ${{ inputs.base-sha }}
+        DM_PR_NUMBER: ${{ inputs.pr-number }}
+        DM_EVIDENCE_FILE: ${{ inputs.evidence-file }}
+        DM_OUTPUT_DIR: ${{ inputs.output-dir }}
+        DM_TELEMETRY_DIR: ${{ inputs.telemetry-dir }}
+        DM_PUBLISH_GITHUB: ${{ inputs.publish-github }}
+        DM_EVENT_JSON: ${{ inputs.event-json }}
+        DM_DIFF_FILE: ${{ inputs.diff-file }}
+        DM_CONTRACT_FILE: ${{ inputs.contract-file }}
+        DM_MUTANTS_FILE: ${{ inputs.mutants-file }}
+        DM_FAIL_ON_RED: ${{ inputs.fail-on-red }}
+      run: |
+        set -euo pipefail
+        args=(
+          --repository "$DM_REPOSITORY"
+          --head-sha "$DM_HEAD_SHA"
+          --base-sha "$DM_BASE_SHA"
+          --pr-number "$DM_PR_NUMBER"
+          --evidence-file "$DM_EVIDENCE_FILE"
+        )
+        if [ -n "$DM_OUTPUT_DIR" ]; then
+          args+=(--output-dir "$DM_OUTPUT_DIR")
+        fi
+        if [ -n "$DM_TELEMETRY_DIR" ]; then
+          args+=(--telemetry-dir "$DM_TELEMETRY_DIR")
+        fi
+        if [ -n "$DM_EVENT_JSON" ]; then
+          args+=(--event-json "$DM_EVENT_JSON")
+        fi
+        if [ -n "$DM_DIFF_FILE" ]; then
+          args+=(--diff-file "$DM_DIFF_FILE")
+        fi
+        if [ -n "$DM_CONTRACT_FILE" ]; then
+          args+=(--contract-file "$DM_CONTRACT_FILE")
+        fi
+        if [ -n "$DM_MUTANTS_FILE" ]; then
+          args+=(--mutants-file "$DM_MUTANTS_FILE")
+        fi
+        if [ "$DM_PUBLISH_GITHUB" = "true" ]; then
+          args+=(--publish-github)
+        fi
+        if [ "$DM_FAIL_ON_RED" = "true" ]; then
+          args+=(--fail-on-red)
+        fi
+        python3 -B "$GITHUB_ACTION_PATH/run_ci.py" "${args[@]}"
