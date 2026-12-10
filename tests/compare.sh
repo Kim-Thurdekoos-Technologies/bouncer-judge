@@ -12,11 +12,13 @@ ci_template="$repo_root/actions/judge/templates/ci.yml.template"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+passed=0
+
 run_case() {
-  local name=$1 want_code=$2 want_text=$3 dir=$4
+  local name=$1 want_code=$2 want_text=$3 dir=$4 cmp_bin=${5:-$compare}
   local out code
   set +e
-  out=$(cd "$dir" && "$compare" 2>&1)
+  out=$(cd "$dir" && "$cmp_bin" 2>&1)
   code=$?
   set -e
   if [ "$code" != "$want_code" ]; then
@@ -29,13 +31,15 @@ run_case() {
     printf '%s\n' "$out" >&2
     exit 1
   fi
+  passed=$((passed + 1))
   echo "  ok  $name"
 }
 
 make_bouncer_fixture() {
   local dir="$tmp/$1"
+  local src="${2:-$files_src}"
   mkdir -p "$dir/.github/workflows" "$dir/crates/bouncer-core" "$dir/crates/bouncer-cli"
-  cp -R "$files_src/." "$dir/"
+  cp -R "$src/." "$dir/"
 
   sed 's/__JUDGE_SHA__/a88a41453b9bfe68d7cabeb87c5a826f0362e792/' "$ci_template" \
     > "$dir/.github/workflows/ci.yml"
@@ -289,4 +293,94 @@ d=$(make_bouncer_fixture shadow-ignore)
 printf '*\n' > "$d/.ignore"
 run_case "shadow .ignore file fails" 1 "judge: UNKNOWN    .ignore" "$d"
 
-echo "compare tests: PASS (33/33)"
+# 23. Unknown files and symlinks under .github/workflows/ and symlinked ancestor dirs fail.
+d=$(make_bouncer_fixture rogue-workflow-yml)
+printf 'name: rogue\non: pull_request\n' > "$d/.github/workflows/rogue.yml"
+run_case "unknown .github/workflows/rogue.yml fails" 1 "judge: UNKNOWN    .github/workflows/rogue.yml" "$d"
+
+d=$(make_bouncer_fixture rogue-workflow-yaml)
+printf 'name: rogue\non: pull_request\n' > "$d/.github/workflows/rogue.yaml"
+run_case "unknown .github/workflows/rogue.yaml fails" 1 "judge: UNKNOWN    .github/workflows/rogue.yaml" "$d"
+
+d=$(make_bouncer_fixture nested-rogue-workflow)
+mkdir -p "$d/.github/workflows/sub"
+printf 'name: rogue\non: pull_request\n' > "$d/.github/workflows/sub/rogue.yml"
+run_case "nested unknown .github/workflows/sub/rogue.yml fails" 1 "judge: UNKNOWN    .github/workflows/sub/rogue.yml" "$d"
+
+d=$(make_bouncer_fixture symlink-ci-yml)
+cp "$d/.github/workflows/ci.yml" "$tmp/real-ci.yml"
+rm "$d/.github/workflows/ci.yml"
+ln -s "$tmp/real-ci.yml" "$d/.github/workflows/ci.yml"
+run_case "symlinked .github/workflows/ci.yml fails" 1 "judge: SYMLINK    .github/workflows/ci.yml" "$d"
+
+d=$(make_bouncer_fixture broken-symlink-workflow)
+ln -s "$tmp/does-not-exist.yml" "$d/.github/workflows/broken.yml"
+run_case "broken symlink inside .github/workflows fails" 1 "judge: SYMLINK    .github/workflows/broken.yml" "$d"
+
+d=$(make_bouncer_fixture dir-symlink-workflow)
+mkdir -p "$tmp/wf-dir-target"
+ln -s "$tmp/wf-dir-target" "$d/.github/workflows/sub-link"
+run_case "directory symlink inside .github/workflows fails" 1 "judge: SYMLINK    .github/workflows/sub-link" "$d"
+
+# 24. Staged judge with copied workflow files (project-board.yml, issues.yml, advisories.yml)
+# and scripts/guard.sh proves exact-comparison, rogue rejection, symlink protection, and unlocked
+# scripts/project-board-sync.sh parity.
+staged_judge="$tmp/staged-judge"
+mkdir -p "$staged_judge"
+cp -R "$repo_root/actions/judge/." "$staged_judge/"
+mkdir -p "$staged_judge/files/.github/workflows" "$staged_judge/files/scripts"
+for wf in project-board.yml issues.yml advisories.yml; do
+  if [ ! -f "$staged_judge/files/.github/workflows/$wf" ]; then
+    printf 'name: %s\non: workflow_dispatch\njobs:\n  noop:\n    runs-on: ubuntu-24.04-arm\n    steps:\n      - run: true\n' "${wf%.yml}" \
+      > "$staged_judge/files/.github/workflows/$wf"
+  fi
+done
+if [ ! -f "$staged_judge/files/scripts/guard.sh" ]; then
+  printf '#!/usr/bin/env bash\nset -euo pipefail\necho guard\n' \
+    > "$staged_judge/files/scripts/guard.sh"
+fi
+staged_compare="$staged_judge/compare.sh"
+staged_files="$staged_judge/files"
+
+d=$(make_bouncer_fixture staged-clean "$staged_files")
+run_case "staged workflow + guard.sh fixture passes" 0 "judge: PASS" "$d" "$staged_compare"
+
+d=$(make_bouncer_fixture staged-rogue-yml "$staged_files")
+printf 'name: rogue\non: pull_request\n' > "$d/.github/workflows/rogue.yml"
+run_case "staged fixture rejects unknown .github/workflows/rogue.yml" 1 "judge: UNKNOWN    .github/workflows/rogue.yml" "$d" "$staged_compare"
+
+for wf in project-board.yml issues.yml advisories.yml; do
+  d=$(make_bouncer_fixture "staged-tamper-${wf%.yml}" "$staged_files")
+  printf '\n# tamper\n' >> "$d/.github/workflows/$wf"
+  run_case "modified .github/workflows/$wf fails" 1 "judge: DIFFERENT  .github/workflows/$wf" "$d" "$staged_compare"
+done
+
+d=$(make_bouncer_fixture staged-tamper-guard "$staged_files")
+printf '\n# tamper\n' >> "$d/scripts/guard.sh"
+run_case "modified scripts/guard.sh fails" 1 "judge: DIFFERENT  scripts/guard.sh" "$d" "$staged_compare"
+
+d=$(make_bouncer_fixture staged-symlink-wf "$staged_files")
+rm "$d/.github/workflows/project-board.yml"
+ln -s "$staged_files/.github/workflows/project-board.yml" "$d/.github/workflows/project-board.yml"
+run_case "symlinked .github/workflows/project-board.yml fails" 1 "judge: SYMLINK    .github/workflows/project-board.yml" "$d" "$staged_compare"
+
+d=$(make_bouncer_fixture staged-symlink-guard "$staged_files")
+rm "$d/scripts/guard.sh"
+ln -s "$staged_files/scripts/guard.sh" "$d/scripts/guard.sh"
+run_case "symlinked scripts/guard.sh fails" 1 "judge: SYMLINK    scripts/guard.sh" "$d" "$staged_compare"
+
+d=$(make_bouncer_fixture staged-symlink-workflows-dir "$staged_files")
+mv "$d/.github/workflows" "$tmp/ext-workflows"
+ln -s "$tmp/ext-workflows" "$d/.github/workflows"
+run_case "symlinked .github/workflows directory fails" 1 "judge: SYMLINK    .github/workflows" "$d" "$staged_compare"
+
+d=$(make_bouncer_fixture staged-symlink-scripts-dir "$staged_files")
+mv "$d/scripts" "$tmp/ext-scripts"
+ln -s "$tmp/ext-scripts" "$d/scripts"
+run_case "symlinked scripts directory fails" 1 "judge: SYMLINK    scripts" "$d" "$staged_compare"
+
+d=$(make_bouncer_fixture staged-unlocked-board-sync "$staged_files")
+printf '#!/usr/bin/env bash\necho modified-board-sync\n' > "$d/scripts/project-board-sync.sh"
+run_case "modified unlocked scripts/project-board-sync.sh passes" 0 "judge: PASS" "$d" "$staged_compare"
+
+echo "compare tests: PASS ($passed/$passed)"

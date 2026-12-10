@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Compares the protected check files, Cargo.toml lints/safety policy, crate lint inheritance,
-# and caller workflow of the repository being judged against the judge's copies.
+# .github/workflows/ allowlist, and caller workflow of the repository being judged against the
+# judge's copies.
 # Runs in the top folder of the candidate repository. Exit code: 0 all match, 1 any mismatch.
 #
 # The exact file copies are in files/, at the same paths. files-from-commit names the commit of
@@ -29,12 +30,12 @@ done < <(cd "$copies" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)
 # These folders govern cargo and test execution. Any extra file or symlink
 # that the judge has no copy of is refused.
 for dir in .cargo .config; do
-  [ -d "$dir" ] || continue
   if [ -L "$dir" ]; then
     echo "judge: SYMLINK    $dir  (a protected folder may not be a symbolic link)"
     bad=1
     continue
   fi
+  [ -d "$dir" ] || continue
   while IFS= read -r path; do
     if [ -L "$path" ]; then
       echo "judge: SYMLINK    $path  (symbolic link inside protected folder)"
