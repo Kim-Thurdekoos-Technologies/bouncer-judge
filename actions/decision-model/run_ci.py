@@ -390,6 +390,7 @@ def _run_shadow_cohort(
                     deterministic_evidence=deterministic_evidence, diff_files=diff_files, pr_title=pr_title,
                     pr_body=pr_body, commit_messages=commit_messages, private_markers=private_markers,
                     thresholds_path=thresholds_path, spec_paths={qspec.category_slot: raw_path},
+                    categories=(qspec.category_slot,),
                     telemetry=telemetry, run_context=run_context, execution_mode="shadow",
                 )
                 evaluated += 1
@@ -477,7 +478,7 @@ def run_ci_checks(
             name=f"{checks_mod.CHECK_NAME_PREFIX}{slot}", head_sha=head_sha, conclusion="success" if is_pass else "failure",
             candidate_tree=candidate_tree, serving_model=cv.serving_model or noul_res.serving_model,
             confidence_band=cv.band, retention_header=_san_retention(noul_res.retention, hard_stop=retention_hard_stop),
-            request_id=noul_res.request_id, error_code=cv.error_code or (noul_res.error_code if not is_pass else None),
+            request_id=cv.request_id or noul_res.request_id, error_code=cv.error_code or (noul_res.error_code if not is_pass else None),
             spec_id=cv.spec_id, notice=RETENTION_HARD_STOP_NOTICE if retention_hard_stop else "",
             private_markers=private_markers, policy_path=policy_path,
         ))
