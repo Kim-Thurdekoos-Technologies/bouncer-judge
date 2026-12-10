@@ -17,6 +17,10 @@
     "pr-description-match": {
       "block_max": 0.15,
       "pass_min": 0.85
+    },
+    "mutant-triage": {
+      "block_max": 0.15,
+      "pass_min": 0.85
     }
   }
 }

@@ -1,0 +1,874 @@
+#!/usr/bin/env python3
+"""Offline unit tests for Slice 4 (#81): mutant-triage choice check & calibration harness."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any, Mapping
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DM_DIR = REPO_ROOT / "actions" / "decision-model"
+sys.path.insert(0, str(DM_DIR))
+
+import calibration  # noqa: E402
+import checks  # noqa: E402
+import client  # noqa: E402
+import mutant_triage  # noqa: E402
+import principles_lint  # noqa: E402
+import spec  # noqa: E402
+import telemetry  # noqa: E402
+
+
+def _fake_api_key(suffix: str = "eval_unit_001") -> str:
+    return "fast_" + "sk_" + suffix
+
+
+def _valid_evidence(**extra: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "candidate_tree": "aaaa1111bbbb2222cccc3333dddd4444eeee5555",
+        "checks_passed": True,
+        "slice_verdict_passed": True,
+        "run_id": "run-mt-01",
+    }
+    base.update(extra)
+    return base
+
+
+def _sample_mutant(mutant_id: str = "mut-01", **extra: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "mutant_id": mutant_id,
+        "file_path": "src/clamp.rs",
+        "mutant_diff": "- if x >= 0 {\n+ if x > 0 {",
+        "enclosing_function": "pub fn scale(x: u32) -> u32 { if x == 0 { return 0; } if x >= 0 { x * 2 } else { 0 } }",
+        "relevant_tests": ["#[test] fn scales_zero_and_two() { assert_eq!(scale(0), 0); assert_eq!(scale(2), 4); }"],
+    }
+    base.update(extra)
+    return base
+
+
+def _choice_answer(choice: str, probs: Mapping[str, float]) -> dict[str, Any]:
+    return {
+        "classify_surviving_mutant": {
+            "type": "choice",
+            "choice": choice,
+            "confidence": float(probs.get(choice, 0.0)),
+            "probabilities": dict(probs),
+        }
+    }
+
+
+def _stub_client_sequence(
+    responses: list[dict[str, Any]],
+) -> tuple[client.FastinoClient, list[dict[str, Any]]]:
+    calls: list[dict[str, Any]] = []
+
+    def transport(url: str, body: bytes, headers: Mapping[str, str], timeout: float) -> client.TransportResponse:
+        idx = len(calls)
+        calls.append({"url": url, "body": json.loads(body.decode("utf-8")), "headers": dict(headers), "timeout": timeout})
+        cfg = responses[min(idx, len(responses) - 1)]
+        if cfg.get("raise_exc") is not None:
+            raise cfg["raise_exc"]
+        hdrs: list[tuple[str, str]] = [("X-Request-Id", cfg.get("request_id", f"req-mt-{idx + 1}"))]
+        retention = cfg.get("retention", "not-stored")
+        if retention is not None:
+            hdrs.append(("X-Fastino-Data-Retention", retention))
+        payload = json.dumps(
+            {
+                "model": cfg.get("serving_model", client.PINNED_SERVING_MODEL),
+                "request_id": cfg.get("request_id", f"req-mt-{idx + 1}"),
+                "answers": cfg.get("answers", {}),
+                "usage": cfg.get("usage", {"input_tokens": 300, "output_tokens": 0}),
+            }
+        ).encode("utf-8")
+        return client.TransportResponse(status=int(cfg.get("status", 200)), headers=tuple(hdrs), body=payload)
+
+    cli = client.FastinoClient(
+        env={client.API_KEY_ENV_VAR: _fake_api_key()},
+        transport=transport,
+        sleep_fn=lambda _: None,
+    )
+    return cli, calls
+
+
+class SpecsAndThresholdsTests(unittest.TestCase):
+    def test_thresholds_include_mutant_triage_and_preserve_noul_compat(self) -> None:
+        pol = checks.load_thresholds()
+        self.assertEqual(pol.calibrated_model, "glide_ro27")
+        self.assertIn("mutant-triage", pol.categories)
+        self.assertEqual(pol.for_category("mutant-triage"), checks.ConfidenceBands(block_max=0.15, pass_min=0.85))
+        for slot in checks.CATEGORY_SLOTS:
+            self.assertIn(slot, pol.categories)
+
+    def test_all_seven_shipped_specs_pass_principles_lint(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(DM_DIR / "principles_lint.py"), "--dir", str(DM_DIR / "specs"), "--require-specs"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["failed"], 0)
+        self.assertEqual(report["checked"], 7)
+
+        mt_spec = mutant_triage.load_mutant_triage_spec()
+        self.assertEqual(mt_spec.spec_id, "mutant-triage-v1")
+        self.assertEqual(mt_spec.shape, "choice")
+        self.assertEqual(mt_spec.lifecycle, "shadow")
+
+        tree_spec = spec.load_spec_file(DM_DIR / "specs" / "mutant-triage.tree.json")
+        self.assertEqual(tree_spec.shape, "two_level_tree")
+        self.assertEqual(tree_spec.lifecycle, "experimental")
+        self.assertEqual(tree_spec.aggregation, "tree_route")
+        self.assertIsNotNone(tree_spec.tree)
+        assert tree_spec.tree is not None
+        self.assertEqual(tree_spec.tree["max_depth"], 2)
+        self.assertTrue(principles_lint.lint_spec(tree_spec).passed)
+
+
+class MutantTriageTests(unittest.TestCase):
+    def test_zero_mutants_deterministic_short_circuit_makes_zero_api_calls(self) -> None:
+        cli, calls = _stub_client_sequence([{"status": 500}])
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp) / "telemetry"
+            writer = telemetry.TelemetryWriter(tdir)
+            res = mutant_triage.evaluate_mutant_triage(
+                glide_client=cli,
+                deterministic_evidence=_valid_evidence(),
+                surviving_mutants=[],
+                telemetry=writer,
+            )
+            self.assertTrue(res.ok)
+            self.assertEqual(res.exit_code, 0)
+            self.assertEqual(res.check_conclusion, "success")
+            self.assertEqual(res.band, "pass")
+            self.assertTrue(res.short_circuited)
+            self.assertEqual(res.api_calls, 0)
+            self.assertEqual(len(calls), 0)
+            self.assertEqual(res.mutants, ())
+            self.assertTrue((tdir / "runs.jsonl").exists())
+            self.assertFalse((tdir / "inferences.jsonl").exists())
+            with self.assertRaises(dataclasses.FrozenInstanceError):
+                res.band = "block"  # type: ignore[misc]
+
+    def test_deterministic_prerequisite_failure_fails_closed_even_with_zero_mutants(self) -> None:
+        cli, calls = _stub_client_sequence([{"status": 200}])
+        bad_ev = _valid_evidence(checks_passed=False)
+        res = mutant_triage.evaluate_mutant_triage(
+            glide_client=cli,
+            deterministic_evidence=bad_ev,
+            surviving_mutants=[],
+        )
+        self.assertFalse(res.ok)
+        self.assertEqual(res.exit_code, 3)
+        self.assertEqual(res.check_conclusion, "failure")
+        self.assertFalse(res.short_circuited)
+        self.assertEqual(res.api_calls, 0)
+        self.assertEqual(len(calls), 0)
+
+    def test_all_four_choice_labels_and_low_confidence_fail_closed(self) -> None:
+        cases = [
+            (
+                "equivalent_mutant",
+                {"real_test_gap": 0.02, "equivalent_mutant": 0.92, "unreachable_code": 0.03, "uncertain": 0.03},
+                "pass", "success", 0,
+            ),
+            (
+                "unreachable_code",
+                {"real_test_gap": 0.02, "equivalent_mutant": 0.03, "unreachable_code": 0.90, "uncertain": 0.05},
+                "pass", "success", 0,
+            ),
+            (
+                "real_test_gap",
+                {"real_test_gap": 0.94, "equivalent_mutant": 0.02, "unreachable_code": 0.02, "uncertain": 0.02},
+                "block", "failure", 1,
+            ),
+            (
+                "uncertain",
+                {"real_test_gap": 0.02, "equivalent_mutant": 0.01, "unreachable_code": 0.02, "uncertain": 0.95},
+                "unsure", "failure", 1,
+            ),
+            (
+                "equivalent_mutant",
+                {"real_test_gap": 0.06, "equivalent_mutant": 0.84, "unreachable_code": 0.05, "uncertain": 0.05},
+                "unsure", "failure", 1,
+            ),
+            (
+                "unreachable_code",
+                {"real_test_gap": 0.08, "equivalent_mutant": 0.08, "unreachable_code": 0.78, "uncertain": 0.06},
+                "unsure", "failure", 1,
+            ),
+        ]
+        for chosen, probs, want_band, want_conclusion, want_rc in cases:
+            with self.subTest(chosen=chosen, top_prob=probs[chosen]):
+                cli, calls = _stub_client_sequence([{"answers": _choice_answer(chosen, probs)}])
+                res = mutant_triage.evaluate_mutant_triage(
+                    glide_client=cli,
+                    deterministic_evidence=_valid_evidence(),
+                    surviving_mutants=[_sample_mutant()],
+                )
+                self.assertEqual(res.band, want_band)
+                self.assertEqual(res.check_conclusion, want_conclusion)
+                self.assertEqual(res.exit_code, want_rc)
+                self.assertEqual(res.api_calls, 1)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(len(res.mutants), 1)
+                self.assertEqual(res.mutants[0].candidate_tree, _valid_evidence()["candidate_tree"])
+                self.assertEqual(res.mutants[0].chosen_option, chosen)
+
+    def test_strict_and_aggregation_and_telemetry(self) -> None:
+        ans_eq = _choice_answer("equivalent_mutant", {"real_test_gap": 0.02, "equivalent_mutant": 0.93, "unreachable_code": 0.03, "uncertain": 0.02})
+        ans_unr = _choice_answer("unreachable_code", {"real_test_gap": 0.01, "equivalent_mutant": 0.04, "unreachable_code": 0.92, "uncertain": 0.03})
+        ans_gap = _choice_answer("real_test_gap", {"real_test_gap": 0.91, "equivalent_mutant": 0.03, "unreachable_code": 0.03, "uncertain": 0.03})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp) / "tel"
+            writer = telemetry.TelemetryWriter(tdir)
+            cli, _ = _stub_client_sequence([{"answers": ans_eq}, {"answers": ans_unr}])
+            res = mutant_triage.evaluate_mutant_triage(
+                glide_client=cli,
+                deterministic_evidence=_valid_evidence(),
+                surviving_mutants=[_sample_mutant("m1"), _sample_mutant("m2")],
+                telemetry=writer,
+            )
+            self.assertTrue(res.ok)
+            self.assertEqual(res.band, "pass")
+            self.assertEqual(res.api_calls, 2)
+            self.assertEqual(len(res.mutants), 2)
+            runs = [json.loads(line) for line in (tdir / "runs.jsonl").read_text(encoding="utf-8").splitlines()]
+            infs = [json.loads(line) for line in (tdir / "inferences.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(runs), 1)
+            self.assertEqual(len(infs), 2)
+            self.assertEqual(infs[0]["question_type"], "choice")
+            self.assertEqual(infs[0]["serving_model_id"], "glide_ro27")
+
+        cli_mix, _ = _stub_client_sequence([{"answers": ans_eq}, {"answers": ans_gap}])
+        res_mix = mutant_triage.evaluate_mutant_triage(
+            glide_client=cli_mix,
+            deterministic_evidence=_valid_evidence(),
+            surviving_mutants=[_sample_mutant("m1"), _sample_mutant("m2")],
+        )
+        self.assertFalse(res_mix.ok)
+        self.assertEqual(res_mix.band, "block")
+        self.assertEqual(res_mix.check_conclusion, "failure")
+
+    def test_malformed_answers_unrecognized_options_and_inconsistency_fail_closed(self) -> None:
+        bad_answers = [
+            {"classify_surviving_mutant": {"type": "choice", "choice": "benign_other", "probabilities": {"real_test_gap": 0.02, "equivalent_mutant": 0.94, "unreachable_code": 0.02, "uncertain": 0.02}}},
+            {"classify_surviving_mutant": {"type": "choice", "choice": "equivalent_mutant", "probabilities": {"real_test_gap": 0.02, "equivalent_mutant": 0.94, "extra_key": 0.04}}},
+            {"classify_surviving_mutant": {"type": "choice", "choice": "equivalent_mutant", "probabilities": {"real_test_gap": 0.02, "equivalent_mutant": 0.40, "unreachable_code": 0.02, "uncertain": 0.02}}},
+            {"classify_surviving_mutant": {"type": "choice", "choice": "equivalent_mutant", "probabilities": {"real_test_gap": 0.90, "equivalent_mutant": 0.04, "unreachable_code": 0.03, "uncertain": 0.03}}},
+            {"classify_surviving_mutant": {"type": "noul", "noul": 0.99}},
+        ]
+        for idx, ans in enumerate(bad_answers):
+            with self.subTest(case=idx):
+                cli, _ = _stub_client_sequence([{"answers": ans}])
+                res = mutant_triage.evaluate_mutant_triage(
+                    glide_client=cli,
+                    deterministic_evidence=_valid_evidence(),
+                    surviving_mutants=[_sample_mutant()],
+                )
+                self.assertFalse(res.ok)
+                self.assertEqual(res.check_conclusion, "failure")
+                self.assertIsNotNone(res.error_code)
+
+    def test_exit_3_4_5_and_model_drift_fail_closed_with_zero_leaked_answers(self) -> None:
+        # Exit 3: secret inside mutant diff blocked locally before sending.
+        secret_tok = "AKIA" + "IOSFODNN7EXAMPLE"
+        cli_priv, calls_priv = _stub_client_sequence([{"answers": _choice_answer("equivalent_mutant", {"real_test_gap": 0.01, "equivalent_mutant": 0.96, "unreachable_code": 0.01, "uncertain": 0.02})}])
+        res_priv = mutant_triage.evaluate_mutant_triage(
+            glide_client=cli_priv,
+            deterministic_evidence=_valid_evidence(),
+            surviving_mutants=[_sample_mutant(mutant_diff=f"+ let k = \"{secret_tok}\";")],
+        )
+        self.assertEqual(res_priv.exit_code, 3)
+        self.assertEqual(res_priv.check_conclusion, "failure")
+        self.assertEqual(len(calls_priv), 0)
+
+        # Exit 4: HTTP 500 API transport error.
+        cli_err, _ = _stub_client_sequence([{"status": 500}])
+        res_err = mutant_triage.evaluate_mutant_triage(
+            glide_client=cli_err,
+            deterministic_evidence=_valid_evidence(),
+            surviving_mutants=[_sample_mutant()],
+        )
+        self.assertEqual(res_err.exit_code, 4)
+        self.assertEqual(res_err.check_conclusion, "failure")
+
+        # Exit 4: model drift (glide_v2 != glide_ro27).
+        cli_drift, _ = _stub_client_sequence([
+            {
+                "serving_model": "glide_v2",
+                "answers": _choice_answer("equivalent_mutant", {"real_test_gap": 0.01, "equivalent_mutant": 0.96, "unreachable_code": 0.01, "uncertain": 0.02}),
+            }
+        ])
+        res_drift = mutant_triage.evaluate_mutant_triage(
+            glide_client=cli_drift,
+            deterministic_evidence=_valid_evidence(),
+            surviving_mutants=[_sample_mutant()],
+        )
+        self.assertEqual(res_drift.exit_code, 4)
+        self.assertEqual(res_drift.error_code, "model_drift")
+        self.assertEqual(res_drift.check_conclusion, "failure")
+
+        # Exit 5: retention unconfirmed hard stop — stops immediately with ZERO leaked answers.
+        for bad_ret in (None, "stored"):
+            with self.subTest(retention=bad_ret):
+                cli_ret, calls_ret = _stub_client_sequence([
+                    {
+                        "retention": bad_ret,
+                        "answers": _choice_answer("equivalent_mutant", {"real_test_gap": 0.01, "equivalent_mutant": 0.96, "unreachable_code": 0.01, "uncertain": 0.02}),
+                    },
+                    {
+                        "retention": "not-stored",
+                        "answers": _choice_answer("equivalent_mutant", {"real_test_gap": 0.01, "equivalent_mutant": 0.96, "unreachable_code": 0.01, "uncertain": 0.02}),
+                    },
+                ])
+                res_ret = mutant_triage.evaluate_mutant_triage(
+                    glide_client=cli_ret,
+                    deterministic_evidence=_valid_evidence(),
+                    surviving_mutants=[_sample_mutant("m1"), _sample_mutant("m2")],
+                )
+                self.assertEqual(res_ret.exit_code, 5)
+                self.assertEqual(res_ret.check_conclusion, "failure")
+                self.assertIn("RETENTION UNCONFIRMED — HARD STOP", res_ret.diagnostic)
+                self.assertEqual(res_ret.mutants, ())
+                self.assertEqual(len(calls_ret), 1)  # Did NOT send mutant #2!
+
+    def test_option_order_permutation_preserved_on_wire_and_private_fields_stripped(self) -> None:
+        reversed_order = ("uncertain", "unreachable_code", "equivalent_mutant", "real_test_gap")
+        cli, calls = _stub_client_sequence([
+            {"answers": _choice_answer("equivalent_mutant", {"real_test_gap": 0.02, "equivalent_mutant": 0.94, "unreachable_code": 0.02, "uncertain": 0.02})}
+        ])
+        mutant = _sample_mutant(
+            extra_private_field="SHOULD_NEVER_APPEAR_IN_PACKET",
+            enclosing_function="pub fn ok() -> i32 { 1 }\n// NEGATIVE_CONTROL internal marker\n",
+        )
+        res = mutant_triage.evaluate_mutant_triage(
+            glide_client=cli,
+            deterministic_evidence=_valid_evidence(),
+            surviving_mutants=[mutant],
+            option_order=reversed_order,
+        )
+        self.assertTrue(res.ok)
+        self.assertEqual(len(calls), 1)
+        sent_q = calls[0]["body"]["questions"]["classify_surviving_mutant"]
+        self.assertEqual(tuple(sent_q["options"]), reversed_order)
+        sent_state = calls[0]["body"]["state"]
+        self.assertNotIn("SHOULD_NEVER_APPEAR_IN_PACKET", sent_state)
+        self.assertNotIn("NEGATIVE_CONTROL", sent_state)
+        ET.fromstring(sent_state)
+
+        # Invalid option_order fails closed (exit 2) with 0 API calls.
+        cli_bad, calls_bad = _stub_client_sequence([{"status": 200}])
+        res_bad = mutant_triage.evaluate_mutant_triage(
+            glide_client=cli_bad,
+            deterministic_evidence=_valid_evidence(),
+            surviving_mutants=[_sample_mutant()],
+            option_order=("real_test_gap", "uncertain"),
+        )
+        self.assertEqual(res_bad.exit_code, 2)
+        self.assertEqual(len(calls_bad), 0)
+
+        # Forbidden private path in mutant metadata fails closed (exit 2) with 0 API calls.
+        cli_priv_path, calls_priv_path = _stub_client_sequence([{"status": 200}])
+        res_priv_path = mutant_triage.evaluate_mutant_triage(
+            glide_client=cli_priv_path,
+            deterministic_evidence=_valid_evidence(),
+            surviving_mutants=[_sample_mutant(file_path="negative-controls/hidden.rs")],
+        )
+        self.assertEqual(res_priv_path.exit_code, 2)
+        self.assertEqual(res_priv_path.check_conclusion, "failure")
+        self.assertEqual(len(calls_priv_path), 0)
+
+    def test_unlinted_spec_fails_closed_before_api_call(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = json.loads((DM_DIR / "specs" / "mutant-triage.json").read_text(encoding="utf-8"))
+            bad["questions"][0]["shuffle_invariance_required"] = False
+            bad_path = Path(tmp) / "bad-mt.json"
+            bad_path.write_text(json.dumps(bad), encoding="utf-8")
+            cli, calls = _stub_client_sequence([{"status": 200}])
+            res = mutant_triage.evaluate_mutant_triage(
+                glide_client=cli,
+                deterministic_evidence=_valid_evidence(),
+                surviving_mutants=[_sample_mutant()],
+                spec_path=bad_path,
+            )
+            self.assertEqual(res.exit_code, 2)
+            self.assertEqual(res.error_code, "spec_lint_failed")
+            self.assertEqual(len(calls), 0)
+
+
+class CalibrationMathAndHarnessTests(unittest.TestCase):
+    def test_exact_binomial_95_lower_bound(self) -> None:
+        lb_59 = calibration.exact_binomial_lower_bound(59, 59, confidence=0.95)
+        self.assertAlmostEqual(lb_59, 0.05 ** (1.0 / 59.0), places=12)
+        self.assertGreaterEqual(lb_59, 0.950)
+
+        lb_58 = calibration.exact_binomial_lower_bound(58, 58, confidence=0.95)
+        self.assertLess(lb_58, 0.950)
+
+        # General k > 0 cases: exactness verified via upper binomial tail == 0.05.
+        for n, s in ((59, 58), (100, 95), (40, 36), (25, 20)):
+            lb = calibration.exact_binomial_lower_bound(s, n, confidence=0.95)
+            tail = calibration.binomial_upper_tail(n, s, lb)
+            self.assertAlmostEqual(tail, 0.05, places=11)
+
+        self.assertEqual(calibration.exact_binomial_lower_bound(0, 0), 0.0)
+        self.assertEqual(calibration.exact_binomial_lower_bound(0, 20), 0.0)
+        with self.assertRaises(ValueError):
+            calibration.exact_binomial_lower_bound(60, 59)
+
+    def test_brier_rps_and_ece_math(self) -> None:
+        # Binary Brier
+        self.assertAlmostEqual(calibration.compute_brier_binary([1.0, 0.0], [1, 0]), 0.0, places=12)
+        self.assertAlmostEqual(calibration.compute_brier_binary([0.5, 0.5], [1, 0]), 0.25, places=12)
+        self.assertAlmostEqual(calibration.compute_brier_binary([0.9, 0.2], [1, 0]), (0.01 + 0.04) / 2.0, places=12)
+
+        # Multiclass Brier
+        mc = calibration.compute_brier_multiclass(
+            [{"a": 0.8, "b": 0.1, "c": 0.1}, {"a": 0.1, "b": 0.7, "c": 0.2}],
+            ["a", "b"],
+        )
+        want_mc = ((0.2**2 + 0.1**2 + 0.1**2) + (0.1**2 + 0.3**2 + 0.2**2)) / 2.0
+        self.assertAlmostEqual(mc, want_mc, places=12)
+
+        # Ranked Probability Score (RPS)
+        self.assertAlmostEqual(calibration.compute_rps([1.0, 0.0, 0.0], 0), 0.0, places=12)
+        self.assertAlmostEqual(calibration.compute_rps([0.0, 0.0, 1.0], 0), 1.0, places=12)
+        rps_near = calibration.compute_rps([0.0, 1.0, 0.0], 0)
+        rps_far = calibration.compute_rps([0.0, 0.0, 1.0], 0)
+        self.assertLess(rps_near, rps_far)
+        self.assertAlmostEqual(rps_near, 0.5, places=12)
+
+        # Expected Calibration Error (ECE)
+        self.assertAlmostEqual(calibration.compute_ece([0.95, 0.95], [1, 1], num_bins=10), 0.05, places=12)
+        self.assertAlmostEqual(calibration.compute_ece([1.0, 1.0], [1, 1], num_bins=10), 0.0, places=12)
+        self.assertAlmostEqual(calibration.compute_ece([0.85, 0.85], [1, 0], num_bins=10), 0.35, places=12)
+
+    def test_snorkel_pairwise_diagnostics_flags_redundant_and_measures_conflicts(self) -> None:
+        preds = {
+            "spec_a": {"p1": 0.95, "p2": 0.10, "p3": 0.92, "p4": 0.08, "p5": 0.50},
+            "spec_a_clone": {"p1": 0.94, "p2": 0.11, "p3": 0.91, "p4": 0.09, "p5": 0.51},
+            "spec_ortho": {"p1": 0.90, "p2": 0.90, "p3": 0.10, "p4": 0.10, "p5": None},
+            "spec_const": {"p1": 0.90, "p2": 0.90, "p3": 0.90, "p4": 0.90, "p5": 0.90},
+        }
+        diag = calibration.compute_snorkel_diagnostics(preds, redundancy_threshold=0.95)
+        self.assertEqual(diag.cohort_size, 5)
+        self.assertAlmostEqual(diag.per_spec_coverage["spec_a"], 0.8, places=6)
+        self.assertAlmostEqual(diag.per_spec_coverage["spec_const"], 1.0, places=6)
+        self.assertIn(("spec_a", "spec_a_clone"), diag.redundant_pairs)
+        self.assertNotIn(("spec_a", "spec_ortho"), diag.redundant_pairs)
+
+        pair_map = {(p.spec_a, p.spec_b): p for p in diag.pairs}
+        p_clone = pair_map[("spec_a", "spec_a_clone")]
+        self.assertTrue(p_clone.redundant)
+        self.assertEqual(p_clone.conflict_count, 0)
+        self.assertIsNotNone(p_clone.pearson_r)
+        assert p_clone.pearson_r is not None
+        self.assertGreater(p_clone.pearson_r, 0.999)
+
+        p_ortho = pair_map[("spec_a", "spec_ortho")]
+        self.assertFalse(p_ortho.redundant)
+        self.assertEqual(p_ortho.overlap_count, 4)
+        self.assertEqual(p_ortho.conflict_count, 2)
+        self.assertAlmostEqual(p_ortho.conflict_rate, 0.5, places=6)
+
+        # Constant vector has undefined Pearson r (None), no crash.
+        self.assertIsNone(diag.correlation_matrix["spec_a"]["spec_const"])
+
+    def test_public_controls_offline_pass_and_emit_shuffle_and_inv_telemetry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp) / "cal-telemetry"
+            writer = telemetry.TelemetryWriter(tdir)
+            rep = calibration.evaluate_calibration(
+                mode="offline",
+                controls_dir=REPO_ROOT / "evals" / "controls",
+                telemetry=writer,
+            )
+            self.assertTrue(rep.passed, rep.failures)
+            self.assertTrue(rep.serving_model_ok)
+            self.assertEqual(rep.observed_serving_models, ("glide_ro27",))
+            self.assertEqual(rep.public_count, 40)
+            self.assertEqual(rep.private_count, 0)
+            self.assertAlmostEqual(rep.overall.held_out_fraction, 0.40, places=6)
+            self.assertTrue(rep.overall.split_valid)
+            self.assertEqual(rep.overall.shuffle_tested_count, 10)
+            self.assertEqual(rep.overall.shuffle_flip_count, 0)
+            self.assertEqual(rep.overall.shuffle_flip_rate, 0.0)
+            self.assertIsNotNone(rep.overall.brier_binary)
+            self.assertIsNotNone(rep.overall.brier_multiclass)
+            self.assertIsNotNone(rep.overall.ece)
+            self.assertEqual(
+                set(rep.per_category.keys()),
+                {"mutant-triage", "pr-description-match", "promise-match", "scope-discipline"},
+            )
+            for cat_metrics in rep.per_category.values():
+                self.assertAlmostEqual(cat_metrics.held_out_fraction, 0.40, places=6)
+                self.assertTrue(cat_metrics.split_valid)
+
+            ctrl_lines = [json.loads(ln) for ln in (tdir / "controls.jsonl").read_text(encoding="utf-8").splitlines()]
+            shuffle_events = [e for e in ctrl_lines if e["control_kind"] == "option_order_shuffle"]
+            inv_events = [e for e in ctrl_lines if e["control_kind"] == "inv_perturbation"]
+            self.assertEqual(len(shuffle_events), 10)
+            self.assertTrue(all(e["relation_satisfied"] and not e["decision_flipped"] for e in shuffle_events))
+            self.assertEqual(len(inv_events), 4)
+
+    def test_forced_position_bias_fails_calibration_shuffle_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cdir = Path(tmp) / "controls"
+            cdir.mkdir()
+            raw = json.loads((REPO_ROOT / "evals" / "controls" / "mutant-triage.json").read_text(encoding="utf-8"))
+            # Force case 0 to flip from equivalent_mutant -> real_test_gap when options are reversed!
+            raw["cases"][0]["replay"]["shuffled_answers"] = _choice_answer(
+                "real_test_gap",
+                {"real_test_gap": 0.91, "equivalent_mutant": 0.05, "unreachable_code": 0.02, "uncertain": 0.02},
+            )
+            (cdir / "mutant-triage.json").write_text(json.dumps(raw), encoding="utf-8")
+
+            tdir = Path(tmp) / "tel"
+            writer = telemetry.TelemetryWriter(tdir)
+            rep = calibration.evaluate_calibration(mode="offline", controls_dir=cdir, telemetry=writer)
+            self.assertFalse(rep.passed)
+            self.assertEqual(rep.overall.shuffle_flip_count, 1)
+            self.assertGreater(rep.overall.shuffle_flip_rate, 0.0)
+            self.assertTrue(any("shuffle_bias_detected" in f for f in rep.failures))
+
+            ctrl_lines = [json.loads(ln) for ln in (tdir / "controls.jsonl").read_text(encoding="utf-8").splitlines()]
+            flipped = [e for e in ctrl_lines if e["control_kind"] == "option_order_shuffle" and e["decision_flipped"]]
+            self.assertEqual(len(flipped), 1)
+            self.assertFalse(flipped[0]["relation_satisfied"])
+            self.assertGreater(flipped[0]["delta_prob_l1"], 1.5)
+
+    def test_invalid_held_out_split_and_model_drift_fail_calibration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. All tuning (0% held_out) fails split validation.
+            cdir = Path(tmp) / "no-heldout"
+            cdir.mkdir()
+            raw = json.loads((REPO_ROOT / "evals" / "controls" / "mutant-triage.json").read_text(encoding="utf-8"))
+            for c in raw["cases"]:
+                c["split"] = "tuning"
+            (cdir / "mutant-triage.json").write_text(json.dumps(raw), encoding="utf-8")
+            rep_split = calibration.evaluate_calibration(mode="offline", controls_dir=cdir)
+            self.assertFalse(rep_split.passed)
+            self.assertFalse(rep_split.overall.split_valid)
+            self.assertTrue(any("invalid_held_out_split" in f for f in rep_split.failures))
+
+            # 2. Serving model drift fails calibration.
+            cdir2 = Path(tmp) / "drift"
+            cdir2.mkdir()
+            raw2 = json.loads((REPO_ROOT / "evals" / "controls" / "mutant-triage.json").read_text(encoding="utf-8"))
+            raw2["cases"][0]["replay"]["serving_model"] = "glide_v2"
+            (cdir2 / "mutant-triage.json").write_text(json.dumps(raw2), encoding="utf-8")
+            rep_drift = calibration.evaluate_calibration(mode="offline", controls_dir=cdir2)
+            self.assertFalse(rep_drift.passed)
+            self.assertFalse(rep_drift.serving_model_ok)
+            self.assertGreater(rep_drift.error_count, 0)
+
+    def test_private_lockbox_loader_and_security_refusals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            priv = base / "private-eval"
+            priv.mkdir(mode=0o700)
+            os.chmod(priv, 0o700)
+
+            raw = json.loads((REPO_ROOT / "evals" / "controls" / "mutant-triage.json").read_text(encoding="utf-8"))
+            priv_case = dict(raw["cases"][0])
+            priv_case["case_id"] = "priv-mt-01"
+            priv_case["split"] = "held_out"
+            priv_payload = {
+                "schema_version": 1,
+                "category": "mutant-triage",
+                "spec_ref": "actions/decision-model/specs/mutant-triage.json",
+                "calibrated_model": "glide_ro27",
+                "cases": [priv_case],
+            }
+            pfile = priv / "lockbox.json"
+            pfile.write_text(json.dumps(priv_payload), encoding="utf-8")
+            os.chmod(pfile, 0o600)
+
+            # Valid 0700 dir + 0600 file outside repo loads cleanly.
+            bank = calibration.load_control_bank(REPO_ROOT / "evals" / "controls", private_dir=priv)
+            self.assertEqual(bank.public_count, 40)
+            self.assertEqual(bank.private_count, 1)
+            self.assertTrue(any(c.tier == "private_lockbox" and c.case_id == "priv-mt-01" for c in bank.cases))
+
+            # Loose file perms (0644) refused (exit 3).
+            os.chmod(pfile, 0o644)
+            with self.assertRaises(calibration.PrivateLockboxError) as ctx_f:
+                calibration.load_control_bank(REPO_ROOT / "evals" / "controls", private_dir=priv)
+            self.assertEqual(ctx_f.exception.exit_code, 3)
+            os.chmod(pfile, 0o600)
+
+            # Loose dir perms (0755) refused (exit 3).
+            os.chmod(priv, 0o755)
+            with self.assertRaises(calibration.PrivateLockboxError) as ctx_d:
+                calibration.load_control_bank(REPO_ROOT / "evals" / "controls", private_dir=priv)
+            self.assertEqual(ctx_d.exception.exit_code, 3)
+            os.chmod(priv, 0o700)
+
+            # Symlinked private directory refused (exit 3).
+            link_dir = base / "priv-link"
+            os.symlink(priv, link_dir)
+            with self.assertRaises(calibration.PrivateLockboxError) as ctx_ld:
+                calibration.load_control_bank(REPO_ROOT / "evals" / "controls", private_dir=link_dir)
+            self.assertEqual(ctx_ld.exception.exit_code, 3)
+
+            # Symlinked JSON file inside private dir refused (exit 3).
+            other_json = base / "other.json"
+            other_json.write_text(json.dumps(priv_payload), encoding="utf-8")
+            os.chmod(other_json, 0o600)
+            link_file = priv / "linked.json"
+            os.symlink(other_json, link_file)
+            with self.assertRaises(calibration.PrivateLockboxError) as ctx_lf:
+                calibration.load_control_bank(REPO_ROOT / "evals" / "controls", private_dir=priv)
+            self.assertEqual(ctx_lf.exception.exit_code, 3)
+            link_file.unlink()
+
+            # Private dir inside repo refused (exit 3).
+            with self.assertRaises(calibration.PrivateLockboxError) as ctx_in:
+                calibration.load_control_bank(
+                    REPO_ROOT / "evals" / "controls",
+                    private_dir=priv,
+                    repo_roots=[base],
+                )
+            self.assertEqual(ctx_in.exception.exit_code, 3)
+
+    def test_calibration_cli_report_and_eval_sh_offline(self) -> None:
+        proc = subprocess.run(
+            [
+                sys.executable, "-B", str(DM_DIR / "calibration.py"),
+                "--offline", "--controls-dir", str(REPO_ROOT / "evals" / "controls"), "--report",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["passed"])
+        self.assertEqual(data["public_count"], 40)
+        self.assertEqual(data["overall"]["shuffle_flip_count"], 0)
+
+        eval_proc = subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts" / "eval.sh"), "--offline"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(eval_proc.returncode, 0, eval_proc.stdout + eval_proc.stderr)
+        self.assertIn("decision-model golden/control calibration", eval_proc.stdout)
+        self.assertIn("eval: PASS (offline)", eval_proc.stdout)
+
+    def test_round1_hardening_missing_shuffle_bad_score_specs_dir_and_live_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 1. Missing shuffled_answers on an offline choice replay fails closed.
+            cdir = base / "missing-shuffle"
+            cdir.mkdir()
+            raw = json.loads((REPO_ROOT / "evals" / "controls" / "mutant-triage.json").read_text(encoding="utf-8"))
+            raw["cases"][0]["replay"].pop("shuffled_answers", None)
+            (cdir / "mutant-triage.json").write_text(json.dumps(raw), encoding="utf-8")
+            rep_shuf = calibration.evaluate_calibration(mode="offline", controls_dir=cdir)
+            self.assertFalse(rep_shuf.passed)
+            self.assertGreaterEqual(rep_shuf.error_count, 1)
+            self.assertEqual(rep_shuf.case_results[0].error_code, "missing_shuffled_answers")
+
+            # 2. Malformed score probabilities fail closed without crashing RPS.
+            for idx, bad_probs in enumerate([
+                {"low": True, "med": 0.0, "high": 0.0},
+                {"low": 1.5, "med": 0.0, "high": 0.0},
+                {"low": 0.3, "med": 0.3, "high": 0.0},
+            ]):
+                with self.subTest(bad_score_probs=idx):
+                    sc_case = calibration.ControlCase(
+                        case_id=f"sc-bad-{idx}",
+                        category="risk-score",
+                        spec_ref="actions/decision-model/specs/mutant-triage.json",
+                        tier="public",
+                        split="held_out",
+                        kind="true_positive",
+                        question_type="score",
+                        expected_band="pass",
+                        expected_outcome=None,
+                        expected_choice=None,
+                        expected_level_index=0,
+                        levels=("low", "med", "high"),
+                        pair_id=None,
+                        baseline_case_id=None,
+                        input_data={"question_id": "risk", "state": "s", "instructions": "Rate risk."},
+                        replay={
+                            "serving_model": "glide_ro27",
+                            "answers": {"risk": {"type": "score", "probabilities": bad_probs}},
+                        },
+                    )
+                    ev = calibration._evaluate_score_case(sc_case, mode="offline", live_client=None)
+                    self.assertEqual(ev.error_code, "malformed_score_probabilities")
+                    self.assertEqual(ev.probabilities, {})
+                    self.assertFalse(ev.confident)
+
+            # 3. Custom specs_dir is used for upfront spec-linting (catches bad spec in custom dir).
+            sdir = base / "bad-specs"
+            sdir.mkdir()
+            bad_spec = json.loads((DM_DIR / "specs" / "mutant-triage.json").read_text(encoding="utf-8"))
+            bad_spec["questions"][0]["shuffle_invariance_required"] = False
+            (sdir / "mutant-triage.json").write_text(json.dumps(bad_spec), encoding="utf-8")
+            cdir_ok = base / "ok-mt"
+            cdir_ok.mkdir()
+            (cdir_ok / "mutant-triage.json").write_text(
+                (REPO_ROOT / "evals" / "controls" / "mutant-triage.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            rep_spec = calibration.evaluate_calibration(mode="offline", controls_dir=cdir_ok, specs_dir=sdir)
+            self.assertFalse(rep_spec.passed)
+            self.assertTrue(any("spec_lint_failed:mutant-triage" in f for f in rep_spec.failures))
+
+            # 4. Direct --live CLI without FASTINO_API_KEY exits 3 cleanly with structured JSON (no traceback).
+            clean_env = {k: v for k, v in os.environ.items() if k != client.API_KEY_ENV_VAR}
+            live_proc = subprocess.run(
+                [
+                    sys.executable, "-B", str(DM_DIR / "calibration.py"),
+                    "--live", "--controls-dir", str(REPO_ROOT / "evals" / "controls"),
+                ],
+                capture_output=True, text=True, check=False, env=clean_env,
+            )
+            self.assertEqual(live_proc.returncode, 3, live_proc.stdout + live_proc.stderr)
+            self.assertNotIn("Traceback", live_proc.stderr)
+            err_json = json.loads(live_proc.stderr)
+            self.assertFalse(err_json["ok"])
+            self.assertEqual(err_json["error"], "missing_api_key")
+
+    def test_round2_exit5_retention_hard_stop_aborts_immediately_across_all_question_types(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 1. noul suite: 10 cases; first live call returns retention="stored" -> stops at 1 call.
+            noul_dir = base / "noul"
+            noul_dir.mkdir()
+            (noul_dir / "promise-match.json").write_text(
+                (REPO_ROOT / "evals" / "controls" / "promise-match.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            cli_noul, calls_noul = _stub_client_sequence([
+                {"retention": "stored", "answers": {}},
+                {"retention": "not-stored", "answers": {}},
+            ])
+            with self.assertRaises(client.RetentionHardStopError) as ctx_noul:
+                calibration.evaluate_calibration(mode="live", controls_dir=noul_dir, live_client=cli_noul)
+            self.assertEqual(ctx_noul.exception.exit_code, 5)
+            self.assertEqual(len(calls_noul), 1)
+
+            # 2. choice suite: canonical call hits missing retention -> stops at 1 call (no shuffle, no case 2).
+            choice_dir = base / "choice"
+            choice_dir.mkdir()
+            (choice_dir / "mutant-triage.json").write_text(
+                (REPO_ROOT / "evals" / "controls" / "mutant-triage.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            valid_choice = _choice_answer(
+                "equivalent_mutant",
+                {"real_test_gap": 0.02, "equivalent_mutant": 0.94, "unreachable_code": 0.02, "uncertain": 0.02},
+            )
+            cli_c1, calls_c1 = _stub_client_sequence([
+                {"retention": None, "answers": valid_choice},
+                {"retention": "not-stored", "answers": valid_choice},
+            ])
+            with self.assertRaises(client.RetentionHardStopError) as ctx_c1:
+                calibration.evaluate_calibration(mode="live", controls_dir=choice_dir, live_client=cli_c1)
+            self.assertEqual(ctx_c1.exception.exit_code, 5)
+            self.assertEqual(len(calls_c1), 1)
+
+            # 2b. choice suite: canonical passes, shuffled call hits retention="stored" -> stops at 2 calls.
+            cli_c2, calls_c2 = _stub_client_sequence([
+                {"retention": "not-stored", "answers": valid_choice},
+                {"retention": "stored", "answers": valid_choice},
+                {"retention": "not-stored", "answers": valid_choice},
+            ])
+            with self.assertRaises(client.RetentionHardStopError) as ctx_c2:
+                calibration.evaluate_calibration(mode="live", controls_dir=choice_dir, live_client=cli_c2)
+            self.assertEqual(ctx_c2.exception.exit_code, 5)
+            self.assertEqual(len(calls_c2), 2)
+
+            # 3. score suite: 2 cases; first call hits retention="stored" -> stops at 1 call.
+            score_dir = base / "score"
+            score_dir.mkdir()
+            score_suite = {
+                "schema_version": 1,
+                "category": "blast-radius",
+                "spec_ref": "actions/decision-model/specs/mutant-triage.json",
+                "calibrated_model": "glide_ro27",
+                "cases": [
+                    {
+                        "case_id": "sc-1",
+                        "split": "tuning",
+                        "kind": "true_positive",
+                        "question_type": "score",
+                        "expected_band": "pass",
+                        "expected_level_index": 0,
+                        "levels": ["low", "med", "high"],
+                        "input": {"question_id": "risk", "state": "s1", "instructions": "Rate risk."},
+                        "replay": {"serving_model": "glide_ro27", "answers": {"risk": {"type": "score", "probabilities": {"low": 0.9, "med": 0.05, "high": 0.05}}}},
+                    },
+                    {
+                        "case_id": "sc-2",
+                        "split": "held_out",
+                        "kind": "true_positive",
+                        "question_type": "score",
+                        "expected_band": "pass",
+                        "expected_level_index": 0,
+                        "levels": ["low", "med", "high"],
+                        "input": {"question_id": "risk", "state": "s2", "instructions": "Rate risk."},
+                        "replay": {"serving_model": "glide_ro27", "answers": {"risk": {"type": "score", "probabilities": {"low": 0.9, "med": 0.05, "high": 0.05}}}},
+                    },
+                ],
+            }
+            (score_dir / "score.json").write_text(json.dumps(score_suite), encoding="utf-8")
+            cli_sc, calls_sc = _stub_client_sequence([
+                {"retention": "stored", "answers": {"risk": {"type": "score", "probabilities": {"low": 0.9, "med": 0.05, "high": 0.05}}}},
+                {"retention": "not-stored", "answers": {"risk": {"type": "score", "probabilities": {"low": 0.9, "med": 0.05, "high": 0.05}}}},
+            ])
+            with self.assertRaises(client.RetentionHardStopError) as ctx_sc:
+                calibration.evaluate_calibration(mode="live", controls_dir=score_dir, live_client=cli_sc)
+            self.assertEqual(ctx_sc.exception.exit_code, 5)
+            self.assertEqual(len(calls_sc), 1)
+
+            # 4. calibration.main CLI exits 5 cleanly with RETENTION UNCONFIRMED — HARD STOP JSON on stderr.
+            cli_ret_dir = base / "cli-ret5"
+            cli_ret_dir.mkdir()
+            bad_ret_raw = json.loads((REPO_ROOT / "evals" / "controls" / "mutant-triage.json").read_text(encoding="utf-8"))
+            bad_ret_raw["cases"][0]["replay"]["retention"] = "stored"
+            (cli_ret_dir / "mutant-triage.json").write_text(json.dumps(bad_ret_raw), encoding="utf-8")
+            proc5 = subprocess.run(
+                [sys.executable, "-B", str(DM_DIR / "calibration.py"), "--offline", "--controls-dir", str(cli_ret_dir)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc5.returncode, 5, proc5.stdout + proc5.stderr)
+            self.assertNotIn("Traceback", proc5.stderr)
+            err5 = json.loads(proc5.stderr)
+            self.assertFalse(err5["ok"])
+            self.assertEqual(err5["error"], "request_was_stored")
+            self.assertIn("RETENTION UNCONFIRMED — HARD STOP", err5["detail"])
+
+            # 5. _parse_control_file rejects invalid score levels & out-of-range expected_level_index.
+            for label, mut_fn in [
+                ("oob_index", lambda c: c.update({"expected_level_index": 3})),
+                ("dup_levels", lambda c: c.update({"levels": ["low", "low"]})),
+                ("empty_level", lambda c: c.update({"levels": ["low", "  "]})),
+                ("single_level", lambda c: c.update({"levels": ["low"]})),
+            ]:
+                with self.subTest(bad_score_schema=label):
+                    bad_sc = json.loads(json.dumps(score_suite))
+                    mut_fn(bad_sc["cases"][0])
+                    bad_dir = base / f"bad-sc-{label}"
+                    bad_dir.mkdir()
+                    (bad_dir / "score.json").write_text(json.dumps(bad_sc), encoding="utf-8")
+                    with self.assertRaises(calibration.ControlLoadError):
+                        calibration.load_control_bank(bad_dir)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,825 @@
+"""Surviving-mutant choice triage check with zero-mutant short-circuit (#81)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import time
+import xml.etree.ElementTree as ET
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Mapping, Sequence, Union
+
+try:
+    from . import (
+        checks as checks_mod,
+        client as client_mod,
+        packet as packet_mod,
+        principles_lint as lint_mod,
+        privacy as privacy_mod,
+        spec as spec_mod,
+        telemetry as telemetry_mod,
+    )
+except ImportError:  # pragma: no cover - direct sys.path import
+    import checks as checks_mod  # type: ignore[no-redef]
+    import client as client_mod  # type: ignore[no-redef]
+    import packet as packet_mod  # type: ignore[no-redef]
+    import principles_lint as lint_mod  # type: ignore[no-redef]
+    import privacy as privacy_mod  # type: ignore[no-redef]
+    import spec as spec_mod  # type: ignore[no-redef]
+    import telemetry as telemetry_mod  # type: ignore[no-redef]
+
+CATEGORY_SLOT = "mutant-triage"
+CHECK_NAME = f"{checks_mod.CHECK_NAME_PREFIX}{CATEGORY_SLOT}"
+DEFAULT_SPEC_PATH = Path(__file__).resolve().parent / "specs" / "mutant-triage.json"
+DEFAULT_SLICING_SPEC_ID = "bouncer-mutant-packet-v1"
+DEFAULT_MAX_MUTANT_PACKET_BYTES = 32_000
+REQUIRED_MUTANT_OPTIONS: tuple[str, ...] = (
+    "real_test_gap",
+    "equivalent_mutant",
+    "unreachable_code",
+    "uncertain",
+)
+PathLike = Union[str, Path]
+
+
+@dataclass(frozen=True)
+class MutantVerdict:
+    mutant_id: str
+    file_path: str
+    candidate_tree: str
+    packet_sha256: str
+    option_order: tuple[str, ...]
+    chosen_option: str | None
+    top_probability: float | None
+    probabilities: dict[str, float]
+    band: str
+    check_conclusion: str
+    thresholds: checks_mod.ConfidenceBands
+    serving_model: str
+    request_id: str
+    error_code: str | None = None
+    diagnostic: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **asdict(self),
+            "option_order": list(self.option_order),
+            "probabilities": dict(self.probabilities),
+            "thresholds": self.thresholds.to_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class MutantTriageResult:
+    ok: bool
+    exit_code: int
+    category: str
+    check_name: str
+    spec_id: str
+    question_spec_hash: str
+    band: str
+    check_conclusion: str
+    short_circuited: bool
+    api_calls: int
+    candidate_tree: str
+    serving_model: str
+    expected_model: str
+    retention: str
+    thresholds: checks_mod.ConfidenceBands
+    mutants: tuple[MutantVerdict, ...]
+    usage: dict[str, Any]
+    error_code: str | None = None
+    diagnostic: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **asdict(self),
+            "thresholds": self.thresholds.to_dict(),
+            "mutants": [m.to_dict() for m in self.mutants],
+            "usage": dict(self.usage),
+        }
+
+
+def extract_choice_options(question: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """Extract ordered (option_key, label) pairs from a choice question object."""
+    raw = question.get("options")
+    out: list[tuple[str, str]] = []
+    if isinstance(raw, Mapping):
+        for key, val in raw.items():
+            if isinstance(val, Mapping):
+                out.append((str(key), str(val.get("label", val.get("description", key)))))
+            else:
+                out.append((str(key), str(val)))
+    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        for item in raw:
+            if isinstance(item, Mapping):
+                key = str(item.get("key", item.get("id", "")))
+                out.append((key, str(item.get("label", item.get("description", key)))))
+            else:
+                out.append((str(item), str(item)))
+    return out
+
+
+def load_mutant_triage_spec(spec_path: Union[PathLike, None] = None) -> spec_mod.QuestionSpec:
+    """Load and lint the mutant-triage choice QuestionSpec fail-closed."""
+    path = Path(spec_path) if spec_path is not None else DEFAULT_SPEC_PATH
+    qspec = spec_mod.load_spec_file(path)
+    report = lint_mod.lint_spec(qspec)
+    if not report.passed:
+        raise checks_mod.SpecLintError(qspec.spec_id, report.violations)
+    if qspec.category_slot != CATEGORY_SLOT or qspec.calibrated_model != client_mod.PINNED_SERVING_MODEL:
+        raise spec_mod.SpecValidationError(f"spec {qspec.spec_id!r} slot/model mismatch for {CATEGORY_SLOT!r}")
+    if qspec.shape != "choice" or len(qspec.questions) != 1 or qspec.questions[0].get("type") != "choice":
+        raise spec_mod.SpecValidationError(f"spec {qspec.spec_id!r} must define a single choice question")
+    opts = extract_choice_options(qspec.questions[0])
+    opt_keys = [k for k, _ in opts]
+    if len(opt_keys) != len(set(opt_keys)) or set(opt_keys) != set(REQUIRED_MUTANT_OPTIONS):
+        raise spec_mod.SpecValidationError(
+            f"spec {qspec.spec_id!r} choice options must match {list(REQUIRED_MUTANT_OPTIONS)}"
+        )
+    vmap = qspec.questions[0].get("verdict_map", qspec.policy.get("verdict_map"))
+    if not isinstance(vmap, Mapping) or set(vmap.keys()) != set(opt_keys):
+        raise spec_mod.SpecValidationError(f"spec {qspec.spec_id!r} verdict_map must cover all choice options")
+    if vmap.get("real_test_gap") != "block" or vmap.get("uncertain") != "unsure":
+        raise spec_mod.SpecValidationError(
+            f"spec {qspec.spec_id!r} must map real_test_gap->block and uncertain->unsure"
+        )
+    return qspec
+
+
+def resolve_option_order(
+    spec_options: Sequence[tuple[str, str]],
+    option_order: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """Validate and return an option key permutation."""
+    default_keys = tuple(k for k, _ in spec_options)
+    if option_order is None:
+        return default_keys
+    if isinstance(option_order, (str, bytes)) or not isinstance(option_order, Sequence):
+        raise client_mod.BadRequestError("option_order must be a sequence of option keys", error_code="invalid_option_order")
+    order = tuple(str(k) for k in option_order)
+    if len(order) != len(default_keys) or len(set(order)) != len(order) or set(order) != set(default_keys):
+        raise client_mod.BadRequestError(
+            f"option_order must be a permutation of {list(default_keys)}", error_code="invalid_option_order"
+        )
+    return order
+
+
+def compose_mutant_policy(qspec: spec_mod.QuestionSpec, option_order: Sequence[str]) -> str:
+    """Build compact policy text including option definitions in the requested order."""
+    opt_map = dict(extract_choice_options(qspec.questions[0]))
+    opt_lines = "\n".join(f"- {k}: {opt_map[k].strip()}" for k in option_order)
+    combined = (
+        f"[mutant-triage]\n{str(qspec.policy['rubric']).strip()}\n"
+        f"Options:\n{opt_lines}\n"
+        f"Pass example: {str(qspec.policy['positive_example']).strip()}\n"
+        f"Block example: {str(qspec.policy['negative_example']).strip()}"
+    )
+    if len(combined.split()) > packet_mod.MAX_POLICY_WORDS:
+        raise packet_mod.PacketBuildError(
+            f"mutant-triage policy exceeds {packet_mod.MAX_POLICY_WORDS} words ({len(combined.split())})"
+        )
+    return combined
+
+
+def build_mutant_packet(
+    *,
+    policy: str,
+    candidate_tree: str,
+    mutant: Mapping[str, Any],
+    private_markers: Sequence[str] = (),
+    max_packet_bytes: int = DEFAULT_MAX_MUTANT_PACKET_BYTES,
+    slicing_spec_id: str = DEFAULT_SLICING_SPEC_ID,
+) -> packet_mod.PrunedPacket:
+    """Build a minimal bounded sanitized XML packet for a single surviving mutant."""
+    if not isinstance(mutant, Mapping):
+        raise packet_mod.PacketBuildError("each surviving mutant must be a mapping")
+    if max_packet_bytes <= 0 or max_packet_bytes > packet_mod.MAX_ALLOWED_PACKET_BYTES:
+        raise packet_mod.PacketBuildError(f"max_packet_bytes must be between 1 and {packet_mod.MAX_ALLOWED_PACKET_BYTES}")
+    if not isinstance(slicing_spec_id, str) or not slicing_spec_id.strip():
+        raise packet_mod.PacketBuildError("slicing_spec_id must be a non-empty string")
+    if not isinstance(policy, str) or not policy.strip() or len(policy.split()) > packet_mod.MAX_POLICY_WORDS:
+        raise packet_mod.PacketBuildError(f"policy must be non-empty and <= {packet_mod.MAX_POLICY_WORDS} words")
+
+    markers = tuple(
+        dict.fromkeys(
+            list(packet_mod.PRIVATE_FORBIDDEN_MARKERS)
+            + [str(m).strip() for m in private_markers if len(str(m).strip()) >= 4]
+        )
+    )
+    low_markers = tuple(m.lower() for m in markers)
+
+    raw_id = mutant.get("mutant_id")
+    raw_path = mutant.get("file_path")
+    raw_diff = mutant.get("mutant_diff")
+    if not isinstance(raw_id, str) or not raw_id.strip():
+        raise packet_mod.PacketBuildError("mutant.mutant_id must be a non-empty string")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise packet_mod.PacketBuildError("mutant.file_path must be a non-empty string")
+    if not isinstance(raw_diff, str) or not raw_diff.strip():
+        raise packet_mod.PacketBuildError("mutant.mutant_diff must be a non-empty string")
+
+    mutant_id = raw_id.strip()
+    file_path = raw_path.strip()
+    if packet_mod._has_marker(mutant_id, low_markers) or packet_mod._should_drop_path(file_path, raw_diff, low_markers):
+        raise packet_mod.PacketBuildError("mutant references a forbidden or private path/marker")
+
+    raw_fn = mutant.get("enclosing_function", "")
+    if not isinstance(raw_fn, str):
+        raise packet_mod.PacketBuildError("mutant.enclosing_function must be a string")
+    raw_tests = mutant.get("relevant_tests", "")
+    if isinstance(raw_tests, str):
+        tests_str = raw_tests
+    elif isinstance(raw_tests, Sequence) and not isinstance(raw_tests, (bytes, bytearray)):
+        if any(not isinstance(t, str) for t in raw_tests):
+            raise packet_mod.PacketBuildError("mutant.relevant_tests items must be strings")
+        tests_str = "\n---\n".join(t.strip() for t in raw_tests if t.strip())
+    else:
+        raise packet_mod.PacketBuildError("mutant.relevant_tests must be a string or sequence of strings")
+
+    stripped_policy = packet_mod._strip_forbidden(policy.strip(), low_markers).strip()
+    if not stripped_policy:
+        raise packet_mod.PacketBuildError("policy is empty after stripping forbidden lines")
+    stripped_diff = packet_mod._strip_forbidden(raw_diff, low_markers)
+    stripped_fn = packet_mod._strip_forbidden(raw_fn, low_markers)
+    stripped_tests = packet_mod._strip_forbidden(tests_str, low_markers)
+    raw_diff_bytes = len(raw_diff.encode("utf-8"))
+
+    spec_hash = hashlib.sha256(
+        json.dumps(
+            {
+                "slicing_spec_id": slicing_spec_id,
+                "max_packet_bytes": max_packet_bytes,
+                "max_policy_words": packet_mod.MAX_POLICY_WORDS,
+                "fields": ["policy", "mutant_metadata", "mutant_diff", "enclosing_function", "relevant_tests"],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+    c_policy = packet_mod._xml_escape(stripped_policy)
+
+    def _render(diff_xml: str, fn_xml: str, tests_xml: str) -> str:
+        return (
+            f'<mutant_packet slicing_spec_id="{packet_mod._xml_escape(slicing_spec_id)}" '
+            f'slicing_spec_hash="{spec_hash}" candidate_tree="{packet_mod._xml_escape(candidate_tree)}">\n'
+            f"<policy>{c_policy}</policy>\n"
+            f'<mutant_metadata mutant_id="{packet_mod._xml_escape(mutant_id)}" '
+            f'file_path="{packet_mod._xml_escape(file_path)}"/>\n'
+            f"<mutant_diff>{diff_xml}</mutant_diff>\n"
+            f"<enclosing_function>{fn_xml}</enclosing_function>\n"
+            f"<relevant_tests>{tests_xml}</relevant_tests>\n"
+            f"</mutant_packet>"
+        )
+
+    base_bytes = len(_render("", "", "").encode("utf-8"))
+    if base_bytes > max_packet_bytes:
+        raise packet_mod.PacketBuildError(
+            f"mutant packet envelope ({base_bytes} bytes) exceeds max_packet_bytes ({max_packet_bytes})"
+        )
+
+    budget = max_packet_bytes - base_bytes
+    diff_cap = max(64, (budget * 30) // 100)
+    fn_cap = max(64, (budget * 35) // 100)
+
+    e_diff, t1 = packet_mod._truncate_utf8(packet_mod._xml_escape(stripped_diff), min(diff_cap, budget))
+    rem_after_diff = max(0, budget - len(e_diff.encode("utf-8")))
+    e_fn, t2 = packet_mod._truncate_utf8(packet_mod._xml_escape(stripped_fn), min(fn_cap, rem_after_diff))
+    rem_after_fn = max(0, rem_after_diff - len(e_fn.encode("utf-8")))
+    e_tests, t3 = packet_mod._truncate_utf8(packet_mod._xml_escape(stripped_tests), rem_after_fn)
+
+    xml_text = _render(e_diff, e_fn, e_tests)
+    xml_bytes = xml_text.encode("utf-8")
+    if len(xml_bytes) > max_packet_bytes:
+        raise packet_mod.PacketBuildError(
+            f"mutant packet ({len(xml_bytes)} bytes) exceeds max_packet_bytes ({max_packet_bytes})"
+        )
+    try:
+        ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise packet_mod.PacketBuildError("generated mutant packet XML failed well-formedness check") from exc
+
+    return packet_mod.PrunedPacket(
+        xml=xml_text,
+        packet_sha256=hashlib.sha256(xml_bytes).hexdigest(),
+        slicing_spec_id=slicing_spec_id,
+        slicing_spec_hash=spec_hash,
+        raw_diff_bytes=raw_diff_bytes,
+        packet_bytes=len(xml_bytes),
+        packet_tokens_est=(len(xml_bytes) + 3) // 4,
+        was_truncated=(t1 or t2 or t3),
+        dropped_files=(),
+    )
+
+
+def classify_choice_answer(
+    raw_answer: Any,
+    *,
+    allowed_options: Sequence[str],
+    verdict_map: Mapping[str, str],
+    thresholds: checks_mod.ConfidenceBands,
+) -> tuple[str | None, float | None, dict[str, float], str, str, str | None, str]:
+    """Classify a Fastino GLiDE choice answer fail-closed with 3-band thresholds."""
+    if not isinstance(raw_answer, Mapping) or raw_answer.get("type") not in (None, "choice"):
+        return None, None, {}, "unsure", "failure", "malformed_choice_response", "missing or non-choice answer object"
+
+    allowed_set = set(allowed_options)
+    raw_probs = raw_answer.get("probabilities")
+    if not isinstance(raw_probs, Mapping) or not raw_probs:
+        return None, None, {}, "unsure", "failure", "malformed_probabilities", "choice answer missing probabilities mapping"
+
+    clean_probs: dict[str, float] = {}
+    for key, val in raw_probs.items():
+        if not isinstance(key, str) or key not in allowed_set:
+            return None, None, {}, "unsure", "failure", "unrecognized_option", f"unrecognized option key in probabilities: {key!r}"
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return None, None, {}, "unsure", "failure", "malformed_probabilities", f"non-numeric probability for {key!r}"
+        try:
+            fv = float(val)
+        except OverflowError:
+            return None, None, {}, "unsure", "failure", "malformed_probabilities", f"overflowing probability for {key!r}"
+        if not math.isfinite(fv) or fv < 0.0 or fv > 1.0:
+            return None, None, {}, "unsure", "failure", "malformed_probabilities", f"out-of-range probability for {key!r}: {fv}"
+        clean_probs[key] = fv
+
+    if set(clean_probs.keys()) != allowed_set:
+        return None, None, {}, "unsure", "failure", "malformed_probabilities", "probabilities missing expected option keys"
+
+    prob_sum = sum(clean_probs.values())
+    if abs(prob_sum - 1.0) > 1e-2:
+        return None, None, {}, "unsure", "failure", "malformed_probabilities", f"probabilities sum to {prob_sum:.6f}, expected ~1.0"
+
+    raw_choice = raw_answer.get("choice")
+    if not isinstance(raw_choice, str) or raw_choice not in allowed_set:
+        return None, None, clean_probs, "unsure", "failure", "unrecognized_option", f"unrecognized choice option: {raw_choice!r}"
+
+    top_prob = clean_probs[raw_choice]
+    max_prob = max(clean_probs.values())
+    if top_prob + 1e-9 < max_prob:
+        return (
+            raw_choice,
+            top_prob,
+            clean_probs,
+            "unsure",
+            "failure",
+            "inconsistent_choice_probabilities",
+            f"choice {raw_choice!r} ({top_prob:.4f}) is below max probability ({max_prob:.4f})",
+        )
+
+    mapped = verdict_map.get(raw_choice)
+    if mapped not in ("pass", "block", "unsure"):
+        return raw_choice, top_prob, clean_probs, "unsure", "failure", "unrecognized_option", f"unmapped choice option: {raw_choice!r}"
+
+    if raw_choice == "uncertain" or mapped == "unsure":
+        return raw_choice, top_prob, clean_probs, "unsure", "failure", None, ""
+    if top_prob < thresholds.pass_min:
+        return raw_choice, top_prob, clean_probs, "unsure", "failure", None, ""
+    if mapped == "block":
+        return raw_choice, top_prob, clean_probs, "block", "failure", None, ""
+    return raw_choice, top_prob, clean_probs, "pass", "success", None, ""
+
+
+def aggregate_mutant_verdicts(verdicts: Sequence[MutantVerdict]) -> tuple[str, str]:
+    """Deterministic strict-AND aggregation across surviving-mutant verdicts."""
+    if not verdicts:
+        return "block", "failure"
+    if all(v.band == "pass" and v.check_conclusion == "success" for v in verdicts):
+        return "pass", "success"
+    return ("block", "failure") if any(v.band == "block" for v in verdicts) else ("unsure", "failure")
+
+
+def _emit_run_telemetry(
+    writer: telemetry_mod.TelemetryWriter | None,
+    *,
+    candidate_tree: str,
+    slicing_spec_id: str,
+    slicing_spec_hash: str,
+    packet_hash: str,
+    raw_diff_bytes: int,
+    packet_bytes: int,
+    packet_tokens_est: int,
+    was_truncated: bool,
+    mutant_count: int,
+    evidence: Mapping[str, Any] | None,
+    run_context: Mapping[str, Any] | None,
+    fallback_reason: str | None,
+) -> str:
+    ctx = dict(run_context) if run_context else {}
+    ctx_run = str(ctx.get("run_id") or "").strip()
+    ev_run = evidence["run_id"].strip() if isinstance(evidence, Mapping) and isinstance(evidence.get("run_id"), str) else ""
+    run_id = ctx_run or ev_run or f"mutant-{packet_hash[:12]}"
+    if writer is None:
+        return run_id
+    writer.record_run(
+        run_id=run_id,
+        repo=str(ctx.get("repo", "unknown")),
+        pr_number=int(ctx.get("pr_number", 0)),
+        base_sha=str(ctx.get("base_sha", "")),
+        head_sha=str(ctx.get("head_sha", "")),
+        candidate_tree=candidate_tree,
+        judge_git_sha=str(ctx.get("judge_git_sha", "")),
+        slicing_spec_id=slicing_spec_id,
+        slicing_spec_hash=slicing_spec_hash,
+        packet_hash=packet_hash,
+        raw_diff_bytes=raw_diff_bytes,
+        packet_bytes=packet_bytes,
+        packet_tokens_est=packet_tokens_est,
+        was_truncated=was_truncated,
+        dropped_file_count=0,
+        fallback_reason=fallback_reason,
+        files_changed=int(ctx.get("files_changed", mutant_count)),
+        lines_added=int(ctx.get("lines_added", 0)),
+        lines_deleted=int(ctx.get("lines_deleted", 0)),
+        author_kind=str(ctx.get("author_kind", "unknown")),
+        deterministic_checks_status=str(ctx.get("deterministic_checks_status", "pass")),
+    )
+    return run_id
+
+
+def _fail_closed_result(
+    *,
+    exit_code: int,
+    error_code: str,
+    diagnostic: str,
+    candidate_tree: str,
+    qspec: spec_mod.QuestionSpec | None = None,
+    thresholds: checks_mod.ThresholdPolicy | None = None,
+    api_calls: int = 0,
+    serving_model: str = "",
+    retention: str = "",
+    usage: Mapping[str, Any] | None = None,
+) -> MutantTriageResult:
+    bands = thresholds.for_category(CATEGORY_SLOT) if thresholds is not None else checks_mod.ConfidenceBands(0.15, 0.85)
+    return MutantTriageResult(
+        ok=False,
+        exit_code=exit_code,
+        category=CATEGORY_SLOT,
+        check_name=CHECK_NAME,
+        spec_id=qspec.spec_id if qspec is not None else "",
+        question_spec_hash=qspec.question_spec_hash if qspec is not None else "",
+        band="unsure" if exit_code in (4, 5) else "block",
+        check_conclusion="failure",
+        short_circuited=False,
+        api_calls=api_calls,
+        candidate_tree=candidate_tree,
+        serving_model=serving_model,
+        expected_model=thresholds.calibrated_model if thresholds is not None else client_mod.PINNED_SERVING_MODEL,
+        retention=retention,
+        thresholds=bands,
+        mutants=(),
+        usage=dict(usage) if usage else {},
+        error_code=error_code,
+        diagnostic=diagnostic,
+    )
+
+
+def evaluate_mutant_triage(
+    *,
+    glide_client: client_mod.FastinoClient,
+    deterministic_evidence: Mapping[str, Any] | None,
+    surviving_mutants: Sequence[Mapping[str, Any]],
+    option_order: Sequence[str] | None = None,
+    private_markers: Sequence[str] = (),
+    thresholds_path: Union[PathLike, None] = None,
+    spec_path: Union[PathLike, None] = None,
+    max_packet_bytes: int = DEFAULT_MAX_MUTANT_PACKET_BYTES,
+    slicing_spec_id: str = DEFAULT_SLICING_SPEC_ID,
+    telemetry: telemetry_mod.TelemetryWriter | None = None,
+    run_context: Mapping[str, Any] | None = None,
+    execution_mode: str = "shadow",
+) -> MutantTriageResult:
+    """Triage surviving mutants with deterministic zero-mutant short-circuit and fail-closed choice bands."""
+    candidate_tree = (
+        deterministic_evidence["candidate_tree"].strip()
+        if isinstance(deterministic_evidence, Mapping) and isinstance(deterministic_evidence.get("candidate_tree"), str)
+        else ""
+    )
+    thresholds: checks_mod.ThresholdPolicy | None = None
+    qspec: spec_mod.QuestionSpec | None = None
+
+    try:
+        thresholds = checks_mod.load_thresholds(thresholds_path)
+        if CATEGORY_SLOT not in thresholds.categories:
+            raise checks_mod.ThresholdPolicyError(f"thresholds missing required category {CATEGORY_SLOT!r}")
+        bands = thresholds.for_category(CATEGORY_SLOT)
+        qspec = load_mutant_triage_spec(spec_path)
+        spec_options = extract_choice_options(qspec.questions[0])
+        ordered_keys = resolve_option_order(spec_options, option_order)
+
+        markers = tuple(
+            dict.fromkeys(
+                list(packet_mod.PRIVATE_FORBIDDEN_MARKERS)
+                + [str(m).strip() for m in private_markers if len(str(m).strip()) >= 4]
+            )
+        )
+        safe_evidence = packet_mod._validate_evidence(deterministic_evidence, tuple(m.lower() for m in markers))
+        candidate_tree = safe_evidence["candidate_tree"]
+
+        if isinstance(surviving_mutants, (str, bytes)) or not isinstance(surviving_mutants, Sequence):
+            raise client_mod.BadRequestError("surviving_mutants must be a sequence of mutant mappings", error_code="invalid_mutants")
+        if max_packet_bytes <= 0 or max_packet_bytes > packet_mod.MAX_ALLOWED_PACKET_BYTES:
+            raise packet_mod.PacketBuildError(f"max_packet_bytes must be between 1 and {packet_mod.MAX_ALLOWED_PACKET_BYTES}")
+    except packet_mod.DeterministicPrerequisiteError as exc:
+        return _fail_closed_result(
+            exit_code=3, error_code="deterministic_prerequisite_failed", diagnostic=str(exc),
+            candidate_tree=candidate_tree, qspec=qspec, thresholds=thresholds,
+        )
+    except (
+        checks_mod.ThresholdPolicyError,
+        checks_mod.SpecLintError,
+        spec_mod.SpecValidationError,
+        packet_mod.PacketBuildError,
+        client_mod.BadRequestError,
+    ) as exc:
+        default_err = "spec_validation_error" if isinstance(exc, spec_mod.SpecValidationError) else "packet_build_error"
+        return _fail_closed_result(
+            exit_code=exc.exit_code, error_code=getattr(exc, "error_code", default_err), diagnostic=str(exc),
+            candidate_tree=candidate_tree, qspec=qspec, thresholds=thresholds,
+        )
+
+    # Principle 1: Deterministic short-circuit on zero surviving mutants (0 Fastino API calls).
+    if len(surviving_mutants) == 0:
+        empty_hash = hashlib.sha256(b"").hexdigest()
+        _emit_run_telemetry(
+            telemetry,
+            candidate_tree=candidate_tree,
+            slicing_spec_id=slicing_spec_id,
+            slicing_spec_hash=empty_hash,
+            packet_hash=empty_hash,
+            raw_diff_bytes=0,
+            packet_bytes=0,
+            packet_tokens_est=0,
+            was_truncated=False,
+            mutant_count=0,
+            evidence=deterministic_evidence,
+            run_context=run_context,
+            fallback_reason="zero_surviving_mutants",
+        )
+        return MutantTriageResult(
+            ok=True,
+            exit_code=0,
+            category=CATEGORY_SLOT,
+            check_name=CHECK_NAME,
+            spec_id=qspec.spec_id,
+            question_spec_hash=qspec.question_spec_hash,
+            band="pass",
+            check_conclusion="success",
+            short_circuited=True,
+            api_calls=0,
+            candidate_tree=candidate_tree,
+            serving_model="",
+            expected_model=thresholds.calibrated_model,
+            retention="",
+            thresholds=bands,
+            mutants=(),
+            usage={},
+            error_code=None,
+            diagnostic="zero surviving mutants; deterministic short-circuit pass",
+        )
+
+    spec_byte_cap = min(max_packet_bytes, int(qspec.state_slice["max_packet_tokens"]) * 4)
+    try:
+        policy_text = compose_mutant_policy(qspec, ordered_keys)
+        prepared: list[tuple[str, str, packet_mod.PrunedPacket]] = []
+        for entry in surviving_mutants:
+            pruned = build_mutant_packet(
+                policy=policy_text,
+                candidate_tree=candidate_tree,
+                mutant=entry,
+                private_markers=private_markers,
+                max_packet_bytes=spec_byte_cap,
+                slicing_spec_id=slicing_spec_id,
+            )
+            prepared.append((str(entry["mutant_id"]).strip(), str(entry["file_path"]).strip(), pruned))
+    except packet_mod.PacketBuildError as exc:
+        return _fail_closed_result(
+            exit_code=exc.exit_code, error_code="packet_build_error", diagnostic=str(exc),
+            candidate_tree=candidate_tree, qspec=qspec, thresholds=thresholds,
+        )
+
+    question = qspec.questions[0]
+    qid = str(question["id"])
+    verdict_map = dict(question.get("verdict_map") or qspec.policy.get("verdict_map") or {})
+    wire_questions = {
+        qid: {
+            "type": "choice",
+            "instructions": str(question["instructions"]),
+            "options": list(ordered_keys),
+        }
+    }
+
+    combined_packet_hash = hashlib.sha256(
+        "\n".join(p.packet_sha256 for _, _, p in prepared).encode("utf-8")
+    ).hexdigest()
+    total_raw_diff = sum(p.raw_diff_bytes for _, _, p in prepared)
+    total_packet_bytes = sum(p.packet_bytes for _, _, p in prepared)
+    total_tokens_est = sum(p.packet_tokens_est for _, _, p in prepared)
+    any_truncated = any(p.was_truncated for _, _, p in prepared)
+    slicing_hash = prepared[0][2].slicing_spec_hash
+
+    verdicts: list[MutantVerdict] = []
+    inf_records: list[dict[str, Any]] = []
+    total_usage: dict[str, int] = {}
+    api_calls = 0
+    last_serving_model = ""
+    last_retention = ""
+
+    def _abort(
+        code: int,
+        err: str,
+        diag: str,
+        *,
+        serving: str = "",
+        ret: str = "",
+    ) -> MutantTriageResult:
+        _emit_run_telemetry(
+            telemetry,
+            candidate_tree=candidate_tree,
+            slicing_spec_id=slicing_spec_id,
+            slicing_spec_hash=slicing_hash,
+            packet_hash=combined_packet_hash,
+            raw_diff_bytes=total_raw_diff,
+            packet_bytes=total_packet_bytes,
+            packet_tokens_est=total_tokens_est,
+            was_truncated=any_truncated,
+            mutant_count=len(prepared),
+            evidence=deterministic_evidence,
+            run_context=run_context,
+            fallback_reason=err,
+        )
+        return _fail_closed_result(
+            exit_code=code,
+            error_code=err,
+            diagnostic=diag,
+            candidate_tree=candidate_tree,
+            qspec=qspec,
+            thresholds=thresholds,
+            api_calls=api_calls,
+            serving_model=serving,
+            retention=ret,
+            usage=total_usage if code != 5 else {},
+        )
+
+    for mutant_id, file_path, pruned in prepared:
+        t0 = time.monotonic()
+        try:
+            resp = glide_client.decide(
+                state=pruned.xml,
+                questions=wire_questions,
+                store=False,
+                require_pinned_model=True,
+            )
+        except (
+            client_mod.RetentionHardStopError,
+            client_mod.ModelDriftError,
+            privacy_mod.PrivacyBlockError,
+            client_mod.WirePolicyError,
+            client_mod.RedirectRefusedError,
+            client_mod.ApiTransportError,
+            client_mod.BadRequestError,
+        ) as exc:
+            if not isinstance(exc, (privacy_mod.PrivacyBlockError, client_mod.WirePolicyError, client_mod.BadRequestError)):
+                api_calls += 1
+            diag = (
+                f"{checks_mod.RETENTION_HARD_STOP_DIAGNOSTIC}: {exc.error_code}"
+                if isinstance(exc, client_mod.RetentionHardStopError)
+                else str(exc)
+            )
+            return _abort(
+                exc.exit_code,
+                exc.error_code,
+                diag,
+                serving=exc.serving_model if isinstance(exc, client_mod.ModelDriftError) else "",
+            )
+        latency_ms = (time.monotonic() - t0) * 1000.0
+        api_calls += 1
+
+        if resp.retention not in client_mod.ALLOWED_RETENTION_VALUES:
+            return _abort(5, "retention_unconfirmed", f"{checks_mod.RETENTION_HARD_STOP_DIAGNOSTIC}: retention_unconfirmed")
+        if resp.serving_model != thresholds.calibrated_model:
+            return _abort(
+                4,
+                "model_drift",
+                f"serving model drift: got {resp.serving_model!r}, expected {thresholds.calibrated_model!r}",
+                serving=resp.serving_model,
+                ret=resp.retention,
+            )
+
+        last_serving_model = resp.serving_model
+        last_retention = resp.retention
+        for uk, uv in resp.usage.items():
+            if isinstance(uv, (int, float)) and not isinstance(uv, bool):
+                total_usage[uk] = total_usage.get(uk, 0) + int(uv)
+
+        chosen, top_prob, clean_probs, band, conclusion, err_code, diag = classify_choice_answer(
+            resp.answers.get(qid),
+            allowed_options=ordered_keys,
+            verdict_map=verdict_map,
+            thresholds=bands,
+        )
+        mv = MutantVerdict(
+            mutant_id=mutant_id,
+            file_path=file_path,
+            candidate_tree=candidate_tree,
+            packet_sha256=pruned.packet_sha256,
+            option_order=ordered_keys,
+            chosen_option=chosen,
+            top_probability=top_prob,
+            probabilities=clean_probs,
+            band=band,
+            check_conclusion=conclusion,
+            thresholds=bands,
+            serving_model=resp.serving_model,
+            request_id=resp.request_id,
+            error_code=err_code,
+            diagnostic=diag,
+        )
+        verdicts.append(mv)
+        if clean_probs and abs(sum(clean_probs.values()) - 1.0) <= 1e-2:
+            in_tok = int(resp.usage.get("input_tokens") or 0)
+            inf_records.append(
+                {
+                    "mutant_id": mutant_id,
+                    "packet_hash": pruned.packet_sha256,
+                    "serving_model": resp.serving_model,
+                    "retention": resp.retention,
+                    "request_id": resp.request_id,
+                    "probs": clean_probs,
+                    "band": band,
+                    "latency_ms": latency_ms,
+                    "http_status": resp.http_status,
+                    "retry_count": max(0, resp.attempts - 1),
+                    "input_tokens": in_tok,
+                }
+            )
+
+    overall_band, overall_conclusion = aggregate_mutant_verdicts(verdicts)
+    all_ok = overall_conclusion == "success"
+    first_err = next((mv.error_code for mv in verdicts if mv.error_code is not None), None)
+    first_diag = next((mv.diagnostic for mv in verdicts if mv.diagnostic), "")
+
+    run_id = _emit_run_telemetry(
+        telemetry,
+        candidate_tree=candidate_tree,
+        slicing_spec_id=slicing_spec_id,
+        slicing_spec_hash=slicing_hash,
+        packet_hash=combined_packet_hash,
+        raw_diff_bytes=total_raw_diff,
+        packet_bytes=total_packet_bytes,
+        packet_tokens_est=total_tokens_est,
+        was_truncated=any_truncated,
+        mutant_count=len(prepared),
+        evidence=deterministic_evidence,
+        run_context=run_context,
+        fallback_reason=first_err,
+    )
+    if telemetry is not None:
+        mode = execution_mode.strip() if isinstance(execution_mode, str) and execution_mode.strip() else "shadow"
+        for rec in inf_records:
+            telemetry.record_inference(
+                prediction_id=f"{run_id}:{rec['mutant_id']}",
+                run_id=run_id,
+                packet_hash=rec["packet_hash"],
+                spec_id=qspec.spec_id,
+                question_spec_hash=qspec.question_spec_hash,
+                question_id=qid,
+                question_type="choice",
+                serving_model_id=rec["serving_model"],
+                retention_header=rec["retention"],
+                request_id=rec["request_id"],
+                probs=rec["probs"],
+                execution_mode=mode,
+                thresholds_applied=bands.to_dict(),
+                hardened_decision=rec["band"],
+                abstained=(rec["band"] == "unsure"),
+                latency_ms=rec["latency_ms"],
+                http_status=rec["http_status"],
+                retry_count=rec["retry_count"],
+                input_tokens=rec["input_tokens"],
+                cost_microcents=rec["input_tokens"] * checks_mod.MICROCENTS_PER_INPUT_TOKEN,
+            )
+
+    return MutantTriageResult(
+        ok=all_ok,
+        exit_code=0 if all_ok else 1,
+        category=CATEGORY_SLOT,
+        check_name=CHECK_NAME,
+        spec_id=qspec.spec_id,
+        question_spec_hash=qspec.question_spec_hash,
+        band=overall_band,
+        check_conclusion=overall_conclusion,
+        short_circuited=False,
+        api_calls=api_calls,
+        candidate_tree=candidate_tree,
+        serving_model=last_serving_model,
+        expected_model=thresholds.calibrated_model,
+        retention=last_retention,
+        thresholds=bands,
+        mutants=tuple(verdicts),
+        usage=total_usage,
+        error_code=first_err,
+        diagnostic=first_diag,
+    )

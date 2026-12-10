@@ -47,6 +47,8 @@ if [ "$mode" = "offline" ]; then
   bash "$root/tests/slice-gate.sh"
   echo "==> eval (offline): qualification trials"
   bash "$root/tests/activation-slice03.sh"
+  echo "==> eval (offline): decision-model golden/control calibration"
+  python3 -B "$root/actions/decision-model/calibration.py" --offline --controls-dir "$root/evals/controls"
   if command -v cargo-nextest > /dev/null 2>&1 && command -v cargo-mutants > /dev/null 2>&1; then
     echo "==> eval (offline): live rust-mutants E2E"
     python3 -B "$root/tests/run_rust_mutants_e2e.py"
