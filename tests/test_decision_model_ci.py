@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any, Mapping
@@ -133,11 +134,15 @@ def _make_glide_transport(
     mutant_choice: str = "equivalent_mutant",
     mutant_prob: float = 0.94,
     calls: list[dict[str, Any]] | None = None,
+    request_id_by_prefix: Mapping[str, str] | None = None,
 ) -> client_mod.TransportFn:
+    lock = threading.Lock()
+
     def _transport(url: str, body: bytes, headers: Mapping[str, str], timeout: float) -> client_mod.TransportResponse:
         req_obj = json.loads(body.decode("utf-8"))
         if calls is not None:
-            calls.append({"url": url, "questions": list(req_obj["questions"].keys())})
+            with lock:
+                calls.append({"url": url, "questions": list(req_obj["questions"].keys())})
         if status != 200:
             return client_mod.TransportResponse(status=status, headers=(("x-request-id", "req-err"),), body=b'{"error":"boom"}')
         qs = req_obj["questions"]
@@ -146,14 +151,21 @@ def _make_glide_transport(
             promise_p=promise_p, scope_p=scope_p, pr_desc_p=pr_desc_p,
             sufficiency_overrides=sufficiency_overrides, questions=qs,
         )
-        resp_hdrs: list[tuple[str, str]] = [("x-request-id", "req-ok-123")]
+        req_id = "req-ok-123"
+        if request_id_by_prefix is not None:
+            for qid in qs:
+                for pfx, mapped_id in request_id_by_prefix.items():
+                    if qid.startswith(pfx):
+                        req_id = mapped_id
+                        break
+        resp_hdrs: list[tuple[str, str]] = [("x-request-id", req_id)]
         if retention is not None:
             resp_hdrs.append(("X-Fastino-Data-Retention", retention))
         resp_body = json.dumps(
             {
                 "answers": answers,
                 "model": serving_model,
-                "request_id": "req-ok-123",
+                "request_id": req_id,
                 "usage": {"input_tokens": 120, "output_tokens": 0},
             }
         ).encode("utf-8")
@@ -169,7 +181,17 @@ class DecisionModelCITests(unittest.TestCase):
 
     def test_all_four_ruleset_b_checks_pass_and_emit_telemetry(self) -> None:
         calls: list[dict[str, Any]] = []
-        client = self._client(_make_glide_transport(retention="zero", calls=calls))
+        client = self._client(
+            _make_glide_transport(
+                retention="zero",
+                calls=calls,
+                request_id_by_prefix={
+                    "promise_match__": "req-pm-01",
+                    "scope_discipline__": "req-sd-02",
+                    "pr_description_match__": "req-pdm-03",
+                },
+            )
+        )
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "out"
             tel_dir = Path(tmp) / "tel"
@@ -189,7 +211,7 @@ class DecisionModelCITests(unittest.TestCase):
             )
             self.assertTrue(report["ok"])
             self.assertEqual(report["exit_code"], 0)
-            self.assertEqual(len(calls), 1)  # 0-mutant short-circuit avoided a 2nd API call
+            self.assertEqual(len(calls), 3)  # 3 concurrent per-check calls; 0-mutant short-circuit avoided a 4th API call
             names = [cr["name"] for cr in report["check_runs"]]
             self.assertEqual(names, list(run_ci.RULESET_B_CHECK_NAMES) + [run_ci.SHADOW_CHECK_NAME])
             for cr in report["check_runs"][:4]:
@@ -199,6 +221,9 @@ class DecisionModelCITests(unittest.TestCase):
             self.assertEqual(report["check_runs"][4]["conclusion"], "neutral")
             self.assertIn("retention_header: zero", report["check_runs"][0]["output"]["summary"])
             self.assertIn("serving_model: glide_ro27", report["check_runs"][0]["output"]["summary"])
+            self.assertIn("request_id: req-pm-01", report["check_runs"][0]["output"]["summary"])
+            self.assertIn("request_id: req-sd-02", report["check_runs"][1]["output"]["summary"])
+            self.assertIn("request_id: req-pdm-03", report["check_runs"][2]["output"]["summary"])
             self.assertIn("serving_model: short-circuit", report["check_runs"][3]["output"]["summary"])
 
             # Verify output artifact and NDJSON telemetry files.
@@ -353,7 +378,9 @@ class DecisionModelCITests(unittest.TestCase):
             self.assertTrue(report["retention_hard_stop"])
             self.assertEqual(report["exit_code"], 5)
             # Hard stop MUST prevent any further Fastino API calls (mutant-triage & shadow skipped).
-            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(calls), 3)
+            self.assertTrue(all("classify_surviving_mutant" not in c["questions"] for c in calls))
+            self.assertTrue(all("scope_discipline__scope_disciplined" not in c["questions"] for c in calls))
             for cr in report["check_runs"][:4]:
                 self.assertEqual(cr["conclusion"], "failure")
                 self.assertIn("RETENTION UNCONFIRMED — HARD STOP", cr["output"]["title"])
@@ -383,6 +410,8 @@ class DecisionModelCITests(unittest.TestCase):
             )
             self.assertTrue(report["ruleset_b_passed"])
             self.assertEqual(report["exit_code"], 0)
+            self.assertEqual(len(calls), 4)  # 3 blocking noul calls + 1 single-category shadow call
+            self.assertEqual(calls[3]["questions"], ["scope_discipline__scope_disciplined"])
             shadow_cr = report["check_runs"][4]
             self.assertEqual(shadow_cr["name"], run_ci.SHADOW_CHECK_NAME)
             self.assertIn(shadow_cr["conclusion"], ("neutral", "success"))

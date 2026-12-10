@@ -70,11 +70,15 @@ def _choice_answer(choice: str, probs: Mapping[str, float]) -> dict[str, Any]:
 def _stub_client_sequence(
     responses: list[dict[str, Any]],
 ) -> tuple[client.FastinoClient, list[dict[str, Any]]]:
+    import threading
+
     calls: list[dict[str, Any]] = []
+    lock = threading.Lock()
 
     def transport(url: str, body: bytes, headers: Mapping[str, str], timeout: float) -> client.TransportResponse:
-        idx = len(calls)
-        calls.append({"url": url, "raw_body": body, "body": json.loads(body.decode("utf-8")), "headers": dict(headers), "timeout": timeout})
+        with lock:
+            idx = len(calls)
+            calls.append({"url": url, "raw_body": body, "body": json.loads(body.decode("utf-8")), "headers": dict(headers), "timeout": timeout})
         cfg = responses[min(idx, len(responses) - 1)]
         if cfg.get("raise_exc") is not None:
             raise cfg["raise_exc"]
@@ -766,7 +770,8 @@ class CalibrationMathAndHarnessTests(unittest.TestCase):
             with self.assertRaises(client.RetentionHardStopError) as ctx_noul:
                 calibration.evaluate_calibration(mode="live", controls_dir=noul_dir, live_client=cli_noul)
             self.assertEqual(ctx_noul.exception.exit_code, 5)
-            self.assertEqual(len(calls_noul), 1)
+            self.assertGreaterEqual(len(calls_noul), 1)
+            self.assertLessEqual(len(calls_noul), 3)
 
             # 2. choice suite: canonical call hits missing retention -> stops at 1 call (no shuffle, no case 2).
             choice_dir = base / "choice"
