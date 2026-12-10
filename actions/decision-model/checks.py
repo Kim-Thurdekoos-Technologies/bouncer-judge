@@ -1,7 +1,9 @@
-"""Stateless shared-state parallel noul checks for bouncer-judge (#80)."""
+"""Stateless per-check pruned-packet parallel noul checks for bouncer-judge (#80)."""
 
 from __future__ import annotations
 
+import concurrent.futures
+import hashlib
 import json
 import math
 import os
@@ -26,6 +28,7 @@ RETENTION_HARD_STOP_DIAGNOSTIC = "RETENTION UNCONFIRMED — HARD STOP"
 MICROCENTS_PER_INPUT_TOKEN = 4  # $0.04 / 1M input tokens = 4 microcents / token
 DEFAULT_NOUL_VERDICT_MAP: dict[str, str] = {"true": "pass", "false": "block", "unsure": "unsure"}
 _ALLOWED_VERDICT_BANDS = frozenset({"pass", "block", "unsure"})
+_EXIT_CODE_PRIORITY: dict[int, int] = {5: 0, 3: 1, 4: 2, 2: 3}
 _CTRL_WS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 PathLike = Union[str, Path]
@@ -110,9 +113,24 @@ class CategoryVerdict:
     questions: tuple[QuestionVerdict, ...]
     error_code: str | None = None
     diagnostic: str = ""
+    request_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {**asdict(self), "questions": [q.to_dict() for q in self.questions]}
+
+
+@dataclass(frozen=True)
+class _CallOutcome:
+    slot: str
+    resp: client_mod.DecisionResponse | None = None
+    latency_ms: float = 0.0
+    error_exit_code: int | None = None
+    error_code: str | None = None
+    diagnostic: str = ""
+    serving_model: str = ""
+    retention: str = ""
+    request_id: str = ""
+    usage: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -191,17 +209,41 @@ def load_thresholds(policy_path: Union[PathLike, None] = None) -> ThresholdPolic
     return ThresholdPolicy(1, client_mod.PINNED_SERVING_MODEL, defaults, categories)
 
 
+def _normalize_categories(categories: Sequence[str] | None) -> tuple[str, ...]:
+    if categories is None:
+        return CATEGORY_SLOTS
+    if isinstance(categories, (str, bytes, bytearray)) or not isinstance(categories, Sequence) or not categories:
+        raise client_mod.BadRequestError(
+            "categories must be a non-empty sequence of valid category slots",
+            error_code="unknown_category_slot",
+        )
+    selected: set[str] = set()
+    for item in categories:
+        if not isinstance(item, str) or item not in CATEGORY_SLOTS:
+            raise client_mod.BadRequestError(
+                f"unknown category slot: {item!r}",
+                error_code="unknown_category_slot",
+            )
+        selected.add(item)
+    return tuple(slot for slot in CATEGORY_SLOTS if slot in selected)
+
+
 def load_noul_specs(
-    *, specs_dir: Union[PathLike, None] = None, spec_paths: Mapping[str, PathLike] | None = None
+    *,
+    specs_dir: Union[PathLike, None] = None,
+    spec_paths: Mapping[str, PathLike] | None = None,
+    categories: Sequence[str] | None = None,
 ) -> dict[str, spec_mod.QuestionSpec]:
-    """Load and lint all 3 noul QuestionSpecs fail-closed before any Fastino call."""
+    """Load and lint selected noul QuestionSpecs fail-closed before any Fastino call."""
+    selected_slots = _normalize_categories(categories)
     if spec_paths is not None:
         unknown_slots = sorted(str(k) for k in spec_paths if k not in CATEGORY_SLOTS)
         if unknown_slots:
             raise client_mod.BadRequestError(f"unknown spec_paths category slots: {', '.join(unknown_slots)}", error_code="unknown_spec_slot")
     base_dir = Path(specs_dir) if specs_dir is not None else DEFAULT_SPECS_DIR
     loaded: dict[str, spec_mod.QuestionSpec] = {}
-    for label, path_str in ((slot, str(Path(spec_paths[slot]) if (spec_paths is not None and slot in spec_paths) else (base_dir / DEFAULT_SPEC_FILES[slot]))) for slot in CATEGORY_SLOTS):
+    for label in selected_slots:
+        path_str = str(Path(spec_paths[label]) if (spec_paths is not None and label in spec_paths) else (base_dir / DEFAULT_SPEC_FILES[label]))
         qspec = spec_mod.load_spec_file(path_str)
         report = lint_mod.lint_spec(qspec)
         if not report.passed:
@@ -214,14 +256,24 @@ def load_noul_specs(
     return loaded
 
 
+def compose_spec_policy(spec: spec_mod.QuestionSpec) -> str:
+    """Render a single spec's compact policy rubric and examples under the 500-word cap."""
+    text = (
+        f"[{spec.category_slot}]\n"
+        f"{str(spec.policy['rubric']).strip()}\n"
+        f"Pass example: {str(spec.policy['positive_example']).strip()}\n"
+        f"Block example: {str(spec.policy['negative_example']).strip()}"
+    )
+    if len(text.split()) > packet_mod.MAX_POLICY_WORDS:
+        raise packet_mod.PacketBuildError(
+            f"policy for {spec.category_slot!r} exceeds {packet_mod.MAX_POLICY_WORDS} words ({len(text.split())})"
+        )
+    return text
+
+
 def compose_shared_policy(specs: Mapping[str, spec_mod.QuestionSpec]) -> str:
     """Combine compact rubrics and examples from all 3 specs under the 500-word packet cap."""
-    combined = "\n\n".join(
-        f"[{slot}]\n{str(specs[slot].policy['rubric']).strip()}\n"
-        f"Pass example: {str(specs[slot].policy['positive_example']).strip()}\n"
-        f"Block example: {str(specs[slot].policy['negative_example']).strip()}"
-        for slot in CATEGORY_SLOTS
-    )
+    combined = "\n\n".join(compose_spec_policy(specs[slot]) for slot in CATEGORY_SLOTS)
     if len(combined.split()) > packet_mod.MAX_POLICY_WORDS:
         raise packet_mod.PacketBuildError(f"combined policy exceeds {packet_mod.MAX_POLICY_WORDS} words ({len(combined.split())})")
     return combined
@@ -278,10 +330,8 @@ def aggregate_strict_and(verdicts: Sequence[QuestionVerdict]) -> tuple[str, str]
     return ("block", "failure") if any(v.band == "block" for v in verdicts) else ("unsure", "failure")
 
 
-def _build_parallel_questions(
-    specs: Mapping[str, spec_mod.QuestionSpec], done_when_criteria: Sequence[str]
-) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], bool]:
-    if isinstance(done_when_criteria, (str, bytes)) or not isinstance(done_when_criteria, Sequence):
+def _clean_done_when_criteria(done_when_criteria: Sequence[str]) -> list[str]:
+    if isinstance(done_when_criteria, (str, bytes, bytearray)) or not isinstance(done_when_criteria, Sequence):
         raise client_mod.BadRequestError("done_when_criteria must be a sequence of strings", error_code="invalid_criteria")
     clean_criteria: list[str] = []
     for item in done_when_criteria:
@@ -290,48 +340,85 @@ def _build_parallel_questions(
         norm = _CTRL_WS_RE.sub(" ", item).strip()
         if norm:
             clean_criteria.append(norm)
+    return clean_criteria
 
-    wire, meta = {}, []
-    pm_qs = specs["promise-match"].questions
-    pm_policy_vmap = specs["promise-match"].policy.get("verdict_map")
-    for idx, criterion in enumerate(clean_criteria, start=1):
-        for q in pm_qs:
-            qid = f"promise_match__criterion_{idx}" if len(pm_qs) == 1 else f"promise_match__criterion_{idx}__{q['id']}"
-            tmpl = str(q["instructions"])
-            instr = tmpl.replace("{criterion}", criterion) if "{criterion}" in tmpl else f"{tmpl} Criterion: {criterion}"
-            vmap = _resolve_noul_verdict_map(q.get("verdict_map") or pm_policy_vmap)
-            wire[qid] = {
-                "type": "noul",
-                "instructions": instr,
-                "criteria": {"true": str(q["true_means"]), "false": str(q["false_means"])},
-            }
-            meta.append({
-                "question_id": qid, "spec_question_id": str(q["id"]), "category": "promise-match",
-                "criterion_index": idx, "criterion_text": criterion, "verdict_map": vmap,
-            })
-    for slot in ("scope-discipline", "pr-description-match"):
-        prefix = slot.replace("-", "_")
-        slot_policy_vmap = specs[slot].policy.get("verdict_map")
-        for q in specs[slot].questions:
-            qid = f"{prefix}__{q['id']}"
-            vmap = _resolve_noul_verdict_map(q.get("verdict_map") or slot_policy_vmap)
-            wire[qid] = {
-                "type": "noul",
-                "instructions": str(q["instructions"]),
-                "criteria": {"true": str(q["true_means"]), "false": str(q["false_means"])},
-            }
-            meta.append({
-                "question_id": qid, "spec_question_id": str(q["id"]), "category": slot,
-                "criterion_index": None, "criterion_text": None, "verdict_map": vmap,
-            })
-    return wire, meta, not clean_criteria
+
+def _build_category_questions(
+    slot: str, spec: spec_mod.QuestionSpec, clean_criteria: Sequence[str]
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    wire: dict[str, dict[str, Any]] = {}
+    meta: list[dict[str, Any]] = []
+    slot_policy_vmap = spec.policy.get("verdict_map")
+    if slot == "promise-match":
+        pm_qs = spec.questions
+        for idx, criterion in enumerate(clean_criteria, start=1):
+            for q in pm_qs:
+                qid = f"promise_match__criterion_{idx}" if len(pm_qs) == 1 else f"promise_match__criterion_{idx}__{q['id']}"
+                tmpl = str(q["instructions"])
+                instr = tmpl.replace("{criterion}", criterion) if "{criterion}" in tmpl else f"{tmpl} Criterion: {criterion}"
+                vmap = _resolve_noul_verdict_map(q.get("verdict_map") or slot_policy_vmap)
+                wire[qid] = {
+                    "type": "noul",
+                    "instructions": instr,
+                    "criteria": {"true": str(q["true_means"]), "false": str(q["false_means"])},
+                }
+                meta.append({
+                    "question_id": qid, "spec_question_id": str(q["id"]), "category": "promise-match",
+                    "criterion_index": idx, "criterion_text": criterion, "verdict_map": vmap,
+                })
+        return wire, meta
+
+    prefix = slot.replace("-", "_")
+    for q in spec.questions:
+        qid = f"{prefix}__{q['id']}"
+        vmap = _resolve_noul_verdict_map(q.get("verdict_map") or slot_policy_vmap)
+        wire[qid] = {
+            "type": "noul",
+            "instructions": str(q["instructions"]),
+            "criteria": {"true": str(q["true_means"]), "false": str(q["false_means"])},
+        }
+        meta.append({
+            "question_id": qid, "spec_question_id": str(q["id"]), "category": slot,
+            "criterion_index": None, "criterion_text": None, "verdict_map": vmap,
+        })
+    return wire, meta
+
+
+def _build_suite_packet_summary(
+    prepared: Sequence[tuple[str, packet_mod.PrunedPacket]], slicing_spec_id: str
+) -> packet_mod.PrunedPacket:
+    if len(prepared) == 1:
+        only = prepared[0][1]
+        suite_packet_sha256 = only.packet_sha256
+        suite_slicing_spec_hash = only.slicing_spec_hash
+    else:
+        suite_packet_sha256 = hashlib.sha256(
+            "\n".join(f"{slot}:{pkt.packet_sha256}" for slot, pkt in prepared).encode("utf-8")
+        ).hexdigest()
+        suite_slicing_spec_hash = hashlib.sha256(
+            "\n".join(f"{slot}:{pkt.slicing_spec_hash}" for slot, pkt in prepared).encode("utf-8")
+        ).hexdigest()
+    return packet_mod.PrunedPacket(
+        xml="",
+        packet_sha256=suite_packet_sha256,
+        slicing_spec_id=slicing_spec_id,
+        slicing_spec_hash=suite_slicing_spec_hash,
+        raw_diff_bytes=max(pkt.raw_diff_bytes for _, pkt in prepared),
+        packet_bytes=sum(pkt.packet_bytes for _, pkt in prepared),
+        packet_tokens_est=sum(pkt.packet_tokens_est for _, pkt in prepared),
+        was_truncated=any(pkt.was_truncated for _, pkt in prepared),
+        dropped_files=tuple(sorted({f for _, pkt in prepared for f in pkt.dropped_files})),
+    )
 
 
 def _fail_closed_result(
     *, exit_code: int, error_code: str, diagnostic: str, candidate_tree: str,
-    pruned: packet_mod.PrunedPacket | None = None, specs: Mapping[str, spec_mod.QuestionSpec] | None = None,
+    pruned: packet_mod.PrunedPacket | None = None,
+    per_slot_packets: Mapping[str, packet_mod.PrunedPacket] | None = None,
+    specs: Mapping[str, spec_mod.QuestionSpec] | None = None,
     thresholds: ThresholdPolicy | None = None, serving_model: str = "", retention: str = "",
     request_id: str = "", usage: Mapping[str, Any] | None = None,
+    selected_slots: Sequence[str] = CATEGORY_SLOTS,
 ) -> NoulSuiteResult:
     fb = ConfidenceBands(block_max=0.15, pass_min=0.85)
     cats = {
@@ -339,16 +426,17 @@ def _fail_closed_result(
             slot, f"{CHECK_NAME_PREFIX}{slot}", specs[slot].spec_id if (specs and slot in specs) else "",
             specs[slot].question_spec_hash if (specs and slot in specs) else "",
             "unsure" if exit_code in (4, 5) else "block", "failure", candidate_tree,
-            pruned.packet_sha256 if pruned else "", serving_model,
-            thresholds.for_category(slot) if thresholds else fb, (), error_code, diagnostic,
+            per_slot_packets[slot].packet_sha256 if (per_slot_packets and slot in per_slot_packets) else (pruned.packet_sha256 if pruned else ""),
+            serving_model,
+            thresholds.for_category(slot) if thresholds else fb, (), error_code, diagnostic, request_id="",
         )
-        for slot in CATEGORY_SLOTS
+        for slot in selected_slots
     }
     return NoulSuiteResult(
         False, exit_code, candidate_tree, pruned.packet_sha256 if pruned else "",
         pruned.slicing_spec_id if pruned else "", pruned.slicing_spec_hash if pruned else "",
         serving_model, thresholds.calibrated_model if thresholds else client_mod.PINNED_SERVING_MODEL,
-        retention, request_id, cats, dict(usage) if usage else {}, error_code, diagnostic,
+        retention, request_id, cats, {} if exit_code == 5 else (dict(usage) if usage else {}), error_code, diagnostic,
     )
 
 
@@ -390,112 +478,309 @@ def evaluate_noul_suite(
     spec_paths: Mapping[str, PathLike] | None = None, max_packet_bytes: int = packet_mod.DEFAULT_MAX_PACKET_BYTES,
     slicing_spec_id: str = packet_mod.DEFAULT_SLICING_SPEC_ID,
     telemetry: telemetry_mod.TelemetryWriter | None = None, run_context: Mapping[str, Any] | None = None,
-    execution_mode: str = "shadow",
+    execution_mode: str = "shadow", categories: Sequence[str] | None = None,
 ) -> NoulSuiteResult:
-    """Evaluate promise-match, scope-discipline, and pr-description-match in one GLiDE call."""
+    """Evaluate selected noul checks with per-check pruned packets and concurrent GLiDE calls."""
     candidate_tree = (
         deterministic_evidence["candidate_tree"].strip()
         if isinstance(deterministic_evidence, Mapping) and isinstance(deterministic_evidence.get("candidate_tree"), str)
         else ""
     )
+    selected_slots: tuple[str, ...] = CATEGORY_SLOTS
     thresholds: ThresholdPolicy | None = None
     specs: dict[str, spec_mod.QuestionSpec] | None = None
+    prepared_packets: dict[str, packet_mod.PrunedPacket] = {}
+    slot_q_meta: dict[str, list[dict[str, Any]]] = {}
+    calls_to_make: list[tuple[str, packet_mod.PrunedPacket, dict[str, dict[str, Any]]]] = []
+    promise_empty = False
     try:
+        selected_slots = _normalize_categories(categories)
         thresholds = load_thresholds(thresholds_path)
-        specs = load_noul_specs(specs_dir=specs_dir, spec_paths=spec_paths)
-        if max_packet_bytes > packet_mod.MAX_ALLOWED_PACKET_BYTES:
-            raise packet_mod.PacketBuildError(f"max_packet_bytes must be <= {packet_mod.MAX_ALLOWED_PACKET_BYTES}")
-        spec_byte_cap = min(int(s.state_slice["max_packet_tokens"]) * 4 for s in specs.values())
-        pruned = packet_mod.build_pr_packet(
-            policy=compose_shared_policy(specs), slice_contract=slice_contract,
-            deterministic_evidence=deterministic_evidence, diff_files=diff_files, pr_title=pr_title,
-            pr_body=pr_body, commit_messages=commit_messages, pr_comments=pr_comments, raw_ci_logs=raw_ci_logs,
-            private_mutation_diffs=private_mutation_diffs, private_markers=private_markers,
-            max_packet_bytes=min(max_packet_bytes, spec_byte_cap), slicing_spec_id=slicing_spec_id,
+        specs = load_noul_specs(specs_dir=specs_dir, spec_paths=spec_paths, categories=selected_slots)
+        if (
+            isinstance(max_packet_bytes, bool)
+            or not isinstance(max_packet_bytes, int)
+            or max_packet_bytes <= 0
+            or max_packet_bytes > packet_mod.MAX_ALLOWED_PACKET_BYTES
+        ):
+            raise packet_mod.PacketBuildError(f"max_packet_bytes must be between 1 and {packet_mod.MAX_ALLOWED_PACKET_BYTES}")
+        clean_criteria = _clean_done_when_criteria(done_when_criteria)
+        promise_empty = ("promise-match" in selected_slots) and (not clean_criteria)
+
+        for slot in selected_slots:
+            spec = specs[slot]
+            raw_inc = spec.state_slice.get("include")
+            if isinstance(raw_inc, (str, bytes, bytearray)) or not isinstance(raw_inc, Sequence):
+                raise spec_mod.SpecValidationError(f"spec {spec.spec_id!r} state_slice.include must be a sequence")
+            raw_untr = spec.state_slice.get("untrusted_fields")
+            if raw_untr is None:
+                untrusted_declared: set[str] = set()
+            elif (
+                isinstance(raw_untr, (str, bytes, bytearray))
+                or not isinstance(raw_untr, Sequence)
+                or any(not isinstance(x, str) for x in raw_untr)
+            ):
+                raise spec_mod.SpecValidationError(
+                    f"spec {spec.spec_id!r} state_slice.untrusted_fields must be a sequence of strings"
+                )
+            else:
+                untrusted_declared = {x.strip().lower() for x in raw_untr if x.strip()}
+            for field in raw_inc:
+                if isinstance(field, str):
+                    norm_f = field.strip().lower()
+                    if norm_f in packet_mod.UNTRUSTED_PACKET_FIELDS and norm_f not in untrusted_declared:
+                        raise spec_mod.SpecValidationError(
+                            f"spec {spec.spec_id!r} includes untrusted field {norm_f!r} not declared in state_slice.untrusted_fields"
+                        )
+            raw_max_tok = spec.state_slice.get("max_packet_tokens")
+            if isinstance(raw_max_tok, bool) or not isinstance(raw_max_tok, int) or raw_max_tok <= 0:
+                raise spec_mod.SpecValidationError(f"spec {spec.spec_id!r} state_slice.max_packet_tokens must be a positive int")
+            spec_byte_cap = raw_max_tok * 4
+            pruned_slot = packet_mod.build_pr_packet(
+                policy=compose_spec_policy(spec), slice_contract=slice_contract,
+                deterministic_evidence=deterministic_evidence, diff_files=diff_files, pr_title=pr_title,
+                pr_body=pr_body, commit_messages=commit_messages, pr_comments=pr_comments, raw_ci_logs=raw_ci_logs,
+                private_mutation_diffs=private_mutation_diffs, private_markers=private_markers,
+                max_packet_bytes=min(max_packet_bytes, spec_byte_cap), slicing_spec_id=slicing_spec_id,
+                include_fields=raw_inc,
+            )
+            prepared_packets[slot] = pruned_slot
+            wire_qs, q_meta = _build_category_questions(slot, spec, clean_criteria)
+            slot_q_meta[slot] = q_meta
+            if wire_qs:
+                calls_to_make.append((slot, pruned_slot, wire_qs))
+
+        suite_packet = _build_suite_packet_summary(
+            [(slot, prepared_packets[slot]) for slot in selected_slots],
+            slicing_spec_id,
         )
-        wire_questions, q_meta, promise_empty = _build_parallel_questions(specs, done_when_criteria)
     except packet_mod.DeterministicPrerequisiteError as exc:
-        return _fail_closed_result(exit_code=3, error_code="deterministic_prerequisite_failed", diagnostic=str(exc), candidate_tree=candidate_tree, specs=specs, thresholds=thresholds)
+        return _fail_closed_result(
+            exit_code=3, error_code="deterministic_prerequisite_failed", diagnostic=str(exc),
+            candidate_tree=candidate_tree, specs=specs, thresholds=thresholds, selected_slots=selected_slots,
+        )
     except (ThresholdPolicyError, SpecLintError, spec_mod.SpecValidationError, packet_mod.PacketBuildError, client_mod.BadRequestError) as exc:
         default_err = "spec_validation_error" if isinstance(exc, spec_mod.SpecValidationError) else "packet_build_error"
-        return _fail_closed_result(exit_code=exc.exit_code, error_code=getattr(exc, "error_code", default_err), diagnostic=str(exc), candidate_tree=candidate_tree, specs=specs, thresholds=thresholds)
+        return _fail_closed_result(
+            exit_code=exc.exit_code, error_code=getattr(exc, "error_code", default_err), diagnostic=str(exc),
+            candidate_tree=candidate_tree, specs=specs, thresholds=thresholds, selected_slots=selected_slots,
+        )
 
     def _abort(
         code: int, err: str, diag: str, *, serving: str = "", ret: str = "", req_id: str = "", usage: Mapping[str, Any] | None = None
     ) -> NoulSuiteResult:
-        _emit_run_telemetry(telemetry, pruned=pruned, candidate_tree=candidate_tree, diff_files=diff_files, evidence=deterministic_evidence, run_context=run_context, fallback_reason=err)
-        return _fail_closed_result(exit_code=code, error_code=err, diagnostic=diag, candidate_tree=candidate_tree, pruned=pruned, specs=specs, thresholds=thresholds, serving_model=serving, retention=ret, request_id=req_id, usage=usage)
+        _emit_run_telemetry(
+            telemetry, pruned=suite_packet, candidate_tree=candidate_tree, diff_files=diff_files,
+            evidence=deterministic_evidence, run_context=run_context, fallback_reason=err,
+        )
+        return _fail_closed_result(
+            exit_code=code, error_code=err, diagnostic=diag, candidate_tree=candidate_tree,
+            pruned=suite_packet, per_slot_packets=prepared_packets, specs=specs, thresholds=thresholds,
+            serving_model=serving, retention=ret, request_id=req_id, usage=usage, selected_slots=selected_slots,
+        )
 
-    t0 = time.monotonic()
-    try:
-        resp = glide_client.decide(state=pruned.xml, questions=wire_questions, store=False, require_pinned_model=True)
-    except (
-        client_mod.RetentionHardStopError, client_mod.ModelDriftError, privacy_mod.PrivacyBlockError,
-        client_mod.WirePolicyError, client_mod.RedirectRefusedError, client_mod.ApiTransportError,
-        client_mod.BadRequestError,
-    ) as exc:
-        diag = f"{RETENTION_HARD_STOP_DIAGNOSTIC}: {exc.error_code}" if isinstance(exc, client_mod.RetentionHardStopError) else str(exc)
-        return _abort(exc.exit_code, exc.error_code, diag, serving=exc.serving_model if isinstance(exc, client_mod.ModelDriftError) else "")
-    latency_ms = (time.monotonic() - t0) * 1000.0
-
-    if resp.retention not in client_mod.ALLOWED_RETENTION_VALUES:
-        return _abort(5, "retention_unconfirmed", f"{RETENTION_HARD_STOP_DIAGNOSTIC}: retention_unconfirmed")
-    if resp.serving_model != thresholds.calibrated_model:
-        return _abort(4, "model_drift", f"serving model drift: got {resp.serving_model!r}, expected {thresholds.calibrated_model!r}", serving=resp.serving_model, ret=resp.retention, req_id=resp.request_id, usage=resp.usage)
-
-    per_category: dict[str, list[QuestionVerdict]] = {slot: [] for slot in CATEGORY_SLOTS}
-    for entry in q_meta:
-        qid, slot = str(entry["question_id"]), str(entry["category"])
-        bands, ans = thresholds.for_category(slot), resp.answers.get(qid)
-        vmap = entry["verdict_map"]
-        is_suff = vmap.get("false") == "unsure"
-        raw_prob: Any = ans.get("noul") if (isinstance(ans, Mapping) and ans.get("type") in (None, "noul")) else None
-        prob, band, conclusion, err_code = classify_noul_probability(raw_prob, bands, verdict_map=vmap)
-        diag = f"malformed or missing noul probability for {qid}" if err_code else ""
-        per_category[slot].append(
-            QuestionVerdict(
-                qid, str(entry["spec_question_id"]), slot, prob, band, conclusion, bands,
-                entry["criterion_index"], entry["criterion_text"], err_code, diag,
-                is_sufficiency_gate=is_suff,
+    if not calls_to_make:
+        empty_diag = "no approved Done when criteria provided; failing closed"
+        empty_cats = {
+            slot: CategoryVerdict(
+                slot, f"{CHECK_NAME_PREFIX}{slot}", specs[slot].spec_id, specs[slot].question_spec_hash,
+                "block", "failure", candidate_tree, prepared_packets[slot].packet_sha256, "",
+                thresholds.for_category(slot), (), "empty_done_when_criteria", empty_diag, request_id="",
             )
+            for slot in selected_slots
+        }
+        _emit_run_telemetry(
+            telemetry, pruned=suite_packet, candidate_tree=candidate_tree, diff_files=diff_files,
+            evidence=deterministic_evidence, run_context=run_context, fallback_reason="empty_done_when_criteria",
+        )
+        return NoulSuiteResult(
+            False, 1, candidate_tree, suite_packet.packet_sha256, suite_packet.slicing_spec_id,
+            suite_packet.slicing_spec_hash, "", thresholds.calibrated_model, "", "", empty_cats, {},
+            "empty_done_when_criteria", empty_diag,
+        )
+
+    def _invoke_slot(slot: str, pruned_slot: packet_mod.PrunedPacket, wire_qs: dict[str, dict[str, Any]]) -> _CallOutcome:
+        t0 = time.monotonic()
+        try:
+            resp = glide_client.decide(state=pruned_slot.xml, questions=wire_qs, store=False, require_pinned_model=True)
+        except (
+            client_mod.RetentionHardStopError, client_mod.ModelDriftError, privacy_mod.PrivacyBlockError,
+            client_mod.WirePolicyError, client_mod.RedirectRefusedError, client_mod.ApiTransportError,
+            client_mod.BadRequestError,
+        ) as exc:
+            diag = f"{RETENTION_HARD_STOP_DIAGNOSTIC}: {exc.error_code}" if isinstance(exc, client_mod.RetentionHardStopError) else str(exc)
+            return _CallOutcome(
+                slot=slot,
+                error_exit_code=exc.exit_code,
+                error_code=exc.error_code,
+                diagnostic=diag,
+                serving_model=exc.serving_model if isinstance(exc, client_mod.ModelDriftError) else "",
+            )
+        latency_ms = (time.monotonic() - t0) * 1000.0
+        if resp.retention not in client_mod.ALLOWED_RETENTION_VALUES:
+            return _CallOutcome(
+                slot=slot,
+                latency_ms=latency_ms,
+                error_exit_code=5,
+                error_code="retention_unconfirmed",
+                diagnostic=f"{RETENTION_HARD_STOP_DIAGNOSTIC}: retention_unconfirmed",
+            )
+        if resp.serving_model != thresholds.calibrated_model:
+            return _CallOutcome(
+                slot=slot,
+                latency_ms=latency_ms,
+                error_exit_code=4,
+                error_code="model_drift",
+                diagnostic=f"serving model drift: got {resp.serving_model!r}, expected {thresholds.calibrated_model!r}",
+                serving_model=resp.serving_model,
+                retention=resp.retention,
+                request_id=resp.request_id,
+                usage=resp.usage,
+            )
+        return _CallOutcome(slot=slot, resp=resp, latency_ms=latency_ms)
+
+    outcomes_by_slot: dict[str, _CallOutcome] = {}
+    if len(calls_to_make) == 1:
+        slot, pruned_slot, wire_qs = calls_to_make[0]
+        outcomes_by_slot[slot] = _invoke_slot(slot, pruned_slot, wire_qs)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(calls_to_make)) as pool:
+            fut_by_slot = {
+                slot: pool.submit(_invoke_slot, slot, pruned_slot, wire_qs)
+                for slot, pruned_slot, wire_qs in calls_to_make
+            }
+            concurrent.futures.wait(fut_by_slot.values())
+            unexpected: BaseException | None = None
+            for slot, _, _ in calls_to_make:
+                try:
+                    outcomes_by_slot[slot] = fut_by_slot[slot].result()
+                except BaseException as exc:  # pragma: no cover - unexpected non-domain error
+                    if unexpected is None:
+                        unexpected = exc
+        exit5_outcomes = [
+            outcomes_by_slot[slot]
+            for slot, _, _ in calls_to_make
+            if slot in outcomes_by_slot and outcomes_by_slot[slot].error_exit_code == 5
+        ]
+        if exit5_outcomes:
+            worst5 = min(exit5_outcomes, key=lambda o: 0 if o.error_code == "request_was_stored" else 1)
+            assert worst5.error_code is not None
+            return _abort(5, worst5.error_code, worst5.diagnostic, serving="", ret="", req_id="", usage=None)
+        if unexpected is not None:
+            raise unexpected
+
+    failed_outcomes = [
+        outcomes_by_slot[slot]
+        for slot, _, _ in calls_to_make
+        if outcomes_by_slot[slot].error_exit_code is not None
+    ]
+    if failed_outcomes:
+        worst = min(
+            failed_outcomes,
+            key=lambda o: (
+                _EXIT_CODE_PRIORITY.get(o.error_exit_code or 4, 99),
+                0 if o.error_code == "request_was_stored" else 1,
+            ),
+        )
+        assert worst.error_exit_code is not None and worst.error_code is not None
+        if worst.error_exit_code == 5:
+            return _abort(5, worst.error_code, worst.diagnostic, serving="", ret="", req_id="", usage=None)
+        return _abort(
+            worst.error_exit_code, worst.error_code, worst.diagnostic,
+            serving=worst.serving_model, ret=worst.retention, req_id=worst.request_id, usage=worst.usage,
         )
 
     cat_verdicts: dict[str, CategoryVerdict] = {}
-    for slot in CATEGORY_SLOTS:
-        sp, bands, qvs = specs[slot], thresholds.for_category(slot), tuple(per_category[slot])
+    for slot in selected_slots:
+        sp, bands, pkt = specs[slot], thresholds.for_category(slot), prepared_packets[slot]
         if slot == "promise-match" and promise_empty:
-            band, conclusion, c_err, c_diag = "block", "failure", "empty_done_when_criteria", "no approved Done when criteria provided; failing closed"
-        else:
-            band, conclusion = aggregate_strict_and(qvs)
-            bad_q = next((q for q in qvs if q.error_code is not None), None)
-            c_err, c_diag = (bad_q.error_code, bad_q.diagnostic) if bad_q else (None, "")
-        cat_verdicts[slot] = CategoryVerdict(slot, f"{CHECK_NAME_PREFIX}{slot}", sp.spec_id, sp.question_spec_hash, band, conclusion, candidate_tree, pruned.packet_sha256, resp.serving_model, bands, qvs, c_err, c_diag)
+            cat_verdicts[slot] = CategoryVerdict(
+                slot, f"{CHECK_NAME_PREFIX}{slot}", sp.spec_id, sp.question_spec_hash,
+                "block", "failure", candidate_tree, pkt.packet_sha256, "",
+                bands, (), "empty_done_when_criteria", "no approved Done when criteria provided; failing closed",
+                request_id="",
+            )
+            continue
+        outcome = outcomes_by_slot[slot]
+        assert outcome.resp is not None
+        resp = outcome.resp
+        qvs_list: list[QuestionVerdict] = []
+        for entry in slot_q_meta[slot]:
+            qid = str(entry["question_id"])
+            ans = resp.answers.get(qid)
+            vmap = entry["verdict_map"]
+            is_suff = vmap.get("false") == "unsure"
+            raw_prob: Any = ans.get("noul") if (isinstance(ans, Mapping) and ans.get("type") in (None, "noul")) else None
+            prob, band, conclusion, err_code = classify_noul_probability(raw_prob, bands, verdict_map=vmap)
+            diag = f"malformed or missing noul probability for {qid}" if err_code else ""
+            qvs_list.append(
+                QuestionVerdict(
+                    qid, str(entry["spec_question_id"]), slot, prob, band, conclusion, bands,
+                    entry["criterion_index"], entry["criterion_text"], err_code, diag,
+                    is_sufficiency_gate=is_suff,
+                )
+            )
+        qvs = tuple(qvs_list)
+        band, conclusion = aggregate_strict_and(qvs)
+        bad_q = next((q for q in qvs if q.error_code is not None), None)
+        c_err, c_diag = (bad_q.error_code, bad_q.diagnostic) if bad_q else (None, "")
+        cat_verdicts[slot] = CategoryVerdict(
+            slot, f"{CHECK_NAME_PREFIX}{slot}", sp.spec_id, sp.question_spec_hash,
+            band, conclusion, candidate_tree, pkt.packet_sha256, resp.serving_model,
+            bands, qvs, c_err, c_diag, request_id=resp.request_id,
+        )
+
+    suite_usage: dict[str, Any] = {}
+    retentions: list[str] = []
+    suite_request_id = ""
+    suite_serving_model = ""
+    for slot, _, _ in calls_to_make:
+        resp = outcomes_by_slot[slot].resp
+        assert resp is not None
+        suite_serving_model = resp.serving_model
+        retentions.append(resp.retention)
+        if resp.request_id:
+            suite_request_id = resp.request_id
+        for k, v in resp.usage.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                suite_usage[k] = suite_usage.get(k, 0) + v
+    suite_retention = "zero" if (retentions and all(r == "zero" for r in retentions)) else ("not-stored" if retentions else "")
 
     all_ok = all(cv.check_conclusion == "success" for cv in cat_verdicts.values())
     first_err = next((cv.error_code for cv in cat_verdicts.values() if cv.error_code), None)
-    run_id = _emit_run_telemetry(telemetry, pruned=pruned, candidate_tree=candidate_tree, diff_files=diff_files, evidence=deterministic_evidence, run_context=run_context, fallback_reason=first_err)
+    run_id = _emit_run_telemetry(
+        telemetry, pruned=suite_packet, candidate_tree=candidate_tree, diff_files=diff_files,
+        evidence=deterministic_evidence, run_context=run_context, fallback_reason=first_err,
+    )
     if telemetry is not None:
         mode = execution_mode.strip() if isinstance(execution_mode, str) and execution_mode.strip() else "shadow"
-        per_q_tok = int(resp.usage.get("input_tokens") or 0) // max(1, len(q_meta))
-        for slot in CATEGORY_SLOTS:
+        for slot in selected_slots:
+            if slot not in outcomes_by_slot:
+                continue
+            outcome = outcomes_by_slot[slot]
+            assert outcome.resp is not None
+            resp = outcome.resp
             sp = specs[slot]
-            for qv in cat_verdicts[slot].questions:
+            pkt = prepared_packets[slot]
+            slot_qs = cat_verdicts[slot].questions
+            per_q_tok = int(resp.usage.get("input_tokens") or 0) // max(1, len(slot_qs))
+            for qv in slot_qs:
                 if qv.probability is None:
                     continue
                 telemetry.record_inference(
-                    prediction_id=f"{run_id}:{qv.question_id}", run_id=run_id, packet_hash=pruned.packet_sha256,
+                    prediction_id=f"{run_id}:{qv.question_id}", run_id=run_id, packet_hash=pkt.packet_sha256,
                     spec_id=sp.spec_id, question_spec_hash=sp.question_spec_hash, question_id=qv.question_id,
                     question_type="noul", serving_model_id=resp.serving_model, retention_header=resp.retention,
                     request_id=resp.request_id, probs={"yes": qv.probability, "no": max(0.0, min(1.0, 1.0 - qv.probability))},
                     execution_mode=mode, thresholds_applied=qv.thresholds.to_dict(), hardened_decision=qv.band,
-                    abstained=(qv.band == "unsure"), latency_ms=latency_ms, http_status=resp.http_status,
+                    abstained=(qv.band == "unsure"), latency_ms=outcome.latency_ms, http_status=resp.http_status,
                     retry_count=max(0, resp.attempts - 1), input_tokens=per_q_tok,
                     cost_microcents=per_q_tok * MICROCENTS_PER_INPUT_TOKEN,
                 )
 
     return NoulSuiteResult(
-        all_ok, 0 if all_ok else 1, candidate_tree, pruned.packet_sha256, pruned.slicing_spec_id,
-        pruned.slicing_spec_hash, resp.serving_model, thresholds.calibrated_model, resp.retention,
-        resp.request_id, cat_verdicts, dict(resp.usage), first_err,
+        all_ok, 0 if all_ok else 1, candidate_tree, suite_packet.packet_sha256, suite_packet.slicing_spec_id,
+        suite_packet.slicing_spec_hash, suite_serving_model, thresholds.calibrated_model, suite_retention,
+        suite_request_id, cat_verdicts, suite_usage, first_err,
         next((cv.diagnostic for cv in cat_verdicts.values() if cv.diagnostic), ""),
     )
