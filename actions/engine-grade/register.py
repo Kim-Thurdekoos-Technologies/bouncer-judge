@@ -18,6 +18,7 @@ import os
 import re
 import stat
 import sys
+import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -280,10 +281,9 @@ def parse_lockfile_text(text: str, *, expected_filename: str) -> str:
     """Parse a SHA-256 lockfile strictly (single-line hex, sha256:<hex>, or sha256sum format)."""
     if "\r" in text:
         raise RegisterError("requirements lockfile must use LF line endings without CR")
-    lines = text.splitlines()
-    if len(lines) != 1:
-        raise RegisterError(f"requirements lockfile must contain exactly one non-empty line, found {len(lines)}")
-    line = lines[0]
+    line = text[:-1] if text.endswith("\n") else text
+    if not line or "\n" in line:
+        raise RegisterError("requirements lockfile must contain exactly one non-empty LF line")
     if SHA256_BARE_RE.fullmatch(line):
         return line
     if m := SHA256_PREFIXED_RE.fullmatch(line):
@@ -344,8 +344,10 @@ def _reject_json_constant(token: str) -> Any:
 def _validate_str(value: Any, *, field_name: str, context: str) -> str:
     if not isinstance(value, str) or not value or value != value.strip():
         raise RegisterError(f"{context}: field {field_name!r} must be a non-empty trimmed string")
-    if "\n" in value or "\r" in value or "\x00" in value:
-        raise RegisterError(f"{context}: field {field_name!r} must be a single line without control chars")
+    if any(unicodedata.category(ch) in ("Cc", "Cs", "Zl", "Zp") for ch in value):
+        raise RegisterError(
+            f"{context}: field {field_name!r} must be a single line without control or surrogate chars"
+        )
     return value
 
 

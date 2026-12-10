@@ -107,6 +107,11 @@ class EngineGradeRegisterTests(unittest.TestCase):
         self.assertEqual(partial.ignored_non_automatic_passed, ("REQ-D-001", "REQ-H-001"))
         self.assertFalse(partial.all_automatic_passed)
 
+        empty = reg.evaluate_automatic_gate([])
+        self.assertFalse(empty.all_automatic_passed)
+        self.assertEqual(empty.automatic_passed, ())
+        self.assertEqual(empty.automatic_unpassed, ("REQ-A-001", "REQ-Z-002"))
+
         complete = reg.evaluate_automatic_gate(["REQ-A-001", "REQ-Z-002"])
         self.assertTrue(complete.all_automatic_passed)
         self.assertEqual(complete.deferred_ids, ("REQ-D-001",))
@@ -142,10 +147,21 @@ class EngineGradeRegisterTests(unittest.TestCase):
             (json.dumps(_payload([{"id": "REQ/1", "title": "T", "kind": "automatic", "milestone": "M5"}])), "invalid requirement id"),
             (json.dumps(_payload([{"id": "REQ..1", "title": "T", "kind": "automatic", "milestone": "M5"}])), "invalid requirement id"),
             (json.dumps(_payload([{"id": "REQ-1", "title": "A\nB", "kind": "automatic", "milestone": "M5"}])), "single line"),
+            (json.dumps(_payload([{"id": "REQ-1", "title": "A\x1b[31mB", "kind": "automatic", "milestone": "M5"}])), "control or surrogate"),
+            (json.dumps(_payload([{"id": "REQ-1", "title": "A\u2028B", "kind": "automatic", "milestone": "M5"}])), "control or surrogate"),
+            (json.dumps(_payload([{"id": "REQ-1", "title": "A\x85B", "kind": "automatic", "milestone": "M5"}])), "control or surrogate"),
         ]
         for text, pattern in bad_cases:
             with self.assertRaisesRegex(RegisterError, pattern):
                 parse_register_bytes(text.encode("utf-8"))
+
+        # Lone UTF-16 surrogate via JSON \uXXXX escape must fail closed with RegisterError.
+        lone_surrogate = (
+            b'{"schema_version":1,"register_version":"1.0\\ud800",'
+            b'"requirements":[{"id":"REQ-1","title":"T","kind":"automatic","milestone":"M5"}]}'
+        )
+        with self.assertRaisesRegex(RegisterError, "control or surrogate"):
+            parse_register_bytes(lone_surrogate)
 
         with self.assertRaisesRegex(RegisterError, "UTF-8"):
             parse_register_bytes(b"\xff\xfe")
