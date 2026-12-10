@@ -51,10 +51,10 @@ UNTRUSTED_METADATA_BYTE_CAPS: dict[str, int] = {
 }
 UNTRUSTED_METADATA_ALLOWED_KEYS = frozenset({"pr_number"} | set(UNTRUSTED_METADATA_BYTE_CAPS))
 
-_HEX_SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
-_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
-_SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}$")
-_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_HEX_SHA_RE = re.compile(r"\A[0-9a-f]{7,64}\Z")
+_SAFE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
+_SAFE_REPO_RE = re.compile(r"\A[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}\Z")
+_SAFE_RUN_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 _CTRL_AND_BIDI_RE = re.compile(
     r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00ad\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff\ufffe\uffff]"
@@ -433,10 +433,14 @@ def _validate_excerpts(raw_excerpts: Any, check_map: dict[str, str]) -> list[dic
             raise SchemaValidationError(f"excerpts[{idx}].truncated must be a boolean")
         if item["line_count"] != actual_lines or item["byte_count"] != actual_bytes:
             raise SchemaValidationError(f"excerpts[{idx}] line_count/byte_count mismatch")
-        if item["original_lines"] < actual_lines or item["original_bytes"] < actual_bytes:
-            raise SchemaValidationError(f"excerpts[{idx}] original size smaller than pruned size")
-        if (item["original_lines"] > actual_lines or item["original_bytes"] > actual_bytes) and not item["truncated"]:
-            raise SchemaValidationError(f"excerpts[{idx}].truncated must be true when pruned")
+        if item["truncated"]:
+            max_marker_overhead = len(TRUNCATION_MARKER.encode("utf-8")) + 1
+            if not (item["original_lines"] > actual_lines or item["original_bytes"] > actual_bytes):
+                raise SchemaValidationError(f"excerpts[{idx}].truncated is true but original size did not exceed pruned size")
+            if actual_lines > item["original_lines"] + 1 or actual_bytes > item["original_bytes"] + max_marker_overhead:
+                raise SchemaValidationError(f"excerpts[{idx}] pruned size exceeds original size plus truncation marker")
+        elif item["original_lines"] != actual_lines or item["original_bytes"] != actual_bytes:
+            raise SchemaValidationError(f"excerpts[{idx}].truncated must be true when original size differs from pruned size")
 
         ex: dict[str, Any] = {
             "step": step,
@@ -737,7 +741,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except DiagnosticSummaryError as exc:
         print(f"judge: FAIL  {exc}", file=sys.stderr)
         return exc.exit_code
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         print(f"judge: FAIL  could not read diagnostic packet: {exc}", file=sys.stderr)
         return 2
 

@@ -186,6 +186,17 @@ class DiagnosticSummaryTests(unittest.TestCase):
         with self.assertRaises(summary.SchemaValidationError):
             summary.validate_packet(tampered)
 
+        # Trailing newline in identifier fields rejected (\Z, not $)
+        for field, bad_val in (
+            ("repository", "Kim-Thurdekoos-Technologies/bouncer\n"),
+            ("event_name", "pull_request\n"),
+            ("head_sha", ("a" * 40) + "\n"),
+        ):
+            trailing_nl = copy.deepcopy(valid)
+            trailing_nl[field] = bad_val
+            with self.assertRaises(summary.SchemaValidationError):
+                summary.validate_packet(trailing_nl)
+
     def test_excerpt_pruning_enforces_80_lines_and_8kb_caps(self) -> None:
         # 150 lines -> capped at 80 lines with deterministic tail preservation
         raw_150 = "\n".join(f"line-{i:03d}: compiler diagnostic" for i in range(1, 151))
@@ -200,12 +211,34 @@ class DiagnosticSummaryTests(unittest.TestCase):
         self.assertNotIn("line-001: compiler diagnostic", pruned_lines["content"])
 
         # Single 20 KB multi-byte UTF-8 line -> capped at <= 8192 bytes without splitting codepoints
+        # and passes full build_packet + validate_packet + render_markdown (even when marker adds 1 line)
         raw_utf8 = "🔥" * 5000  # 20,000 UTF-8 bytes
-        pruned_bytes = summary.prune_excerpt(raw_utf8)
+        pkt_utf8 = _base_fail_packet(
+            raw_excerpts=[{"step": "ci/clippy", "status": "FAIL", "content": raw_utf8}]
+        )
+        pruned_bytes = pkt_utf8["excerpts"][0]
         self.assertTrue(pruned_bytes["truncated"])
         self.assertLessEqual(pruned_bytes["line_count"], summary.MAX_EXCERPT_LINES)
         self.assertLessEqual(pruned_bytes["byte_count"], summary.MAX_EXCERPT_BYTES)
         self.assertEqual(len(pruned_bytes["content"].encode("utf-8")), pruned_bytes["byte_count"])
+        self.assertIn("ci/clippy", summary.render_markdown(pkt_utf8))
+
+        # 81 short lines whose dropped prefix is shorter than truncation marker passes build_packet/validate_packet
+        pkt_short81 = _base_fail_packet(
+            raw_excerpts=[{"step": "ci/clippy", "status": "FAIL", "content": "\n".join(["x"] * 81)}]
+        )
+        self.assertTrue(pkt_short81["excerpts"][0]["truncated"])
+        self.assertEqual(pkt_short81["excerpts"][0]["line_count"], 80)
+        self.assertEqual(pkt_short81["excerpts"][0]["original_lines"], 81)
+        self.assertIn("ci/clippy", summary.render_markdown(pkt_short81))
+
+        # max_lines=1 with 2 short lines also passes build_packet/validate_packet
+        pkt_one_line = _base_fail_packet(
+            raw_excerpts=[{"step": "ci/clippy", "status": "FAIL", "content": "a\nb"}],
+            max_excerpt_lines=1,
+        )
+        self.assertTrue(pkt_one_line["excerpts"][0]["truncated"])
+        self.assertEqual(pkt_one_line["excerpts"][0]["line_count"], 1)
 
         # Multi-line > 8 KB (60 lines of 200 bytes = 12 KB) -> byte cap triggers even when lines <= 80
         raw_wide = "\n".join(f"err-{i:02d}: " + ("x" * 190) for i in range(60))
@@ -518,6 +551,13 @@ class DiagnosticSummaryTests(unittest.TestCase):
                 self.assertEqual(summary.main(["--input", str(in_redacted)]), 3)
             self.assertIn("redaction guard rejected", err_buf.getvalue())
             self.assertNotIn(leaked_tok, err_buf.getvalue())
+
+            in_bad_utf8 = tmp_path / "bad_utf8.json"
+            in_bad_utf8.write_bytes(b"\xff\xfeinvalid")
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                self.assertEqual(summary.main(["--input", str(in_bad_utf8)]), 2)
+            self.assertIn("judge: FAIL", err_buf.getvalue())
 
 
 if __name__ == "__main__":
