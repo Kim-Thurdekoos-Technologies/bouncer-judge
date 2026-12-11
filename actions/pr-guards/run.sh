@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs judge PR guards against the candidate checkout:
 # 1. Mixed planning/implementation PR check (on pull_request events).
-# 2. Base-vs-head deleted/ignored Rust test and doctest ledger check (#37).
+# 2. Base-vs-head deleted/ignored Rust test, doctest, and shell test ledger check (#37, #42).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -59,6 +59,8 @@ python3 "$here/check-test-ledger.py" \
   --head-doctests "$tmp/head-doctests.txt" \
   --base-ignored-doctests "$tmp/base-ignored-doctests.txt" \
   --head-ignored-doctests "$tmp/head-ignored-doctests.txt" \
+  --base-shell-tests-dir "$base_wt/scripts/tests" \
+  --head-shell-tests-dir "$PWD/scripts/tests" \
   --exceptions "$here/policy/test-exceptions.json" \
   --pr "$pr_number" \
   --base-sha "$effective_base"
