@@ -102,6 +102,35 @@ class MutantTriageResult:
         }
 
 
+@dataclass(frozen=True)
+class ConsensusDecision:
+    band: str
+    check_conclusion: str
+    chosen_option: str | None
+    canonical_choice: str | None
+    canonical_top_probability: float | None
+    canonical_probabilities: dict[str, float]
+    canonical_band: str
+    reversed_choice: str | None
+    reversed_top_probability: float | None
+    reversed_probabilities: dict[str, float]
+    reversed_band: str
+    delta_prob_l1: float | None
+    max_l1_shift: float
+    decision_flipped: bool
+    l1_shift_exceeded: bool
+    consensus_reason: str
+    error_code: str | None = None
+    diagnostic: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **asdict(self),
+            "canonical_probabilities": dict(self.canonical_probabilities),
+            "reversed_probabilities": dict(self.reversed_probabilities),
+        }
+
+
 def extract_choice_options(question: Mapping[str, Any]) -> list[tuple[str, str]]:
     """Extract ordered (option_key, label) pairs from a choice question object."""
     raw = question.get("options")
@@ -380,6 +409,150 @@ def classify_choice_answer(
     if mapped == "block":
         return raw_choice, top_prob, clean_probs, "block", "failure", None, ""
     return raw_choice, top_prob, clean_probs, "pass", "success", None, ""
+
+
+def compute_prob_l1(probs_a: Mapping[str, float], probs_b: Mapping[str, float]) -> float:
+    """Compute deterministic L1 distance sum_k |p_a(k) - p_b(k)| between two probability mappings."""
+    if not isinstance(probs_a, Mapping) or not isinstance(probs_b, Mapping):
+        raise ValueError("probs_a and probs_b must be mappings")
+    keys = set(probs_a.keys()) | set(probs_b.keys())
+    if any(not isinstance(k, str) or not k.strip() for k in keys):
+        raise ValueError("probability keys must be non-empty strings")
+    total = 0.0
+    for key in sorted(keys):
+        raw_a = probs_a.get(key, 0.0)
+        raw_b = probs_b.get(key, 0.0)
+        if isinstance(raw_a, bool) or not isinstance(raw_a, (int, float)):
+            raise ValueError(f"non-numeric probability in probs_a for {key!r}")
+        if isinstance(raw_b, bool) or not isinstance(raw_b, (int, float)):
+            raise ValueError(f"non-numeric probability in probs_b for {key!r}")
+        try:
+            fa = float(raw_a)
+            fb = float(raw_b)
+        except OverflowError as exc:
+            raise ValueError(f"probability overflows float for {key!r}") from exc
+        if not (math.isfinite(fa) and math.isfinite(fb) and 0.0 <= fa <= 1.0 and 0.0 <= fb <= 1.0):
+            raise ValueError(f"probability out of [0.0, 1.0] for {key!r}: {fa}, {fb}")
+        total += abs(fa - fb)
+    return 0.0 if total == 0.0 else total
+
+
+def perturbation_spec_hash(
+    canonical_order: Sequence[str],
+    perturbed_order: Sequence[str],
+    *,
+    op: str = "reverse_option_order",
+) -> str:
+    """Return a deterministic SHA-256 hex digest identifying an option-order perturbation."""
+    if isinstance(canonical_order, (str, bytes, bytearray)) or not isinstance(canonical_order, Sequence) or not canonical_order:
+        raise ValueError("canonical_order must be a non-empty sequence of strings")
+    if isinstance(perturbed_order, (str, bytes, bytearray)) or not isinstance(perturbed_order, Sequence) or not perturbed_order:
+        raise ValueError("perturbed_order must be a non-empty sequence of strings")
+    if not isinstance(op, str) or not op.strip():
+        raise ValueError("op must be a non-empty string")
+    if any(not isinstance(k, str) or not k.strip() for k in canonical_order):
+        raise ValueError("canonical_order items must be non-empty strings")
+    if any(not isinstance(k, str) or not k.strip() for k in perturbed_order):
+        raise ValueError("perturbed_order items must be non-empty strings")
+    payload = {
+        "op": op.strip(),
+        "canonical_order": list(canonical_order),
+        "perturbed_order": list(perturbed_order),
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def resolve_dual_order_consensus(
+    canonical_answer: Any,
+    reversed_answer: Any,
+    *,
+    allowed_options: Sequence[str],
+    verdict_map: Mapping[str, str],
+    thresholds: checks_mod.ConfidenceBands,
+    max_l1_shift: float | None = None,
+) -> ConsensusDecision:
+    """Resolve canonical and reversed choice answers with strict same-class and L1-shift consensus."""
+    if not isinstance(thresholds, checks_mod.ConfidenceBands):
+        raise checks_mod.ThresholdPolicyError("thresholds must be a ConfidenceBands instance")
+    fp = checks_mod._parse_bands({"block_max": thresholds.block_max, "pass_min": thresholds.pass_min}, "thresholds").pass_min
+    raw_l1 = thresholds.max_l1_shift if max_l1_shift is None else max_l1_shift
+    if raw_l1 is None:
+        raise checks_mod.ThresholdPolicyError("max_l1_shift must be configured for dual-order consensus")
+    eff_max_l1 = checks_mod._validate_max_l1_shift(raw_l1, "max_l1_shift")
+    if (
+        isinstance(allowed_options, (str, bytes, bytearray))
+        or not isinstance(allowed_options, Sequence)
+        or not allowed_options
+        or any(not isinstance(k, str) or not k.strip() for k in allowed_options)
+    ):
+        raise ValueError("allowed_options must be a non-empty sequence of non-empty strings")
+    if not isinstance(verdict_map, Mapping):
+        raise ValueError("verdict_map must be a mapping")
+
+    c_choice, c_top, c_probs, c_band, _, c_err, c_diag = classify_choice_answer(
+        canonical_answer, allowed_options=allowed_options, verdict_map=verdict_map, thresholds=thresholds,
+    )
+    r_choice, r_top, r_probs, r_band, _, r_err, r_diag = classify_choice_answer(
+        reversed_answer, allowed_options=allowed_options, verdict_map=verdict_map, thresholds=thresholds,
+    )
+
+    allowed_set = set(allowed_options)
+    delta_l1: float | None = (
+        compute_prob_l1(c_probs, r_probs)
+        if (set(c_probs.keys()) == allowed_set and set(r_probs.keys()) == allowed_set)
+        else None
+    )
+    l1_exceeded = (delta_l1 > eff_max_l1) if delta_l1 is not None else False
+    flipped = (c_choice != r_choice) or (c_band != r_band) if (c_choice is not None and r_choice is not None) else False
+
+    def _decision(
+        band: str, conclusion: str, chosen: str | None, reason: str,
+        error_code: str | None = None, diagnostic: str = "",
+    ) -> ConsensusDecision:
+        return ConsensusDecision(
+            band=band, check_conclusion=conclusion, chosen_option=chosen,
+            canonical_choice=c_choice, canonical_top_probability=c_top, canonical_probabilities=c_probs, canonical_band=c_band,
+            reversed_choice=r_choice, reversed_top_probability=r_top, reversed_probabilities=r_probs, reversed_band=r_band,
+            delta_prob_l1=delta_l1, max_l1_shift=eff_max_l1, decision_flipped=flipped, l1_shift_exceeded=l1_exceeded,
+            consensus_reason=reason, error_code=error_code, diagnostic=diagnostic,
+        )
+
+    if c_err is not None or r_err is not None:
+        if c_err is not None and r_err is not None:
+            err_code, diag = c_err, f"canonical: {c_diag}; reversed: {r_diag}"
+        elif c_err is not None:
+            err_code, diag = c_err, f"canonical: {c_diag}"
+        else:
+            err_code, diag = r_err, f"reversed: {r_diag}"
+        return _decision("unsure", "failure", None, "malformed_answer", err_code, diag)
+
+    assert c_choice is not None and r_choice is not None and c_top is not None and r_top is not None and delta_l1 is not None
+
+    if c_choice != r_choice:
+        return _decision(
+            "unsure", "failure", None, "order_disagreement",
+            diagnostic=f"order disagreement: canonical={c_choice!r} vs reversed={r_choice!r} (delta_prob_l1={delta_l1:.4f})",
+        )
+    mapped = verdict_map.get(c_choice)
+    if c_choice == "uncertain" or mapped == "unsure":
+        return _decision("unsure", "failure", c_choice, "agreed_uncertain")
+    if c_top < fp or r_top < fp:
+        return _decision(
+            "unsure", "failure", c_choice, "low_confidence",
+            diagnostic=f"below pass_min ({fp:.2f}): canonical={c_top:.4f}, reversed={r_top:.4f} (delta_prob_l1={delta_l1:.4f})",
+        )
+    if l1_exceeded:
+        return _decision(
+            "unsure", "failure", c_choice, "l1_shift_exceeded",
+            diagnostic=f"L1 probability shift {delta_l1:.4f} exceeds max_l1_shift {eff_max_l1:.4f}",
+        )
+    if mapped == "block":
+        return _decision("block", "failure", c_choice, "agreed_block")
+    if mapped == "pass":
+        return _decision("pass", "success", c_choice, "agreed_pass")
+    return _decision("unsure", "failure", None, "malformed_answer", "unrecognized_option", f"unmapped choice option: {c_choice!r}")
 
 
 def aggregate_mutant_verdicts(verdicts: Sequence[MutantVerdict]) -> tuple[str, str]:
