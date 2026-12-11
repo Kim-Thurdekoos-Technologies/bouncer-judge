@@ -371,4 +371,68 @@ d=$(init_shell_case shell-sec-subshell-runner)
 sed 's/^agy_decision allow "worktree edit allowed"$/( agy_decision allow "worktree edit allowed" )/' "$d/base-shell/guards.sh" > "$d/head-shell/guards.sh"
 run_shell_case "wrapping non-check runner in subshell fails" 1 "subshell or pipeline hides failure" "$d" "42" "aaaa"
 
-echo "test-ledger tests: PASS (37/37)"
+# 30. Round 2 security regressions: comment declare -F, implicit/empty-array for, while brace desync, export/00/arith resets, subshell fn body.
+d=$(init_shell_case shell-sec-comment-dyn)
+cat > "$d/head-shell/unit.sh" << 'EOF'
+#!/usr/bin/env bash
+# declare -F
+test_alpha() {
+  test -f Cargo.toml
+}
+EOF
+run_shell_case "commented declare -F cannot bypass uncalled test_*" 1 "not called" "$d" "42" "aaaa"
+
+d=$(init_shell_case shell-sec-for-argv)
+cat > "$d/head-shell/guards.sh" << 'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+. "$(dirname "$0")/lib.sh"
+. "$(dirname "$0")/guard-helpers.sh"
+check 0 "commit allowed on branch" scripts/guard.sh commit
+for x in "$@"; do check 1 "push blocked on main" scripts/guard.sh push; done
+agy_decision allow "worktree edit allowed"
+finish guards
+EOF
+run_shell_case "for x in argv zero-iter loop bypass fails" 1 "conditionally gated" "$d" "42" "aaaa"
+
+d=$(init_shell_case shell-sec-while-brace)
+cat > "$d/head-shell/guards.sh" << 'EOF'
+#!/usr/bin/env bash
+unused() {
+  while { false; }; do :; done
+  check 0 "commit allowed on branch" scripts/guard.sh commit
+  check 1 "push blocked on main" scripts/guard.sh push
+  agy_decision allow "worktree edit allowed"
+}
+finish guards
+EOF
+run_shell_case "while brace desync hiding tests in uncalled function fails" 1 "inside uncalled function" "$d" "42" "aaaa"
+
+d=$(init_shell_case shell-sec-export-reset)
+sed 's/^finish guards$/export failed=0\nfinish guards/' "$d/base-shell/guards.sh" > "$d/head-shell/guards.sh"
+run_shell_case "export failed=0 post-test reset fails" 1 "short-circuited test helper" "$d" "42" "aaaa"
+
+d=$(init_shell_case shell-sec-zero00-helper)
+cat > "$d/head-shell/lib.sh" << 'EOF'
+check() { if [ "$1" = 0 ]; then echo ok; else failed=00; fi; }
+finish() { exit "$failed"; }
+EOF
+run_shell_case "failed=00 helper neutralization fails" 1 "short-circuited test helper" "$d" "42" "aaaa"
+
+d=$(init_shell_case shell-sec-subshell-fn)
+cat > "$d/head-shell/guards.sh" << 'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+. "$(dirname "$0")/lib.sh"
+. "$(dirname "$0")/guard-helpers.sh"
+run_sub() (
+  check 0 "commit allowed on branch" scripts/guard.sh commit
+  check 1 "push blocked on main" scripts/guard.sh push
+  agy_decision allow "worktree edit allowed"
+)
+run_sub
+finish guards
+EOF
+run_shell_case "subshell-bodied function hiding check failure fails" 1 "subshell or pipeline hides failure" "$d" "42" "aaaa"
+
+echo "test-ledger tests: PASS (43/43)"

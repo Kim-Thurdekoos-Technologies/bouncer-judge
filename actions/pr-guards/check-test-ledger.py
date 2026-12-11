@@ -17,13 +17,16 @@ HELPER_FILE_RE = re.compile(r"^(?:lib|common|helpers?|.*[-_](?:lib|helpers?))\.s
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 TEST_FUNC_RE = re.compile(r"^test_[A-Za-z0-9_]+$")
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
-FAIL_ASSIGN_NONZERO_RE = re.compile(r"^(?:fail|failed|failures|errors)=(?!0$).*")
-FAIL_ASSIGN_ZERO_RE = re.compile(r"^(?:fail|failed|failures|errors)=0$")
-FAIL_ARITH_RE = re.compile(r"^\(\(.*\b(?:fail|failed|failures|errors)\b.*(?:\+\+|\+=|=).*\)\)$")
+FAIL_ASSIGN_NONZERO_RE = re.compile(r"^(?:fail|failed|failures|errors)=(?!0+$).+")
+FAIL_ASSIGN_ZERO_RE = re.compile(r"^(?:fail|failed|failures|errors)=0+$")
+FAIL_ARITH_ZERO_RE = re.compile(r"^\(\(\s*(?:fail|failed|failures|errors)\s*=\s*0+\s*\)\)$")
+FAIL_ARITH_NONZERO_RE = re.compile(
+    r"^\(\(.*(?:\b(?:fail|failed|failures|errors)\b\s*(?:\+\+|\+=|=(?!\s*0+\s*\)\)))|(?:\+\+\s*(?:fail|failed|failures|errors)\b)).*\)\)$"
+)
 FD_REDIR_RE = re.compile(r"^[0-9]*(&?>|>>|<&|>&|<>|<|<<<|<<-?)$")
-DYNAMIC_RUNNER_RE = re.compile(r"\b(?:declare\s+-F|typeset\s+-f|compgen\s+-A\s+function|shunit2)\b")
+DYNAMIC_RUNNER_CMD_RE = re.compile(r"\b(?:declare\s+-F|typeset\s+-f|compgen\s+-A\s+function)\b")
 LOCAL_DESC_RE = re.compile(r"^(?:what|desc|description|name|label|title)=\$(1|2)$")
-PREFIX_KW = frozenset({"if", "then", "elif", "else", "do", "!"})
+PREFIX_KW = frozenset({"if", "then", "elif", "else", "do", "while", "until", "time", "coproc", "!"})
 SKIP_CMDS = frozenset({"skip", "skip_test", "xfail"})
 TRIVIAL_ZERO_CMDS = frozenset({"true", ":", "echo", "printf", "return", "exit"})
 NOOP_BODY_CMDS = frozenset({"true", ":", "echo", "printf", "local", "declare", "typeset"})
@@ -458,18 +461,19 @@ def _strip_cmd_wrappers(words: list[str]) -> list[str]:
 
 
 def _for_item_guaranteed_nonempty(raw: str) -> bool:
-    """True when a bash `for` item is quoted or a literal word without unquoted expansion/globbing."""
-    if raw.startswith(("'", '"', "$'")):
+    """True when a bash `for` item is guaranteed to produce at least one loop word."""
+    if raw.startswith(("'", "$'")):
         return True
+    if raw.startswith('"'):
+        return "$@" not in raw and "${@}" not in raw and "[@]" not in raw
     return not any(ch in raw for ch in "$`*?[")
 
 
 def parse_shell_file(
     text: str,
-) -> tuple[list[ShellCmd], dict[str, list[tuple[list[ShellCmd], str | None]]], list[str], list[str], bool]:
+) -> tuple[list[ShellCmd], dict[str, list[tuple[list[ShellCmd], str | None]]], list[str], list[str]]:
     """Statically parse shell commands, versioned functions, and reachability without executing code."""
     tokens, comments, noop_heredocs = tokenize_shell(text)
-    has_dyn = bool(DYNAMIC_RUNNER_RE.search(text))
 
     units: list[tuple[str, object]] = []
     cur_raw: list[tuple[str, str]] = []
@@ -611,7 +615,8 @@ def parse_shell_file(
         core = _strip_cmd_wrappers(words)
         core_head = unquote_word(core[0]) if core else ""
         fn_ver = len(func_versions[core_head]) - 1 if core_head in func_versions else None
-        cmd = ShellCmd(words, prefix_op, suffix_op, dead, cond, subshell_depth > 0, fn_ver)
+        in_sub = subshell_depth > 0 or (func_frame is not None and bool(func_frame["in_subshell"]))
+        cmd = ShellCmd(words, prefix_op, suffix_op, dead, cond, in_sub, fn_ver)
         (func_frame["cmds"] if func_frame is not None else top_cmds).append(cmd)  # type: ignore[union-attr]
         chain_truth = _combine_truth(chain_truth, prefix_op, _eval_single_test(words))
 
@@ -668,7 +673,8 @@ def parse_shell_file(
                         items = [w for w in words[in_idx + 1 :] if w != "do"]
                         lp["dead"] = len(items) == 0
                         lp["cond"] = bool(items) and not any(_for_item_guaranteed_nonempty(w) for w in items)
-                    elif len(words) >= 2 and words[1].startswith("(("):
+                    else:
+                        # Implicit `for var; do` (iterates over "$@") or C-style `for ((...))`
                         lp["cond"] = True
                     loop_stack.append(lp)
                     if "do" in words:
@@ -716,6 +722,7 @@ def parse_shell_file(
             if func_frame is None:
                 func_frame = {
                     "name": fn_name, "close": "}" if open_tok == "{" else ")",
+                    "in_subshell": open_tok == "(",
                     "depth": 1, "dead": dead_reason_now(), "term": False, "cond_exit": False, "cmds": [],
                 }
             else:
@@ -742,7 +749,7 @@ def parse_shell_file(
             op, words, next_op = payload  # type: ignore[misc]
             handle_cmd(op, words, next_op)
 
-    return top_cmds, func_versions, comments, noop_heredocs, has_dyn
+    return top_cmds, func_versions, comments, noop_heredocs
 
 
 def _is_trivial_check_cmd(want_code: str, cmd_words: list[str]) -> bool:
@@ -766,14 +773,23 @@ def _is_trivial_check_cmd(want_code: str, cmd_words: list[str]) -> bool:
     return False
 
 
-def _leading_assignments(words: list[str]) -> list[str]:
+def _assignments_in_cmd(words: list[str]) -> list[str]:
     assigns: list[str] = []
-    for w in words:
-        u = unquote_word(w)
+    idx = 0
+    while idx < len(words):
+        u = unquote_word(words[idx])
         if ENV_ASSIGN_RE.match(u):
             assigns.append(u)
+            idx += 1
         else:
             break
+    if idx < len(words) and unquote_word(words[idx]) in ("export", "declare", "local", "typeset"):
+        for w in words[idx + 1 :]:
+            u = unquote_word(w)
+            if u.startswith("-"):
+                continue
+            if ENV_ASSIGN_RE.match(u):
+                assigns.append(u)
     return assigns
 
 
@@ -788,19 +804,19 @@ def _discover_runners(
             has_fail = has_msg = False
             desc_idx: int | None = None
             for cmd in cmds:
-                assigns = _leading_assignments(cmd.words)
+                assigns = _assignments_in_cmd(cmd.words)
                 if any(FAIL_ASSIGN_NONZERO_RE.match(a) for a in assigns):
                     has_fail = True
                 core = _strip_cmd_wrappers(cmd.words)
                 u = [unquote_word(w) for w in core]
                 if not u:
                     continue
-                if FAIL_ARITH_RE.match(u[0]) or (u[0] in ("exit", "return") and len(u) >= 2 and u[1] != "0"):
+                if FAIL_ARITH_NONZERO_RE.match(u[0]) or (u[0] in ("exit", "return") and len(u) >= 2 and u[1] != "0"):
                     has_fail = True
                 if "FAIL" in " ".join(u):
                     has_msg = True
-                if u[0] in ("local", "declare") or assigns:
-                    for tok in assigns + u:
+                if assigns:
+                    for tok in assigns:
                         m = LOCAL_DESC_RE.match(tok)
                         if m:
                             desc_idx = int(m.group(1))
@@ -816,22 +832,21 @@ def _is_helper_neutralized(fn_name: str, cmds: list[ShellCmd]) -> bool:
         return True
     has_fail_path = False
     for cmd in live:
-        assigns = _leading_assignments(cmd.words)
+        assigns = _assignments_in_cmd(cmd.words)
         core = _strip_cmd_wrappers(cmd.words)
         head = unquote_word(core[0]) if core else ""
-        # Any unconditional zero-reset of failure counter in finish() or runner neutralizes failures.
         if not cmd.conditional and not cmd.in_subshell:
-            if any(FAIL_ASSIGN_ZERO_RE.match(a) for a in assigns):
+            if any(FAIL_ASSIGN_ZERO_RE.match(a) for a in assigns) or FAIL_ARITH_ZERO_RE.match(head):
                 return True
             if head in ("return", "exit") and (len(core) == 1 or unquote_word(core[1]) == "0"):
                 return True
             if head in SKIP_CMDS or (head == "exec" and len(core) >= 2):
                 return True
-        if any(FAIL_ASSIGN_NONZERO_RE.match(a) for a in assigns) or FAIL_ARITH_RE.match(head):
+        if any(FAIL_ASSIGN_NONZERO_RE.match(a) for a in assigns) or FAIL_ARITH_NONZERO_RE.match(head):
             has_fail_path = True
         elif head in ("exit", "return") and len(core) >= 2 and unquote_word(core[1]) != "0":
             has_fail_path = True
-        elif fn_name == "finish" and head in ("[", "test", "[["):
+        elif fn_name == "finish" and (head in ("[", "test", "[[") or head.startswith("((")):
             has_fail_path = True
         elif head in BUILTIN_RUNNERS and head != fn_name:
             has_fail_path = True
@@ -851,13 +866,15 @@ def _is_suspicious_trap(cmd: ShellCmd) -> bool:
     sigs = {unquote_word(s).upper() for s in core[2:]}
     if not (sigs & {"EXIT", "0", "ERR", "RETURN"}):
         return False
-    t_top, _, _, _, _ = parse_shell_file(action)
+    t_top, _, _, _ = parse_shell_file(action)
     for tc in t_top:
-        if any(FAIL_ASSIGN_ZERO_RE.match(a) for a in _leading_assignments(tc.words)):
+        if any(FAIL_ASSIGN_ZERO_RE.match(a) for a in _assignments_in_cmd(tc.words)):
             return True
         t_core = _strip_cmd_wrappers(tc.words)
-        if t_core and unquote_word(t_core[0]) in ("exit", "return", "exec"):
-            return True
+        if t_core:
+            t_head = unquote_word(t_core[0])
+            if t_head in ("exit", "return", "exec") or FAIL_ARITH_ZERO_RE.match(t_head):
+                return True
     return False
 
 
@@ -899,11 +916,37 @@ def _is_failure_suppressed(cmd: ShellCmd) -> bool:
     )
 
 
+def _has_live_dynamic_runner(top_cmds: list[ShellCmd]) -> bool:
+    """Detect active top-level dynamic test_* dispatchers (ignoring comments and dead branches)."""
+    for cmd in top_cmds:
+        if cmd.dead_reason is not None or not cmd.words:
+            continue
+        core = _strip_cmd_wrappers(cmd.words)
+        if not core:
+            continue
+        head = unquote_word(core[0])
+        if head in ("echo", "printf", ":", "true"):
+            continue
+        unq = [unquote_word(w) for w in core]
+        if head in (".", "source") and len(unq) >= 2 and os.path.basename(unq[1]).startswith("shunit2"):
+            return True
+        if head == "declare" and "-F" in unq[1:]:
+            return True
+        if head == "typeset" and "-f" in unq[1:]:
+            return True
+        if head == "compgen" and "-A" in unq[1:] and "function" in unq[1:]:
+            return True
+        if any(DYNAMIC_RUNNER_CMD_RE.search(w) for w in core if "$(" in w or "`" in w):
+            return True
+    return False
+
+
 def analyze_shell_file(
-    parsed: tuple[list[ShellCmd], dict[str, list[tuple[list[ShellCmd], str | None]]], list[str], list[str], bool],
+    parsed: tuple[list[ShellCmd], dict[str, list[tuple[list[ShellCmd], str | None]]], list[str], list[str]],
     runners: dict[str, tuple[int, int, bool]],
 ) -> ShellCaseSummary:
-    top_cmds, func_versions, comments, noop_heredocs, has_dyn = parsed
+    top_cmds, func_versions, comments, noop_heredocs = parsed
+    has_dyn = _has_live_dynamic_runner(top_cmds)
     summary = ShellCaseSummary()
 
     # Check neutralized runner helpers, finish(), aliases, traps, and post-test `failed=0` resets.
@@ -921,7 +964,10 @@ def analyze_shell_file(
         head = unquote_word(core[0]) if core else ""
         if head in runners:
             seen_top_runner = True
-        if seen_top_runner and any(FAIL_ASSIGN_ZERO_RE.match(a) for a in _leading_assignments(cmd.words)):
+        if seen_top_runner and (
+            any(FAIL_ASSIGN_ZERO_RE.match(a) for a in _assignments_in_cmd(cmd.words))
+            or FAIL_ARITH_ZERO_RE.match(head)
+        ):
             summary.neutralized_helpers.add("failed_reset")
         if head == "alias":
             for arg in core[1:]:
@@ -1005,11 +1051,13 @@ def analyze_shell_file(
             continue
         for ver, (fn_cmds, fn_dead) in enumerate(versions):
             key = (fn_name, ver)
-            is_cond = not has_dyn and key not in called_uncond
             if TEST_FUNC_RE.match(fn_name):
+                is_cond = not has_dyn and key not in called_uncond
                 skip_reason = fn_dead or _test_func_skip_reason(fn_cmds)
-                if skip_reason is None and not has_dyn and key not in called_active:
-                    skip_reason = "failure suppressed" if key in called_suppressed else "not called"
+                if skip_reason is None and key in called_suppressed and key not in called_active:
+                    skip_reason = "failure suppressed"
+                elif skip_reason is None and not has_dyn and key not in called_active:
+                    skip_reason = "not called"
                 if skip_reason is not None:
                     summary.skipped[fn_name] += 1
                     summary.skip_reasons.setdefault(fn_name, skip_reason)
@@ -1019,9 +1067,10 @@ def analyze_shell_file(
                     summary.active_uncond[fn_name] += 1
                 record_calls(fn_cmds, skip_reason, is_cond)
             else:
+                is_cond = key not in called_uncond
                 if fn_dead is not None:
                     uncalled: str | None = fn_dead
-                elif not has_dyn and key not in called_active:
+                elif key not in called_active:
                     uncalled = (
                         f"failure suppressed calling '{fn_name}'"
                         if key in called_suppressed
@@ -1034,7 +1083,7 @@ def analyze_shell_file(
     for snippet in [c.lstrip("#").strip() for c in comments] + noop_heredocs:
         if not snippet:
             continue
-        s_top, s_funcs, _, _, _ = parse_shell_file(snippet)
+        s_top, s_funcs, _, _ = parse_shell_file(snippet)
         for fn_name in s_funcs:
             if TEST_FUNC_RE.match(fn_name):
                 summary.commented_out[fn_name] += 1
