@@ -1,0 +1,780 @@
+#!/usr/bin/env python3
+"""Offline tests for scripts/watch-agents.py deterministic gates and TUI rendering."""
+from __future__ import annotations
+
+import datetime
+import importlib.util
+import json
+import os
+import pathlib
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+WATCH_PY = REPO_ROOT / "scripts" / "watch-agents.py"
+
+
+def load_watch_module():
+    mod_name = "bouncer_judge_watch_agents"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    spec = importlib.util.spec_from_file_location(mod_name, str(WATCH_PY))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    # Python 3.14 + `from __future__ import annotations` + `@dataclass` requires
+    # registering the module in sys.modules before exec_module.
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+watch = load_watch_module()
+
+
+def clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    if extra:
+        env.update(extra)
+    return env
+
+
+def git(cwd: pathlib.Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        capture_output=True,
+        text=True,
+        env=clean_git_env(),
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def init_repo(path: pathlib.Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    git(path, "init", "-q", "-b", "main")
+    git(path, "config", "user.name", "Test User")
+    git(path, "config", "user.email", "test@example.com")
+    git(path, "config", "commit.gpgsign", "false")
+    git(path, "config", "core.hooksPath", "/dev/null")
+    (path / ".gitignore").write_text(".claude/worktrees/\n.judge-dev/\n", encoding="utf-8")
+    (path / "README.md").write_text("seed\n", encoding="utf-8")
+    git(path, "add", "-A")
+    git(path, "commit", "-q", "-m", "initial")
+
+
+def write_json(path: pathlib.Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def iso_utc(ts: float) -> str:
+    return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def make_pr(
+    number: int = 42,
+    *,
+    branch: str = "s30-replay-guard",
+    title: str = "Add replay guard (#30)",
+    head_oid: str = "",
+    is_draft: bool = False,
+    mergeable: str = "MERGEABLE",
+    rollup: list | None = None,
+    is_bot: bool = False,
+    state: str | None = None,
+) -> dict:
+    if rollup is None:
+        rollup = [
+            {
+                "__typename": "CheckRun",
+                "name": "self-check",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+            }
+        ]
+    pr = {
+        "number": number,
+        "title": title,
+        "headRefName": branch,
+        "headRefOid": head_oid,
+        "baseRefName": "main",
+        "isDraft": is_draft,
+        "mergeable": mergeable,
+        "author": {"login": "bot" if is_bot else "athurdekoos-bot", "is_bot": is_bot},
+        "statusCheckRollup": rollup,
+        "url": f"https://github.com/org/bouncer-judge/pull/{number}",
+    }
+    if state is not None:
+        pr["state"] = state
+    return pr
+
+
+class WatchAgentsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="watch-agents-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = self.tmp / "repo"
+        init_repo(self.repo)
+        self.base_sha = git(self.repo, "rev-parse", "HEAD")
+
+    def _add_worktree(self, name: str, branch: str | None = None) -> pathlib.Path:
+        branch = branch or name
+        wt = self.repo / ".claude" / "worktrees" / name
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        git(self.repo, "worktree", "add", "-q", "-b", branch, str(wt), "main")
+        return wt
+
+    def _commit_file(self, wt: pathlib.Path, rel: str, content: str, msg: str) -> tuple[str, str]:
+        p = wt / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        git(wt, "add", rel)
+        git(wt, "commit", "-q", "-m", msg)
+        return git(wt, "rev-parse", "HEAD"), git(wt, "rev-parse", "HEAD^{tree}")
+
+    def _check_marker(
+        self,
+        *,
+        tree: str,
+        head: str,
+        status: str,
+        dirty: bool = False,
+        run_tests: bool = True,
+        exit_code: int | None = 0,
+        pid: int | bool = 12345,
+        hostname: str | None = None,
+        ts: float | None = None,
+    ) -> dict:
+        return {
+            "schema": "bouncer-judge.check.v1",
+            "tree": tree,
+            "head": head,
+            "dirty": dirty,
+            "run_tests": run_tests,
+            "status": status,
+            "exit_code": exit_code,
+            "pid": pid,
+            "hostname": socket.gethostname() if hostname is None else hostname,
+            "timestamp": iso_utc(time.time() if ts is None else ts),
+        }
+
+    def _get_dead_pid(self) -> int:
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait(timeout=5)
+        return proc.pid
+
+    def test_full_lifecycle_transitions(self) -> None:
+        wt = self._add_worktree("s30-replay-guard")
+        now_ts = time.time()
+
+        # 1. Idle (no tmux, no edits, no commits)
+        row = watch.inspect_worktree(wt, {}, set(), "ok", now_ts, self.base_sha)
+        assert row is not None
+        self.assertEqual((row.code, row.check, row.review, row.passed, row.pr), ("[ ]", "[ ]", "[ ]", "[ ]", "[ ]"))
+        self.assertEqual(row.issue, "#30")
+        self.assertEqual(row.now, "Idle (no tmux)")
+        self.assertEqual(row.cycles, 0)
+
+        # 2. Exploring (tmux session live)
+        row = watch.inspect_worktree(wt, {}, {"judge-s30-replay-guard"}, "ok", now_ts, self.base_sha)
+        assert row is not None
+        self.assertEqual(row.code, "[*]")
+        self.assertEqual(row.now, "Exploring / starting")
+
+        # 3. Coding (dirty file)
+        (wt / "feature.txt").write_text("draft\n", encoding="utf-8")
+        row = watch.inspect_worktree(wt, {}, {"judge-s30-replay-guard"}, "ok", now_ts, self.base_sha)
+        assert row is not None
+        self.assertEqual(row.code, "[*]")
+        self.assertEqual(row.dirty, 1)
+        self.assertEqual(row.now, "Coding (1 file)")
+
+        # 4. Running check: live local PID -> [*]
+        latest_path = wt / ".judge-dev" / "check-latest.json"
+        write_json(
+            latest_path,
+            self._check_marker(
+                tree=git(wt, "rev-parse", "HEAD^{tree}"),
+                head=git(wt, "rev-parse", "HEAD"),
+                status="RUNNING",
+                dirty=True,
+                exit_code=None,
+                pid=os.getpid(),
+                ts=now_ts,
+            ),
+        )
+        row = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
+        assert row is not None
+        self.assertEqual(row.check, "[*]")
+        self.assertEqual(row.now, "Running just check")
+
+        # 4b. Running check: dead local PID -> ignored ([ ])
+        dead_pid = self._get_dead_pid()
+        write_json(
+            latest_path,
+            self._check_marker(
+                tree=git(wt, "rev-parse", "HEAD^{tree}"),
+                head=git(wt, "rev-parse", "HEAD"),
+                status="RUNNING",
+                dirty=True,
+                exit_code=None,
+                pid=dead_pid,
+                ts=now_ts,
+            ),
+        )
+        row = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
+        assert row is not None
+        self.assertEqual(row.check, "[ ]")
+
+        # 4c. Running check: boolean pid=True must not spoof PID 1
+        self.assertIsNone(watch.is_pid_alive_local(True, socket.gethostname()))
+
+        # 4d. Running check: cross-container hostname fresh (<15m) -> [*]
+        write_json(
+            latest_path,
+            self._check_marker(
+                tree=git(wt, "rev-parse", "HEAD^{tree}"),
+                head=git(wt, "rev-parse", "HEAD"),
+                status="RUNNING",
+                dirty=True,
+                exit_code=None,
+                pid=424242,
+                hostname="other-sandbox-container",
+                ts=now_ts - 120,
+            ),
+        )
+        row = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
+        assert row is not None
+        self.assertEqual(row.check, "[*]")
+
+        # 4e. Running check: cross-container hostname stale (>15m) -> [ ]
+        write_json(
+            latest_path,
+            self._check_marker(
+                tree=git(wt, "rev-parse", "HEAD^{tree}"),
+                head=git(wt, "rev-parse", "HEAD"),
+                status="RUNNING",
+                dirty=True,
+                exit_code=None,
+                pid=424242,
+                hostname="other-sandbox-container",
+                ts=now_ts - (watch.RUNNING_STALE_SECONDS + 30),
+            ),
+        )
+        row = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
+        assert row is not None
+        self.assertEqual(row.check, "[ ]")
+
+        # 5. Check FAIL (dirty)
+        write_json(
+            latest_path,
+            self._check_marker(
+                tree=git(wt, "rev-parse", "HEAD^{tree}"),
+                head=git(wt, "rev-parse", "HEAD"),
+                status="FAIL",
+                dirty=True,
+                exit_code=1,
+                ts=now_ts,
+            ),
+        )
+        row = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
+        assert row is not None
+        self.assertEqual(row.check, "[!]")
+        self.assertEqual(row.now, "just check FAILED")
+
+        # 6. Clean commit + check PASS
+        head1, tree1 = self._commit_file(wt, "feature.txt", "v1\n", "commit v1")
+        r1_dir = wt / ".judge-dev" / "review" / tree1
+        write_json(
+            latest_path,
+            self._check_marker(tree=tree1, head=head1, status="PASS", dirty=False, exit_code=0, ts=now_ts),
+        )
+        write_json(
+            r1_dir / "check.json",
+            self._check_marker(tree=tree1, head=head1, status="PASS", dirty=False, exit_code=0, ts=now_ts),
+        )
+        row = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
+        assert row is not None
+        self.assertEqual((row.code, row.check, row.review, row.passed), ("[x]", "[x]", "[ ]", "[ ]"))
+        self.assertEqual(row.now, "Checked, awaiting review")
+        self.assertEqual(row.cycles, 0)
+
+        # 7. R1 review active (review.json)
+        write_json(
+            r1_dir / "review.json",
+            {
+                "schema": "bouncer-judge.review.v1",
+                "tree": tree1,
+                "round": 1,
+                "state": "REVIEWING",
+                "started_at": iso_utc(now_ts),
+            },
+        )
+        row = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
+        assert row is not None
+        self.assertEqual((row.code, row.check, row.review, row.passed), ("[x]", "[x]", "[*]", "[ ]"))
+        self.assertEqual(row.cycles, 1)
+        self.assertEqual(row.now, "Reviewing (R1)")
+
+        # 8. R1 MERGE AFTER FIXES
+        write_json(
+            r1_dir / "verdict.json",
+            {
+                "schema": "bouncer-judge.verdict.v1",
+                "tree": tree1,
+                "round": 1,
+                "verdict": "MERGE AFTER FIXES",
+                "updated_at": iso_utc(now_ts),
+            },
+        )
+        row = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
+        assert row is not None
+        self.assertEqual((row.code, row.check, row.review, row.passed), ("[!]", "[x]", "[!]", "[!]"))
+        self.assertEqual(row.verdict, "MERGE AFTER FIXES")
+        self.assertEqual(row.cycles, 1)
+        self.assertEqual(row.now, "MERGE AFTER FIXES")
+
+        # 9. Fixing dirty on same tree -> CODE == [!]
+        (wt / "feature.txt").write_text("v2-wip\n", encoding="utf-8")
+        row = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
+        assert row is not None
+        self.assertEqual((row.code, row.check, row.review, row.passed), ("[!]", "[ ]", "[ ]", "[ ]"))
+        self.assertEqual(row.now, "Fixing R1 (1 chg)")
+
+        # 10. Fixing committed on new tree -> CODE == [!] until new tree checked
+        head2, tree2 = self._commit_file(wt, "feature.txt", "v2\n", "fix r1 findings")
+        row = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
+        assert row is not None
+        self.assertEqual((row.code, row.check, row.review, row.passed), ("[!]", "[ ]", "[ ]", "[ ]"))
+        self.assertEqual(row.now, "Fixing R1 (unck)")
+
+        # 11. R2 check PASS on new tree
+        r2_dir = wt / ".judge-dev" / "review" / tree2
+        write_json(
+            latest_path,
+            self._check_marker(tree=tree2, head=head2, status="PASS", dirty=False, exit_code=0, ts=now_ts),
+        )
+        write_json(
+            r2_dir / "check.json",
+            self._check_marker(tree=tree2, head=head2, status="PASS", dirty=False, exit_code=0, ts=now_ts),
+        )
+        row = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
+        assert row is not None
+        self.assertEqual((row.code, row.check, row.review, row.passed), ("[x]", "[x]", "[ ]", "[ ]"))
+        self.assertEqual(row.cycles, 1)
+
+        # 12. R2 MERGE -> Ready to open PR
+        write_json(
+            r2_dir / "verdict.json",
+            {
+                "schema": "bouncer-judge.verdict.v1",
+                "tree": tree2,
+                "round": 2,
+                "verdict": "MERGE",
+                "updated_at": iso_utc(now_ts),
+            },
+        )
+        row = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
+        assert row is not None
+        self.assertEqual(
+            (row.code, row.check, row.review, row.passed, row.pr),
+            ("[x]", "[x]", "[x]", "[x]", "[ ]"),
+        )
+        self.assertEqual(row.cycles, 2)
+        self.assertEqual(row.now, "Ready to open PR")
+        self.assertEqual(row.merge_green, "NO")
+
+        # 13. PR open synced -> PR == [x], MERGE == YES
+        pr = make_pr(number=99, branch="s30-replay-guard", head_oid=head2)
+        row = watch.inspect_worktree(wt, {"s30-replay-guard": pr}, None, "ok", now_ts, self.base_sha)
+        assert row is not None
+        self.assertEqual(row.pr, "[x]")
+        self.assertEqual(row.merge_green, "YES")
+        self.assertEqual(row.now, "PR #99 (CI 1/1)")
+
+        # 14a. PR open with local dirty -> PR == [!], MERGE == NO
+        (wt / "feature.txt").write_text("v3-dirty\n", encoding="utf-8")
+        row = watch.inspect_worktree(wt, {"s30-replay-guard": pr}, None, "ok", now_ts, self.base_sha)
+        assert row is not None
+        self.assertEqual(row.pr, "[!]")
+        self.assertEqual(row.merge_green, "NO")
+        self.assertEqual(row.now, "PR #99 (unpushed)")
+
+        # 14b. PR open with local unpushed commit -> PR == [!], MERGE == NO
+        self._commit_file(wt, "feature.txt", "v3\n", "unpushed commit")
+        row = watch.inspect_worktree(wt, {"s30-replay-guard": pr}, None, "ok", now_ts, self.base_sha)
+        assert row is not None
+        self.assertEqual(row.pr, "[!]")
+        self.assertEqual(row.merge_green, "NO")
+        self.assertEqual(row.now, "PR #99 (unpushed)")
+
+    def test_cycle_counter_and_cap_warning(self) -> None:
+        self.assertEqual(watch.style_cycles(None, False), "  -  ")
+        self.assertEqual(watch.style_cycles(0, False).strip(), "0/2")
+        self.assertEqual(watch.style_cycles(1, False).strip(), "1/2")
+        self.assertEqual(watch.style_cycles(2, False).strip(), "2/2")
+        self.assertEqual(watch.style_cycles(3, False).strip(), "3/2!")
+        self.assertEqual(len(watch.style_cycles(3, False)), 5)
+        self.assertEqual(len(watch.style_cycles(105, False)), 5)
+
+        wt = self._add_worktree("s35-diag-packet")
+        now_ts = time.time()
+        for idx in range(1, 4):
+            _, t = self._commit_file(wt, "f.txt", f"v{idx}\n", f"c{idx}")
+            write_json(
+                wt / ".judge-dev" / "review" / t / "verdict.json",
+                {
+                    "schema": "bouncer-judge.verdict.v1",
+                    "tree": t,
+                    "round": idx,
+                    "verdict": "MERGE AFTER FIXES" if idx < 3 else "MERGE",
+                    "updated_at": iso_utc(now_ts),
+                },
+            )
+        row = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
+        assert row is not None
+        self.assertEqual(row.cycles, 3)
+
+    def test_legacy_fallbacks_and_negative_verdict_prose(self) -> None:
+        wt = self._add_worktree("s51-workflow-lock")
+        now_ts = time.time()
+        _, tree = self._commit_file(wt, "a.txt", "a\n", "a")
+        tdir = wt / ".judge-dev" / "review" / tree
+        tdir.mkdir(parents=True)
+
+        # Legacy check.out / check.log / check.txt ending in "check: PASS"
+        for fname in ("check.out", "check.log", "check.txt"):
+            for old in ("check.out", "check.log", "check.txt"):
+                (tdir / old).unlink(missing_ok=True)
+            (tdir / fname).write_text("==> bash -n\ncheck: PASS\n\n", encoding="utf-8")
+            row = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
+            assert row is not None
+            self.assertEqual(row.check, "[x]", fname)
+
+        # Legacy diff.patch triggers active review when checked
+        (tdir / "diff.patch").write_text("diff --git a/a.txt b/a.txt\n", encoding="utf-8")
+        row = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
+        assert row is not None
+        self.assertEqual(row.review, "[*]")
+
+        # Legacy verdict.md header cases
+        for text, expected in (
+            ("# Merge Review Verdict: MERGE\n\nAll clear.\n", "MERGE"),
+            ("- **Verdict:** MERGE AFTER FIXES\n\nOnce fixed, ready to MERGE.\n", "MERGE AFTER FIXES"),
+            ("Verdict: DO NOT MERGE\n\nWould MERGE after fixing blocker.\n", "DO NOT MERGE"),
+            ("**Verdict:** SPLIT\n\nToo large to MERGE as one PR.\n", "SPLIT"),
+        ):
+            (tdir / "verdict.md").write_text(text, encoding="utf-8")
+            v, rnd = watch.parse_verdict_from_dir(tdir, tree)
+            self.assertEqual(v, expected, text)
+            self.assertIsNone(rnd)
+
+        # Negative test: body prose mentioning MERGE without header must NOT parse as MERGE
+        (tdir / "verdict.md").write_text(
+            "# Notes\n\nLooks great, ready to MERGE soon.\n", encoding="utf-8"
+        )
+        v, _ = watch.parse_verdict_from_dir(tdir, tree)
+        self.assertIsNone(v)
+
+        # Negative test: STALE check.json must NOT fall back to legacy check.out PASS
+        write_json(
+            tdir / "check.json",
+            self._check_marker(tree=tree, head=git(wt, "rev-parse", "HEAD"), status="STALE", dirty=True),
+        )
+        row = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
+        assert row is not None
+        self.assertEqual(row.check, "[ ]")
+
+        # Negative test: invalid verdict.json must NOT fall back to legacy verdict.md MERGE
+        (tdir / "verdict.md").write_text("# Merge Review Verdict: MERGE\n", encoding="utf-8")
+        write_json(
+            tdir / "verdict.json",
+            {
+                "schema": "bouncer-judge.verdict.v1",
+                "tree": "0" * 40,
+                "round": 1,
+                "verdict": "MERGE",
+            },
+        )
+        v, _ = watch.parse_verdict_from_dir(tdir, tree)
+        self.assertIsNone(v)
+
+        # Negative test: boolean exit_code=False must NOT pass as 0, and boolean round=True ignored
+        write_json(
+            tdir / "check.json",
+            {
+                **self._check_marker(tree=tree, head=git(wt, "rev-parse", "HEAD"), status="PASS", dirty=False),
+                "exit_code": False,
+            },
+        )
+        write_json(
+            tdir / "verdict.json",
+            {
+                "schema": "bouncer-judge.verdict.v1",
+                "tree": tree,
+                "round": True,
+                "verdict": "MERGE",
+            },
+        )
+        row_bool = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
+        assert row_bool is not None
+        self.assertEqual(row_bool.check, "[ ]")
+        v_bool, rnd_bool = watch.parse_verdict_from_dir(tdir, tree)
+        self.assertEqual(v_bool, "MERGE")
+        self.assertIsNone(rnd_bool)
+
+        # Clean check FAIL in review/<tree>/check.json sets CHK=[!]
+        write_json(
+            tdir / "check.json",
+            self._check_marker(
+                tree=tree, head=git(wt, "rev-parse", "HEAD"), status="FAIL", dirty=False, exit_code=1
+            ),
+        )
+        (tdir / "verdict.json").unlink()
+        (tdir / "verdict.md").unlink()
+        (tdir / "diff.patch").unlink()
+        row_fail = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
+        assert row_fail is not None
+        self.assertEqual(row_fail.check, "[!]")
+        self.assertEqual(row_fail.now, "just check FAILED")
+
+    def test_merge_green_fail_closed_matrix(self) -> None:
+        head = "a" * 40
+        green_self = {
+            "__typename": "CheckRun",
+            "name": "self-check",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+        }
+        green_other = {
+            "__typename": "CheckRun",
+            "name": "extra-lint",
+            "status": "COMPLETED",
+            "conclusion": "NEUTRAL",
+        }
+        green_status_ctx = {
+            "__typename": "StatusContext",
+            "context": "external",
+            "state": "SUCCESS",
+        }
+
+        mg, ci, _ = watch.evaluate_pr_merge_green(
+            make_pr(head_oid=head, rollup=[green_self, green_other, green_status_ctx]),
+            has_worktree=True,
+            dirty=0,
+            head_sha=head,
+            gh_status="ok",
+        )
+        self.assertEqual(mg, "YES")
+        self.assertEqual(ci, "CI 3/3")
+
+        cases = [
+            ("draft", make_pr(head_oid=head, is_draft=True), 0, head),
+            ("conflicting", make_pr(head_oid=head, mergeable="CONFLICTING"), 0, head),
+            ("unknown_mergeable", make_pr(head_oid=head, mergeable="UNKNOWN"), 0, head),
+            ("empty_rollup", make_pr(head_oid=head, rollup=[]), 0, head),
+            (
+                "pending_check",
+                make_pr(
+                    head_oid=head,
+                    rollup=[
+                        green_self,
+                        {"__typename": "CheckRun", "name": "other", "status": "IN_PROGRESS", "conclusion": ""},
+                    ],
+                ),
+                0,
+                head,
+            ),
+            (
+                "failing_check",
+                make_pr(
+                    head_oid=head,
+                    rollup=[
+                        green_self,
+                        {"__typename": "CheckRun", "name": "other", "status": "COMPLETED", "conclusion": "FAILURE"},
+                    ],
+                ),
+                0,
+                head,
+            ),
+            ("missing_self_check", make_pr(head_oid=head, rollup=[green_other]), 0, head),
+            (
+                "self_check_skipped",
+                make_pr(
+                    head_oid=head,
+                    rollup=[
+                        {
+                            "__typename": "CheckRun",
+                            "name": "self-check",
+                            "status": "COMPLETED",
+                            "conclusion": "SKIPPED",
+                        }
+                    ],
+                ),
+                0,
+                head,
+            ),
+            ("unpushed_head", make_pr(head_oid="b" * 40, rollup=[green_self]), 0, head),
+            ("dirty_wt", make_pr(head_oid=head, rollup=[green_self]), 1, head),
+            ("closed_pr", make_pr(head_oid=head, rollup=[green_self], state="CLOSED"), 0, head),
+        ]
+        for label, pr_obj, dirty, sha in cases:
+            mg, _, _ = watch.evaluate_pr_merge_green(
+                pr_obj, has_worktree=True, dirty=dirty, head_sha=sha, gh_status="ok"
+            )
+            self.assertEqual(mg, "NO", label)
+
+        self.assertEqual(
+            watch.evaluate_pr_merge_green(make_pr(head_oid=head), has_worktree=True, dirty=0, head_sha=head, gh_status="error")[0],
+            "ERR",
+        )
+        self.assertEqual(
+            watch.evaluate_pr_merge_green(make_pr(head_oid=head), has_worktree=True, dirty=0, head_sha=head, gh_status="offline")[0],
+            "OFF",
+        )
+        self.assertEqual(
+            watch.evaluate_pr_merge_green(make_pr(head_oid=head), has_worktree=True, dirty=0, head_sha=head, gh_status="pending")[0],
+            "...",
+        )
+
+    def test_pr_only_row_and_bot_exclusion(self) -> None:
+        human_pr = make_pr(number=101, branch="docs-polish", title="Polish docs (#54)", head_oid="c" * 40)
+        bot_pr = make_pr(number=102, branch="dependabot/actions", title="Bump actions", head_oid="d" * 40, is_bot=True)
+
+        rows = watch.collect_rows(self.repo, [human_pr, bot_pr], "ok", None)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row.name, "docs-polish")
+        self.assertEqual(row.issue, "#54")
+        self.assertFalse(row.has_worktree)
+        self.assertEqual((row.code, row.check, row.review, row.passed, row.pr), (" - ", " - ", " - ", " - ", "[x]"))
+        self.assertIsNone(row.cycles)
+        self.assertEqual(row.merge_green, "YES")
+
+    def test_symlinks_rejected_fail_closed(self) -> None:
+        now_ts = time.time()
+        wt_real = self._add_worktree("s40-real")
+        wt_link = self.repo / ".claude" / "worktrees" / "s41-symlink"
+        wt_link.symlink_to(wt_real)
+        rows = watch.collect_rows(self.repo, [], "offline", None, now_ts=now_ts)
+        self.assertEqual([r.name for r in rows], ["s40-real"])
+
+        head, tree = self._commit_file(wt_real, "x.txt", "x\n", "x")
+        tdir = wt_real / ".judge-dev" / "review" / tree
+        tdir.mkdir(parents=True)
+        outside_check = self.tmp / "outside-check.json"
+        outside_verdict = self.tmp / "outside-verdict.json"
+        write_json(outside_check, self._check_marker(tree=tree, head=head, status="PASS", dirty=False, exit_code=0))
+        write_json(
+            outside_verdict,
+            {
+                "schema": "bouncer-judge.verdict.v1",
+                "tree": tree,
+                "round": 1,
+                "verdict": "MERGE",
+                "updated_at": iso_utc(now_ts),
+            },
+        )
+        (tdir / "check.out").write_text("check: PASS\n", encoding="utf-8")
+        (tdir / "verdict.md").write_text("# Merge Review Verdict: MERGE\n", encoding="utf-8")
+        (tdir / "check.json").symlink_to(outside_check)
+        (tdir / "verdict.json").symlink_to(outside_verdict)
+
+        row = watch.inspect_worktree(wt_real, {}, None, "offline", now_ts, self.base_sha)
+        assert row is not None
+        self.assertEqual(row.check, "[ ]")
+        self.assertEqual(row.review, "[ ]")
+        self.assertEqual(row.passed, "[ ]")
+
+        wt_devlink = self._add_worktree("s42-devlink")
+        head2, tree2 = self._commit_file(wt_devlink, "y.txt", "y\n", "y")
+        outside_dev = self.tmp / "outside-dev"
+        write_json(
+            outside_dev / "review" / tree2 / "check.json",
+            self._check_marker(tree=tree2, head=head2, status="PASS", dirty=False, exit_code=0),
+        )
+        (wt_devlink / ".judge-dev").symlink_to(outside_dev)
+        row2 = watch.inspect_worktree(wt_devlink, {}, None, "offline", now_ts, self.base_sha)
+        assert row2 is not None
+        self.assertEqual(row2.check, "[ ]")
+
+    def test_cli_once_uniform_box_widths_c1_sanitization_and_json_schema(self) -> None:
+        wt = self._add_worktree("s99-very-long-worktree-name-exceeding-col")
+        head, tree = self._commit_file(wt, "a.txt", "a\n", "a")
+        write_json(
+            wt / ".judge-dev" / "review" / tree / "check.json",
+            self._check_marker(tree=tree, head=head, status="PASS", dirty=False, exit_code=0),
+        )
+        write_json(
+            wt / ".judge-dev" / "review" / tree / "verdict.json",
+            {
+                "schema": "bouncer-judge.verdict.v1",
+                "tree": tree,
+                "round": 1,
+                "verdict": "MERGE",
+                "updated_at": iso_utc(time.time()),
+            },
+        )
+
+        res_once = subprocess.run(
+            [sys.executable, "-B", str(WATCH_PY), "--once", "--offline", "--no-color", "--root", str(self.repo)],
+            capture_output=True,
+            text=True,
+            env=clean_git_env(),
+            timeout=10,
+            check=True,
+        )
+        lines = res_once.stdout.splitlines()
+        self.assertGreaterEqual(len(lines), 10)
+        self.assertEqual({len(ln) for ln in lines}, {106}, res_once.stdout)
+        self.assertIn("Ready to open PR", res_once.stdout)
+
+        # Verify both 7-bit C0 (\x1b) and 8-bit C1 (\x9b CSI) controls are sanitized and width stays 106
+        rendered = watch.render_dashboard(
+            watch.collect_rows(self.repo, [], "error", None),
+            now_label="12:34:56\x1b[31m\x9b2JUTC",
+            local_interval=3.0,
+            gh_interval=20.0,
+            gh_age=None,
+            gh_status="error",
+            gh_error="boom\x1b[2J\x9b31m\nnext",
+            gh_fetching=False,
+            sbx_enabled=False,
+            sbx_status="off",
+            sbx_sandbox="shell-bouncer-judge",
+            tmux_sessions=None,
+            interactive=False,
+            use_color=False,
+        )
+        self.assertNotIn("\x1b", rendered)
+        self.assertNotIn("\x9b", rendered)
+        self.assertEqual({len(ln) for ln in rendered.splitlines()}, {106})
+
+        res_json = subprocess.run(
+            [sys.executable, "-B", str(WATCH_PY), "--json", "--offline", "--root", str(self.repo)],
+            capture_output=True,
+            text=True,
+            env=clean_git_env(),
+            timeout=10,
+            check=True,
+        )
+        payload = json.loads(res_json.stdout)
+        self.assertEqual(payload["schema"], "bouncer-judge.watch.v1")
+        self.assertEqual(payload["gh_status"], "offline")
+        self.assertEqual(payload["summary"]["total"], 1)
+        self.assertEqual(len(payload["agents"]), 1)
+        agent = payload["agents"][0]
+        self.assertEqual(agent["code"], "[x]")
+        self.assertEqual(agent["check"], "[x]")
+        self.assertEqual(agent["review"], "[x]")
+        self.assertEqual(agent["passed"], "[x]")
+        self.assertEqual(agent["merge_green"], "OFF")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
