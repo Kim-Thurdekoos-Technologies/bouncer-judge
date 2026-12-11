@@ -1215,6 +1215,9 @@ class CalibrationMathAndHarnessTests(unittest.TestCase):
             ["--min-category-held-out-binom-lb", "-0.1"],
             ["--min-category-held-out-binom-lb", "1.5"],
             ["--min-category-held-out-binom-lb", "nan"],
+            ["--max-l1-shift", "-0.01"],
+            ["--max-l1-shift", "2.01"],
+            ["--max-l1-shift", "nan"],
         ):
             with self.subTest(cli_args=cli_args):
                 proc = subprocess.run(
@@ -1222,6 +1225,262 @@ class CalibrationMathAndHarnessTests(unittest.TestCase):
                     capture_output=True, text=True, check=False,
                 )
                 self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+
+    def test_percentile_and_sensitivity_stratification_math(self) -> None:
+        self.assertEqual(calibration.compute_percentile([], 0.50), 0.0)
+        self.assertAlmostEqual(calibration.compute_percentile([0.12], 0.95), 0.12, places=12)
+        vals = [0.00, 0.05, 0.10, 0.20, 0.40]
+        self.assertAlmostEqual(calibration.compute_percentile(vals, 0.0), 0.0, places=12)
+        self.assertAlmostEqual(calibration.compute_percentile(vals, 0.50), 0.10, places=12)
+        self.assertAlmostEqual(calibration.compute_percentile(vals, 0.95), 0.36, places=12)
+        self.assertAlmostEqual(calibration.compute_percentile(vals, 1.0), 0.40, places=12)
+        for bad_q in (-0.01, 1.01, float("nan"), True):
+            with self.assertRaises(ValueError):
+                calibration.compute_percentile(vals, bad_q)  # type: ignore[arg-type]
+        for bad_vals in ([float("nan")], [True], "0.1"):
+            with self.assertRaises(ValueError):
+                calibration.compute_percentile(bad_vals, 0.5)  # type: ignore[arg-type]
+
+        def _mk_eval(cid: str, split: str, tier: str, exp_choice: str, l1: float, flipped: bool) -> calibration.CaseEvaluation:
+            shuf = calibration.ShuffleCaseResult(
+                case_id=cid, category="mutant-triage",
+                original_order=("a", "b"), shuffled_order=("b", "a"),
+                original_choice=exp_choice, shuffled_choice="other" if flipped else exp_choice,
+                original_band="pass", shuffled_band="block" if flipped else "pass",
+                delta_prob_l1=l1, decision_flipped=flipped,
+            )
+            return calibration.CaseEvaluation(
+                case_id=cid, category="mutant-triage", tier=tier, split=split, kind="true_positive",
+                question_type="choice", expected_band="pass", predicted_band="pass",
+                expected_choice=exp_choice, predicted_choice=exp_choice,
+                serving_model="glide_ro27", serving_model_ok=True, confident=True, correct=True,
+                packet_hash="h", probability=0.9, probabilities={exp_choice: 0.9, "other": 0.1},
+                shuffle=shuf,
+            )
+
+        sample = [
+            _mk_eval("c1", "tuning", "public", "equivalent_mutant", 0.00, False),    # stable
+            _mk_eval("c2", "tuning", "public", "equivalent_mutant", 0.05, False),    # stable (== low_max)
+            _mk_eval("c3", "tuning", "public", "real_test_gap", 0.12, False),        # moderate
+            _mk_eval("c4", "held_out", "public", "real_test_gap", 0.20, False),      # high_shift (== high_min)
+            _mk_eval("c5", "held_out", "private_lockbox", "unreachable_code", 0.40, True),  # high_shift + flip
+        ]
+        strat = calibration.compute_sensitivity_stratification(sample, low_max=0.05, high_min=0.20)
+        self.assertEqual(strat.tested_count, 5)
+        self.assertEqual(strat.flip_count, 1)
+        self.assertEqual(strat.stable, 2)
+        self.assertEqual(strat.moderate, 1)
+        self.assertEqual(strat.high_shift, 2)
+        self.assertAlmostEqual(strat.p50_delta_prob_l1, 0.12, places=12)
+        self.assertAlmostEqual(strat.p95_delta_prob_l1, 0.36, places=12)
+        self.assertAlmostEqual(strat.max_delta_prob_l1, 0.40, places=12)
+        self.assertAlmostEqual(strat.mean_delta_prob_l1, 0.77 / 5.0, places=12)
+        self.assertEqual(strat.by_split["tuning"].tested_count, 3)
+        self.assertEqual(strat.by_split["tuning"].high_shift_count, 0)
+        self.assertEqual(strat.by_split["held_out"].tested_count, 2)
+        self.assertEqual(strat.by_split["held_out"].high_shift_count, 2)
+        self.assertEqual(strat.by_split["held_out"].flip_count, 1)
+        self.assertEqual(strat.by_expected_choice["equivalent_mutant"].stable_count, 2)
+        self.assertEqual(strat.by_expected_choice["real_test_gap"].moderate_count, 1)
+        self.assertEqual(strat.by_expected_choice["real_test_gap"].high_shift_count, 1)
+        self.assertEqual(strat.by_expected_choice["unreachable_code"].flip_count, 1)
+        # Stratification dict is aggregate-only and never leaks case_ids.
+        strat_json = json.dumps(strat.to_dict())
+        for cid in ("c1", "c2", "c3", "c4", "c5"):
+            self.assertNotIn(cid, strat_json)
+
+    def test_max_l1_shift_gate_api_and_cli(self) -> None:
+        base_rep = calibration.evaluate_calibration(mode="offline", controls_dir=REPO_ROOT / "evals" / "controls")
+        self.assertTrue(base_rep.passed, base_rep.failures)
+        self.assertGreater(base_rep.overall.max_delta_prob_l1, 0.0)
+        self.assertAlmostEqual(
+            base_rep.overall.p50_delta_prob_l1,
+            base_rep.per_category["mutant-triage"].p50_delta_prob_l1,
+            places=12,
+        )
+
+        # Passes when max_l1_shift >= observed max_delta_prob_l1.
+        rep_ok = calibration.evaluate_calibration(
+            mode="offline",
+            controls_dir=REPO_ROOT / "evals" / "controls",
+            max_l1_shift=base_rep.overall.max_delta_prob_l1,
+        )
+        self.assertTrue(rep_ok.passed, rep_ok.failures)
+
+        # Fails with l1_shift_threshold_exceeded when max_l1_shift < observed max_delta_prob_l1.
+        tight_limit = max(0.0, base_rep.overall.max_delta_prob_l1 - 0.005)
+        rep_fail = calibration.evaluate_calibration(
+            mode="offline",
+            controls_dir=REPO_ROOT / "evals" / "controls",
+            max_l1_shift=tight_limit,
+        )
+        self.assertFalse(rep_fail.passed)
+        self.assertTrue(any(f.startswith("l1_shift_threshold_exceeded:") for f in rep_fail.failures), rep_fail.failures)
+
+        for bad_l1 in (-0.01, 2.01, float("nan"), float("inf"), True, False):
+            with self.assertRaises(ValueError):
+                calibration.evaluate_calibration(mode="offline", max_l1_shift=bad_l1)
+
+        # CLI --max-l1-shift passes on generous limit and fails (exit 1) on tight limit.
+        cli_ok = subprocess.run(
+            [
+                sys.executable, "-B", str(DM_DIR / "calibration.py"),
+                "--offline", "--controls-dir", str(REPO_ROOT / "evals" / "controls"),
+                "--max-l1-shift", "0.50", "--report",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(cli_ok.returncode, 0, cli_ok.stdout + cli_ok.stderr)
+        ok_data = json.loads(cli_ok.stdout)
+        self.assertIn("sensitivity_stratification", ok_data)
+        self.assertIn("tuning_sensitivity_radar", ok_data)
+
+        cli_fail = subprocess.run(
+            [
+                sys.executable, "-B", str(DM_DIR / "calibration.py"),
+                "--offline", "--controls-dir", str(REPO_ROOT / "evals" / "controls"),
+                "--max-l1-shift", f"{tight_limit:.6f}", "--report",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(cli_fail.returncode, 1, cli_fail.stdout + cli_fail.stderr)
+        fail_data = json.loads(cli_fail.stdout)
+        self.assertFalse(fail_data["passed"])
+        self.assertTrue(any(f.startswith("l1_shift_threshold_exceeded:") for f in fail_data["failures"]))
+
+    def test_tuning_sensitivity_radar_ranking_and_strict_3tier_firewall(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "controls"
+            cdir.mkdir()
+            raw = json.loads((REPO_ROOT / "evals" / "controls" / "mutant-triage.json").read_text(encoding="utf-8"))
+            # Tuning case 0: moderate L1 shift (0.16), no flip.
+            raw["cases"][0]["replay"]["shuffled_answers"] = _choice_answer(
+                "equivalent_mutant",
+                {"real_test_gap": 0.08, "equivalent_mutant": 0.86, "unreachable_code": 0.04, "uncertain": 0.02},
+            )
+            # Tuning case 1: decision flip + large L1 shift (must rank #1).
+            raw["cases"][1]["replay"]["shuffled_answers"] = _choice_answer(
+                "equivalent_mutant",
+                {"real_test_gap": 0.05, "equivalent_mutant": 0.91, "unreachable_code": 0.02, "uncertain": 0.02},
+            )
+            # Held-out public case: huge flip — MUST NEVER appear in tuning_sensitivity_radar.
+            ho_case = next(c for c in raw["cases"] if c["split"] == "held_out")
+            ho_case["replay"]["shuffled_answers"] = _choice_answer(
+                "real_test_gap",
+                {"real_test_gap": 0.96, "equivalent_mutant": 0.02, "unreachable_code": 0.01, "uncertain": 0.01},
+            )
+            (cdir / "mutant-triage.json").write_text(json.dumps(raw), encoding="utf-8")
+
+            # Tier-2 private_lockbox with BOTH held_out AND tuning-labeled cases that flip — MUST NEVER appear in radar.
+            priv = base / "private-eval"
+            priv.mkdir(mode=0o700)
+            os.chmod(priv, 0o700)
+            p_tuning = json.loads(json.dumps(raw["cases"][1]))
+            p_tuning["case_id"] = "priv-tuning-flip-01"
+            p_tuning["split"] = "tuning"
+            p_ho = json.loads(json.dumps(ho_case))
+            p_ho["case_id"] = "priv-ho-flip-01"
+            p_ho["split"] = "held_out"
+            pfile = priv / "lockbox.json"
+            pfile.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "category": "mutant-triage",
+                        "spec_ref": "actions/decision-model/specs/mutant-triage.json",
+                        "calibrated_model": "glide_ro27",
+                        "cases": [p_tuning, p_ho],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(pfile, 0o600)
+
+            rep = calibration.evaluate_calibration(
+                mode="offline", controls_dir=cdir, private_dir=priv, validate_splits=False, radar_top_k=3
+            )
+            data = rep.to_dict()
+            radar = data["tuning_sensitivity_radar"]
+            self.assertEqual(len(radar), 3)
+            self.assertTrue(all(e["split"] == "tuning" and e["tier"] == "public" for e in radar))
+            radar_ids = [e["case_id"] for e in radar]
+            self.assertNotIn(ho_case["case_id"], radar_ids)
+            self.assertNotIn("priv-tuning-flip-01", radar_ids)
+            self.assertNotIn("priv-ho-flip-01", radar_ids)
+            # Flipped tuning case ranks #1, higher-L1 unflipped tuning case ranks #2.
+            self.assertEqual(radar[0]["case_id"], raw["cases"][1]["case_id"])
+            self.assertTrue(radar[0]["decision_flipped"])
+            self.assertEqual(radar[1]["case_id"], raw["cases"][0]["case_id"])
+            self.assertFalse(radar[1]["decision_flipped"])
+            self.assertGreaterEqual(radar[1]["delta_prob_l1"], radar[2]["delta_prob_l1"])
+            # Aggregate metrics still count private + held_out high-shift cases.
+            self.assertGreaterEqual(rep.overall.high_shift_count, 4)
+
+            # Fail-closed exit-3 firewall guard refuses any non-tuning or private entry injected into report.
+            bad_entry = dataclasses.replace(rep.tuning_sensitivity_radar[0], split="held_out")
+            tampered = dataclasses.replace(rep, tuning_sensitivity_radar=(bad_entry,))
+            with self.assertRaises(calibration.PrivateLockboxError) as ctx_ho:
+                tampered.to_dict()
+            self.assertEqual(ctx_ho.exception.exit_code, 3)
+
+            bad_priv = dataclasses.replace(rep.tuning_sensitivity_radar[0], tier="private_lockbox")
+            tampered_priv = dataclasses.replace(rep, tuning_sensitivity_radar=(bad_priv,))
+            with self.assertRaises(calibration.PrivateLockboxError) as ctx_pr:
+                tampered_priv.to_dict()
+            self.assertEqual(ctx_pr.exception.exit_code, 3)
+
+    def test_linked_calibration_telemetry_joins_metadata_and_zero_forbidden_keys(self) -> None:
+        required_meta = {
+            "case_id", "category", "split", "tier", "kind",
+            "expected_band", "expected_choice", "predicted_band", "predicted_choice", "shuffle_mode",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            t1, t4 = Path(tmp) / "tel-w1", Path(tmp) / "tel-w4"
+            rep = calibration.evaluate_calibration(
+                mode="offline",
+                controls_dir=REPO_ROOT / "evals" / "controls",
+                telemetry=telemetry.TelemetryWriter(t1),
+                workers=1,
+            )
+            rep4 = calibration.evaluate_calibration(
+                mode="offline",
+                controls_dir=REPO_ROOT / "evals" / "controls",
+                telemetry=telemetry.TelemetryWriter(t4),
+                workers=4,
+            )
+            self.assertTrue(rep.passed and rep4.passed)
+
+            inf_rows = [json.loads(ln) for ln in (t1 / "inferences.jsonl").read_text(encoding="utf-8").splitlines()]
+            ctrl_rows = [json.loads(ln) for ln in (t1 / "controls.jsonl").read_text(encoding="utf-8").splitlines()]
+            # 40 canonical + 10 shuffled inferences; 10 shuffle + 4 inv controls.
+            self.assertEqual(len(inf_rows), 50)
+            self.assertEqual(len(ctrl_rows), 14)
+
+            inf_by_id = {r["prediction_id"]: r for r in inf_rows}
+            self.assertEqual(len(inf_by_id), 50)
+            for row in inf_rows + ctrl_rows:
+                self.assertTrue(required_meta.issubset(row.keys()), f"missing metadata in {row}")
+                self.assertEqual(row["shuffle_mode"], "reversed")
+                self.assertTrue(telemetry.FORBIDDEN_KEYS.isdisjoint({k.lower() for k in row.keys()}))
+
+            for ctrl in ctrl_rows:
+                self.assertIn(ctrl["baseline_prediction_id"], inf_by_id)
+                self.assertIn(ctrl["prediction_id"], inf_by_id)
+                base_inf = inf_by_id[ctrl["baseline_prediction_id"]]
+                pert_inf = inf_by_id[ctrl["prediction_id"]]
+                self.assertEqual(ctrl["category"], pert_inf["category"])
+                if ctrl["control_kind"] == "option_order_shuffle":
+                    self.assertEqual(base_inf["case_id"], ctrl["case_id"])
+                    self.assertEqual(pert_inf["case_id"], ctrl["case_id"])
+                    self.assertEqual(base_inf["variant"], "canonical")
+                    self.assertEqual(pert_inf["variant"], "shuffled")
+
+            # workers=4 produces identical inferences.jsonl modulo recorded_at.
+            inf4 = [json.loads(ln) for ln in (t4 / "inferences.jsonl").read_text(encoding="utf-8").splitlines()]
+            for r in inf_rows + inf4:
+                r.pop("recorded_at", None)
+            self.assertEqual(inf4, inf_rows)
 
 
 if __name__ == "__main__":
