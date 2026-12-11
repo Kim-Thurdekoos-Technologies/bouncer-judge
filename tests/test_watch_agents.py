@@ -389,12 +389,14 @@ class WatchAgentsTests(unittest.TestCase):
         self.assertEqual(row.now, "Ready to open PR")
         self.assertEqual(row.merge_green, "NO")
 
-        # 13. PR open synced -> PR == [x], MERGE == YES
+        # 13. PR open synced -> PR == [x], MERGE == YES, base_ref & head_oid populated
         pr = make_pr(number=99, branch="s30-replay-guard", head_oid=head2)
         row = watch.inspect_worktree(wt, {"s30-replay-guard": pr}, None, "ok", now_ts, self.base_sha)
         assert row is not None
         self.assertEqual(row.pr, "[x]")
         self.assertEqual(row.merge_green, "YES")
+        self.assertEqual(row.base_ref, "main")
+        self.assertEqual(row.head_oid, head2)
         self.assertEqual(row.now, "PR #99 (CI 1/1)")
 
         # 14a. PR open with local dirty -> PR == [!], MERGE == NO
@@ -655,6 +657,8 @@ class WatchAgentsTests(unittest.TestCase):
         self.assertEqual((row.code, row.check, row.review, row.passed, row.pr), (" - ", " - ", " - ", " - ", "[x]"))
         self.assertIsNone(row.cycles)
         self.assertEqual(row.merge_green, "YES")
+        self.assertEqual(row.base_ref, "main")
+        self.assertEqual(row.head_oid, "c" * 40)
 
     def test_symlinks_rejected_fail_closed(self) -> None:
         now_ts = time.time()
@@ -731,15 +735,16 @@ class WatchAgentsTests(unittest.TestCase):
         )
         lines = res_once.stdout.splitlines()
         self.assertGreaterEqual(len(lines), 10)
-        self.assertEqual({len(ln) for ln in lines}, {106}, res_once.stdout)
+        self.assertEqual({len(ln) for ln in lines}, {116}, res_once.stdout)
         self.assertIn("Ready to open PR", res_once.stdout)
+        self.assertIn("[  ---  ]", res_once.stdout)
 
-        # Verify both 7-bit C0 (\x1b) and 8-bit C1 (\x9b CSI) controls are sanitized and width stays 106
+        # Verify both 7-bit C0 (\x1b) and 8-bit C1 (\x9b CSI) controls are sanitized and width stays 116
         rendered = watch.render_dashboard(
             watch.collect_rows(self.repo, [], "error", None),
             now_label="12:34:56\x1b[31m\x9b2JUTC",
-            local_interval=3.0,
-            gh_interval=20.0,
+            local_interval=2.0,
+            gh_interval=15.0,
             gh_age=None,
             gh_status="error",
             gh_error="boom\x1b[2J\x9b31m\nnext",
@@ -753,7 +758,7 @@ class WatchAgentsTests(unittest.TestCase):
         )
         self.assertNotIn("\x1b", rendered)
         self.assertNotIn("\x9b", rendered)
-        self.assertEqual({len(ln) for ln in rendered.splitlines()}, {106})
+        self.assertEqual({len(ln) for ln in rendered.splitlines()}, {116})
 
         res_json = subprocess.run(
             [sys.executable, "-B", str(WATCH_PY), "--json", "--offline", "--root", str(self.repo)],
@@ -774,6 +779,358 @@ class WatchAgentsTests(unittest.TestCase):
         self.assertEqual(agent["review"], "[x]")
         self.assertEqual(agent["passed"], "[x]")
         self.assertEqual(agent["merge_green"], "OFF")
+        self.assertEqual(agent["base_ref"], "")
+        self.assertEqual(agent["head_oid"], "")
+
+    def test_build_merge_command_strict_validation(self) -> None:
+        sha = "a" * 40
+        cmd = watch.build_merge_command(120, sha)
+        self.assertEqual(cmd, ["gh", "pr", "merge", "120", "--merge", "--match-head-commit", sha])
+        for forbidden in ("--admin", "--auto", "--delete-branch", "-d", "--squash", "--rebase"):
+            self.assertNotIn(forbidden, cmd)
+
+        for bad_num, bad_sha in (
+            (0, sha),
+            (-5, sha),
+            (True, sha),
+            ("120", sha),
+            (None, sha),
+            (120, ""),
+            (120, "abc1234"),
+            (120, "A" * 40),
+            (120, "g" * 40),
+            (120, "a" * 39),
+            (120, "a" * 41),
+            (120, None),
+        ):
+            with self.assertRaises(ValueError, msg=f"num={bad_num!r} sha={bad_sha!r}"):
+                watch.build_merge_command(bad_num, bad_sha)  # type: ignore[arg-type]
+
+    def test_can_merge_row_fail_closed_matrix(self) -> None:
+        sha = "b" * 40
+        base_row = lambda **kw: watch.AgentRow(
+            name=kw.get("name", "s51"),
+            branch=kw.get("branch", "s51-workflow-lock"),
+            issue="#51",
+            has_worktree=True,
+            code="[x]",
+            check="[x]",
+            review="[x]",
+            passed="[x]",
+            pr="[x]",
+            cycles=1,
+            merge_green=kw.get("merge_green", "YES"),
+            now="PR #120 (CI 1/1)",
+            pr_number=kw.get("pr_number", 120),
+            base_ref=kw.get("base_ref", "main"),
+            head_oid=kw.get("head_oid", sha),
+        )
+        self.assertTrue(watch.can_merge_row(base_row(), set(), set()))
+        self.assertFalse(watch.can_merge_row(base_row(merge_green="NO"), set(), set()))
+        self.assertFalse(watch.can_merge_row(base_row(merge_green="ERR"), set(), set()))
+        self.assertFalse(watch.can_merge_row(base_row(merge_green="OFF"), set(), set()))
+        self.assertFalse(watch.can_merge_row(base_row(merge_green="..."), set(), set()))
+        self.assertFalse(watch.can_merge_row(base_row(pr_number=None), set(), set()))
+        self.assertFalse(watch.can_merge_row(base_row(pr_number=0), set(), set()))
+        self.assertFalse(watch.can_merge_row(base_row(pr_number=True), set(), set()))
+        self.assertFalse(watch.can_merge_row(base_row(head_oid=""), set(), set()))
+        self.assertFalse(watch.can_merge_row(base_row(head_oid="short"), set(), set()))
+        self.assertFalse(watch.can_merge_row(base_row(), {120}, set()))
+        self.assertFalse(watch.can_merge_row(base_row(), set(), {120}))
+
+    def test_navigation_tab_shift_tab_arrows_and_stable_key_persistence(self) -> None:
+        sha1, sha2 = "1" * 40, "2" * 40
+        mk = lambda name, branch, pr_num, mg, oid="": watch.AgentRow(
+            name, branch, "", True, "[x]", "[x]", "[x]", "[x]", "[x]" if pr_num else "[ ]",
+            1, mg, "", pr_num, base_ref="main", head_oid=oid,
+        )
+        rows = [
+            mk("a", "b-a", 101, "NO", sha1),
+            mk("b", "b-b", 102, "YES", sha1),
+            mk("c", "b-c", None, "NO", ""),
+            mk("d", "b-d", 104, "YES", sha2),
+        ]
+
+        # Tab jumps merge-ready rows only and wraps
+        sel = watch.move_selection(rows, None, direction=1, merge_only=True, merging_prs=set(), merged_prs=set())
+        self.assertEqual(sel, ("b-b", 102))
+        sel = watch.move_selection(rows, sel, direction=1, merge_only=True, merging_prs=set(), merged_prs=set())
+        self.assertEqual(sel, ("b-d", 104))
+        sel = watch.move_selection(rows, sel, direction=1, merge_only=True, merging_prs=set(), merged_prs=set())
+        self.assertEqual(sel, ("b-b", 102))
+
+        # Shift-Tab wraps backwards across merge-ready rows
+        sel = watch.move_selection(rows, sel, direction=-1, merge_only=True, merging_prs=set(), merged_prs=set())
+        self.assertEqual(sel, ("b-d", 104))
+        self.assertEqual(
+            watch.move_selection(rows, None, direction=-1, merge_only=True, merging_prs=set(), merged_prs=set()),
+            ("b-d", 104),
+        )
+
+        # Up/Down cycle all rows
+        sel = watch.move_selection(rows, ("b-b", 102), direction=1, merge_only=False, merging_prs=set(), merged_prs=set())
+        self.assertEqual(sel, ("b-c", None))
+        sel = watch.move_selection(rows, ("b-a", 101), direction=-1, merge_only=False, merging_prs=set(), merged_prs=set())
+        self.assertEqual(sel, ("b-d", 104))
+
+        # No merge-ready rows -> Tab falls back to cycling all rows
+        no_green = [mk("a", "b-a", 101, "NO", sha1), mk("c", "b-c", None, "NO", "")]
+        sel_ng = watch.move_selection(no_green, None, direction=1, merge_only=True, merging_prs=set(), merged_prs=set())
+        self.assertEqual(sel_ng, ("b-a", 101))
+        sel_ng = watch.move_selection(no_green, sel_ng, direction=1, merge_only=True, merging_prs=set(), merged_prs=set())
+        self.assertEqual(sel_ng, ("b-c", None))
+
+        # Stable key persistence: inserting a row above keeps selection on ("b-b", 102)
+        shifted = [mk("x", "b-x", 100, "YES", sha2)] + rows
+        self.assertEqual(watch.resolve_selected_index(shifted, ("b-b", 102)), 2)
+        # Removing selected row returns None (never silently shifts onto a different PR)
+        removed = [r for r in rows if r.pr_number != 102]
+        self.assertIsNone(watch.resolve_selected_index(removed, ("b-b", 102)))
+
+    def test_inline_confirm_state_machine_and_head_drift_guard(self) -> None:
+        sha1, sha2 = "c" * 40, "d" * 40
+        r_no = watch.AgentRow("s31", "s31-enum", "#31", True, "[x]", "[ ]", "[ ]", "[ ]", "[x]", 1, "NO", "", 126, base_ref="main", head_oid=sha1)
+        r_main = watch.AgentRow("s51", "s51-workflow-lock", "#51", True, "[x]", "[x]", "[x]", "[x]", "[x]", 1, "YES", "", 120, base_ref="main", head_oid=sha1)
+        r_stack = watch.AgentRow("tui", "watch-agents-tui", "", True, "[x]", "[x]", "[x]", "[x]", "[x]", 2, "YES", "", 129, base_ref="watch-markers", head_oid=sha2)
+        rows = [r_no, r_main, r_stack]
+
+        # Enter with no selection -> refused with toast
+        _, pm, toast, act = watch.handle_key_event("ENTER", rows, None, None, set(), set())
+        self.assertIsNone(pm)
+        self.assertIsNone(act)
+        self.assertIn("No merge-ready PR selected", toast or "")
+
+        # Enter on non-YES row -> refused with toast
+        _, pm, toast, act = watch.handle_key_event("ENTER", rows, ("s31-enum", 126), None, set(), set())
+        self.assertIsNone(pm)
+        self.assertIsNone(act)
+        self.assertIn("Cannot merge #126: not MERGE GREEN", toast or "")
+
+        # Enter / m on mergeable row -> opens PendingMerge
+        _, pm, _, act = watch.handle_key_event("m", rows, ("s51-workflow-lock", 120), None, set(), set())
+        assert pm is not None
+        self.assertIsNone(act)
+        self.assertEqual(pm, watch.PendingMerge(120, "s51-workflow-lock", "main", sha1))
+        self.assertIn("CONFIRM MERGE #120 (s51-workflow-lock -> main @ ccccccc)? [y] Merge  [n/Esc] Cancel", watch.format_confirm_prompt(pm))
+
+        # Stacked PR confirm prompt shows stacked warning and keeps [y]/[n/Esc] visible even on long branch names
+        pm_stack = watch.PendingMerge(129, "very-long-stacked-branch-name-exceeding-limit", "watch-markers-long-base", sha2)
+        prompt_stack = watch.format_confirm_prompt(pm_stack)
+        self.assertTrue(prompt_stack.startswith("CONFIRM STACKED MERGE #129 "))
+        self.assertTrue(prompt_stack.endswith("? [y] Merge  [n/Esc] Cancel"))
+        self.assertLessEqual(len(prompt_stack) + 2, 114)
+
+        # Any key other than y/Y cancels immediately
+        for cancel_key in ("n", "ESC", "q", "TAB", "DOWN"):
+            _, pm2, toast2, act2 = watch.handle_key_event(cancel_key, rows, ("s51-workflow-lock", 120), pm, set(), set())
+            self.assertIsNone(pm2, cancel_key)
+            self.assertIsNone(act2, cancel_key)
+            self.assertEqual(toast2, "Merge cancelled")
+
+        # Confirm 'y' fails closed if head_oid drifted while confirm bar was open
+        r_drifted = watch.AgentRow("s51", "s51-workflow-lock", "#51", True, "[x]", "[x]", "[x]", "[x]", "[x]", 1, "YES", "", 120, base_ref="main", head_oid="e" * 40)
+        _, pm3, toast3, act3 = watch.handle_key_event("y", [r_no, r_drifted], ("s51-workflow-lock", 120), pm, set(), set())
+        self.assertIsNone(pm3)
+        self.assertIsNone(act3)
+        self.assertIn("aborted", toast3 or "")
+
+        # Confirm 'y' fails closed if merge_green flipped to NO while confirm bar was open
+        r_flipped = watch.AgentRow("s51", "s51-workflow-lock", "#51", True, "[x]", "[x]", "[x]", "[x]", "[x]", 1, "NO", "", 120, base_ref="main", head_oid=sha1)
+        _, pm4, toast4, act4 = watch.handle_key_event("y", [r_no, r_flipped], ("s51-workflow-lock", 120), pm, set(), set())
+        self.assertIsNone(pm4)
+        self.assertIsNone(act4)
+        self.assertIn("aborted", toast4 or "")
+
+        # Confirm 'y' succeeds when PR is still YES with exact matching head_oid
+        _, pm5, toast5, act5 = watch.handle_key_event("y", rows, ("s51-workflow-lock", 120), pm, set(), set())
+        self.assertIsNone(pm5)
+        self.assertEqual(act5, ("merge", pm))
+        self.assertIn("Merging PR #120", toast5 or "")
+
+    def test_read_key_escape_sequences_and_render_interactive_widths(self) -> None:
+        # Test multi-byte ANSI escape parsing via pipe
+        for raw_bytes, expected in (
+            (b"\t", "TAB"),
+            (b"\x1b[Z", "SHIFT_TAB"),
+            (b"\x1b[A", "UP"),
+            (b"\x1b[B", "DOWN"),
+            (b"\x1b", "ESC"),
+            (b"\x1b[1~", "ESC"),
+            (b"\r", "ENTER"),
+            (b"\x03", "CTRL_C"),
+            (b"y", "y"),
+        ):
+            r_fd, w_fd = os.pipe()
+            try:
+                os.write(w_fd, raw_bytes)
+                os.close(w_fd)
+                w_fd = -1
+                self.assertEqual(watch.read_key(r_fd), expected, repr(raw_bytes))
+                # Ensure no leftover trailing bytes (e.g. '~' after '\x1b[1~')
+                self.assertEqual(watch.read_key(r_fd), "", repr(raw_bytes))
+            finally:
+                os.close(r_fd)
+                if w_fd >= 0:
+                    os.close(w_fd)
+
+        # Render interactive dashboard with all button states, spinner, confirm bar, and toast
+        sha = "f" * 40
+        rows = [
+            watch.AgentRow("s51", "s51-lock", "#51", True, "[x]", "[x]", "[x]", "[x]", "[x]", 1, "YES", "PR #120 (CI 1/1)", 120, base_ref="main", head_oid=sha),
+            watch.AgentRow("s30", "s30-guard", "#30", True, "[x]", "[x]", "[x]", "[x]", "[x]", 1, "YES", "PR #123 (CI 1/1)", 123, base_ref="main", head_oid=sha),
+            watch.AgentRow("s35", "s35-diag", "#35", True, "[x]", "[x]", "[x]", "[x]", "[x]", 1, "YES", "PR #124 (CI 1/1)", 124, base_ref="main", head_oid=sha),
+            watch.AgentRow("s31", "s31-enum", "#31", True, "[x]", "[ ]", "[ ]", "[ ]", "[x]", 1, "NO", "PR #126 (CI 0/1 FAIL)", 126, base_ref="main", head_oid=sha),
+        ]
+        pm = watch.PendingMerge(120, "s51-lock", "main", sha)
+        out_confirm = watch.render_dashboard(
+            rows, now_label="16:50:00 PST", gh_status="ok", gh_age=2.0, gh_fetching=True,
+            interactive=True, use_color=False, selected_key=("s51-lock", 120),
+            pending_merge=pm, merging_prs={123}, merged_prs={124}, spinner_idx=1,
+        )
+        self.assertEqual({len(ln) for ln in out_confirm.splitlines()}, {116}, out_confirm)
+        self.assertIn("|> s51", out_confirm)
+        self.assertIn("[ MERGE ]", out_confirm)
+        self.assertIn("[MERGING]", out_confirm)
+        self.assertIn("[MERGED ]", out_confirm)
+        self.assertIn("[  ---  ]", out_confirm)
+        self.assertIn("CONFIRM MERGE #120", out_confirm)
+        self.assertIn("gh: refreshing... /", out_confirm)
+
+        out_toast = watch.render_dashboard(
+            rows, now_label="16:50:01 PST", gh_status="ok", gh_age=0.0,
+            interactive=True, use_color=False, selected_key=("s51-lock", 120),
+            toast="Merged PR #124 (s35-diag) — refreshing GitHub...",
+        )
+        self.assertEqual({len(ln) for ln in out_toast.splitlines()}, {116}, out_toast)
+        self.assertIn("Merged PR #124", out_toast)
+
+        # --once mode renders no cursor '>' and no confirm prompt
+        out_once = watch.render_dashboard(
+            rows, now_label="16:50 PST", gh_status="ok", gh_age=0.0,
+            interactive=False, use_color=False, selected_key=("s51-lock", 120), pending_merge=pm,
+        )
+        self.assertEqual({len(ln) for ln in out_once.splitlines()}, {116}, out_once)
+        self.assertNotIn("|> ", out_once)
+        self.assertNotIn("CONFIRM MERGE", out_once)
+
+    def test_cli_validation_non_utf8_run_cmd_and_live_state_guards(self) -> None:
+        # Reject nan/inf/non-positive intervals and leading-dash / empty sandbox names
+        for bad_args in (
+            ["--once", "--offline", "--interval", "nan"],
+            ["--once", "--offline", "--interval", "inf"],
+            ["--once", "--offline", "--gh-interval", "-1"],
+            ["--once", "--offline", "--sbx-interval", "nan"],
+            ["--once", "--offline", "--sandbox=-bad"],
+            ["--once", "--offline", "--sandbox", ""],
+        ):
+            res = subprocess.run(
+                [sys.executable, "-B", str(WATCH_PY), *bad_args],
+                capture_output=True, text=True, env=clean_git_env(), timeout=10, check=False,
+            )
+            self.assertEqual(res.returncode, 64, bad_args)
+        # Env-var SBX_SANDBOX starting with '-' is also rejected with exit 64
+        res_env_sbx = subprocess.run(
+            [sys.executable, "-B", str(WATCH_PY), "--once", "--offline"],
+            capture_output=True, text=True, env=clean_git_env({"SBX_SANDBOX": "-bad"}), timeout=10, check=False,
+        )
+        self.assertEqual(res_env_sbx.returncode, 64)
+
+        # run_cmd safely handles non-UTF-8 stdout with errors="replace"
+        rc, out, _ = watch.run_cmd([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'ok\\xff\\xfe\\n')"])
+        self.assertEqual(rc, 0)
+        self.assertIn("ok", out)
+        self.assertIn("\ufffd", out)
+
+        # Off-thread start_local_fetch populates state.rows and resets local_fetching
+        self._add_worktree("s90-async-test")
+        st = watch.LiveState(offline=True, sbx_enabled=False)
+        st.start_local_fetch(self.repo)
+        self.assertTrue(st.redraw_event.wait(timeout=5.0))
+        with st.lock:
+            self.assertFalse(st.local_fetching)
+            self.assertEqual([r.name for r in st.rows], ["s90-async-test"])
+
+        # sbx worker must not overwrite off/None if user toggled sbx_enabled=False mid-flight
+        gate = watch.threading.Event()
+        orig_fetch_tmux = watch.fetch_tmux_sessions
+        try:
+            def slow_tmux(_sandbox: str):
+                gate.wait(timeout=5.0)
+                return "ok", {"judge-s90-async-test"}, ""
+            watch.fetch_tmux_sessions = slow_tmux
+            st2 = watch.LiveState(offline=False, sbx_enabled=True)
+            st2.start_fetch("sbx", "shell-bouncer-judge")
+            st2.toggle_sbx()  # disables sbx while worker is in flight
+            gate.set()
+            self.assertTrue(st2.redraw_event.wait(timeout=5.0))
+            deadline = time.monotonic() + 5.0
+            while st2.sbx_fetching and time.monotonic() < deadline:
+                time.sleep(0.02)
+            with st2.lock:
+                self.assertFalse(st2.sbx_fetching)
+                self.assertEqual(st2.sbx_status, "off")
+                self.assertIsNone(st2.tmux_sessions)
+        finally:
+            watch.fetch_tmux_sessions = orig_fetch_tmux
+
+        # Exception inside gh worker resets gh_fetching via try/finally
+        orig_fetch_prs = watch.fetch_open_prs
+        try:
+            def boom_prs(_root):
+                raise RuntimeError("boom")
+            watch.fetch_open_prs = boom_prs
+            st3 = watch.LiveState(offline=False, sbx_enabled=False)
+            st3.start_fetch("gh", self.repo)
+            self.assertTrue(st3.redraw_event.wait(timeout=5.0))
+            deadline = time.monotonic() + 5.0
+            while st3.gh_fetching and time.monotonic() < deadline:
+                time.sleep(0.02)
+            with st3.lock:
+                self.assertFalse(st3.gh_fetching)
+                self.assertEqual(st3.gh_status, "error")
+                self.assertIn("boom", st3.gh_error)
+        finally:
+            watch.fetch_open_prs = orig_fetch_prs
+
+        # Mocked LiveState.start_merge: verifies exact build_merge_command args, success/fail toasts, and finally cleanup
+        orig_run_cmd = watch.run_cmd
+        orig_fetch_prs2 = watch.fetch_open_prs
+        recorded_cmds: list[list[str]] = []
+        try:
+            sha = "a" * 40
+            def fake_run_ok(cmd, cwd=None, timeout=10.0):
+                recorded_cmds.append(list(cmd))
+                return 0, "Merged", ""
+            watch.run_cmd = fake_run_ok
+            watch.fetch_open_prs = lambda _root: ("ok", [], "")
+            st4 = watch.LiveState(offline=False, sbx_enabled=False)
+            st4.start_merge(watch.PendingMerge(120, "s51-lock", "main", sha), self.repo)
+            deadline = time.monotonic() + 5.0
+            while (120 in st4.merging_prs or 120 not in st4.merged_prs) and time.monotonic() < deadline:
+                if not st4.merging_prs and st4.toast.startswith("Merged PR #120"):
+                    break
+                time.sleep(0.02)
+            self.assertEqual(recorded_cmds, [["gh", "pr", "merge", "120", "--merge", "--match-head-commit", sha]])
+            with st4.lock:
+                self.assertNotIn(120, st4.merging_prs)
+                self.assertIn("Merged PR #120", st4.toast)
+
+            def fake_run_fail(cmd, cwd=None, timeout=10.0):
+                return 1, "", "Head commit mismatch\x1b[31m\nsecond line"
+            watch.run_cmd = fake_run_fail
+            st5 = watch.LiveState(offline=True, sbx_enabled=False)
+            st5.start_merge(watch.PendingMerge(121, "s117-glide", "main", sha), self.repo)
+            deadline = time.monotonic() + 5.0
+            while (121 in st5.merging_prs or "failed:" not in st5.toast) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            with st5.lock:
+                self.assertNotIn(121, st5.merging_prs)
+                self.assertNotIn(121, st5.merged_prs)
+                self.assertIn("Merge #121 failed: Head commit mismatch", st5.toast)
+                self.assertNotIn("\x1b", st5.toast)
+        finally:
+            watch.run_cmd = orig_run_cmd
+            watch.fetch_open_prs = orig_fetch_prs2
 
 
 if __name__ == "__main__":
