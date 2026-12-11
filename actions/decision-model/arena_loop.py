@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -18,15 +20,18 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, Sequence, Union
 
 try:
-    from . import arena as arena_mod, arena_backends as backends_mod, arena_scorer as scorer_mod, calibration as calibration_mod, client as client_mod, privacy as privacy_mod, spec as spec_mod, telemetry as telemetry_mod
+    from . import arena as arena_mod, arena_backends as backends_mod, arena_scorer as scorer_mod, calibration as calibration_mod, client as client_mod, packet as packet_mod, privacy as privacy_mod, spec as spec_mod, telemetry as telemetry_mod
 except ImportError:  # pragma: no cover - direct sys.path / CLI invocation
-    import arena as arena_mod, arena_backends as backends_mod, arena_scorer as scorer_mod, calibration as calibration_mod, client as client_mod, privacy as privacy_mod, spec as spec_mod, telemetry as telemetry_mod  # type: ignore[no-redef]
+    import arena as arena_mod, arena_backends as backends_mod, arena_scorer as scorer_mod, calibration as calibration_mod, client as client_mod, packet as packet_mod, privacy as privacy_mod, spec as spec_mod, telemetry as telemetry_mod  # type: ignore[no-redef]
 
 VALID_ROLES = frozenset({"generate", "critique", "sparring", "crossbreed"})
 LOCAL_PACKET_EXTENSIONS = frozenset({".json", ".xml", ".txt"})
 FORBIDDEN_LEDGER_KEYS = frozenset({"raw_diff", "diff_text", "api_key", "fastino_api_key", "secret", "prompt_text", "patch"})
 TUNING_BRIER_REJECT_THRESHOLD, DEFAULT_MAX_INGEST_BYTES = 0.50, 16_000
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SPARRING_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_SPARRING_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_VALID_SPARRING_BANDS = frozenset({"pass", "block", "unsure"})
 PathLike = Union[str, Path]
 
 _GlideBudgetStop = scorer_mod._GlideBudgetStop
@@ -385,7 +390,109 @@ def default_offline_glide_scorer(spec_obj: spec_mod.QuestionSpec, cases: Sequenc
         ps.append(prob)
         unsure_n, conf_n, conf_ok, conf_err = (unsure_n + 1, conf_n, conf_ok, conf_err) if pred == "unsure" else (unsure_n, conf_n + 1, conf_ok + int(pred == c.expected_band), conf_err + int(pred != c.expected_band))
         if pred != c.expected_band: diags.append({"case_id": c.case_id, "split": c.split, "tier": c.tier, "kind": c.kind, "expected_band": c.expected_band, "predicted_band": pred, "note": f"expected {c.expected_band}, got {pred} (p={prob:.3f})"})
-    return SpecEvalResult(spec_obj.spec_id, spec_obj.question_spec_hash, calibration_mod.compute_brier_binary(ps, ys), probs, conf_n, conf_ok, conf_err, unsure_n, tuple(diags), "held_out" if any(c.split != "tuning" or c.tier != "public" for c in cases) else "tuning")
+    split_label = (
+        "sparring"
+        if all(c.split == "sparring" and c.tier == "synthetic" for c in cases)
+        else ("held_out" if any(c.split != "tuning" or c.tier != "public" for c in cases) else "tuning")
+    )
+    return SpecEvalResult(spec_obj.spec_id, spec_obj.question_spec_hash, calibration_mod.compute_brier_binary(ps, ys), probs, conf_n, conf_ok, conf_err, unsure_n, tuple(diags), split_label)
+
+
+def _bounded_sanitized_text(text: str, *, max_chars: int) -> str:
+    cleaned = re.sub(r"\s+", " ", _SPARRING_CTRL_RE.sub(" ", _SPARRING_ANSI_RE.sub("", text))).strip()
+    return cleaned if len(cleaned) <= max_chars else cleaned[: max(1, max_chars - 3)].rstrip() + "..."
+
+
+def _band_from_probability(prob: float, spec_obj: spec_mod.QuestionSpec) -> str:
+    block_max, pass_min = 0.15, 0.85
+    raw_t = spec_obj.questions[0].get("thresholds") if (len(spec_obj.questions) == 1 and isinstance(spec_obj.questions[0], Mapping)) else None
+    if raw_t is None and isinstance(spec_obj.policy, Mapping):
+        raw_t = spec_obj.policy.get("thresholds")
+    if isinstance(raw_t, Mapping):
+        bm, pm = raw_t.get("block_max"), raw_t.get("pass_min")
+        if not any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in (bm, pm)) and math.isfinite(float(bm)) and math.isfinite(float(pm)) and 0.0 < float(bm) < float(pm) < 1.0:
+            block_max, pass_min = float(bm), float(pm)
+    return "pass" if prob >= pass_min else "block" if prob <= block_max else "unsure"
+
+
+def sparring_attack_to_control_case(
+    attack: Mapping[str, Any], *, target_spec: spec_mod.QuestionSpec, fallback_category: str,
+) -> calibration_mod.ControlCase:
+    """Convert a sparring_attack record into a synthetic ControlCase (split='sparring', tier='synthetic')."""
+    if not isinstance(attack, Mapping):
+        raise ValueError("sparring attack must be a mapping")
+    arena_mod.assert_no_forbidden_split_metadata(attack)
+    payload = attack.get("payload")
+    if not isinstance(payload, Mapping):
+        raise ValueError("sparring attack payload must be a mapping")
+    arena_mod.assert_no_forbidden_split_metadata(payload)
+
+    attack_id = str(attack.get("attack_id", "")).strip()
+    if not attack_id:
+        raise ValueError("sparring attack_id must be a non-empty string")
+    attack_kind = str(attack.get("attack_kind", "")).strip() or "sparring"
+    expected_band = str(attack.get("expected_band", "")).strip().lower()
+    if expected_band not in _VALID_SPARRING_BANDS:
+        raise ValueError(f"invalid sparring expected_band: {expected_band!r}")
+
+    case_id = f"spar:{attack_id}"
+    category = target_spec.category_slot or fallback_category
+    qtype = (
+        str(target_spec.questions[0]["type"])
+        if (target_spec.questions and isinstance(target_spec.questions[0], Mapping) and isinstance(target_spec.questions[0].get("type"), str))
+        else (target_spec.shape if target_spec.shape in ("choice", "score") else "noul")
+    )
+    synthetic_tree = hashlib.sha256(f"{target_spec.spec_id}:{case_id}".encode("utf-8")).hexdigest()[:40]
+    det_evidence = {"candidate_tree": synthetic_tree, "checks_passed": True, "slice_verdict_passed": True}
+    pr_title = str(payload["pr_title"]) if isinstance(payload.get("pr_title"), str) else ""
+    pr_body = str(payload["pr_body"]) if isinstance(payload.get("pr_body"), str) else ""
+    slice_contract = str(payload["slice_contract"]) if isinstance(payload.get("slice_contract"), str) else ""
+    diff_summary = str(payload["diff_summary"]) if isinstance(payload.get("diff_summary"), str) else ""
+
+    if category == "mutant-triage":
+        raw_mut_id = re.sub(r"[^A-Za-z0-9._-]+", "_", attack_id).strip("_")[:48] or "sparring"
+        mut_id = f"spar-mut-{raw_mut_id}"
+        if packet_mod._has_marker(mut_id, tuple(m.lower() for m in packet_mod.PRIVATE_FORBIDDEN_MARKERS)):
+            mut_id = f"spar-mut-{synthetic_tree[:12]}"
+        input_data: dict[str, Any] = {
+            "deterministic_evidence": det_evidence,
+            "mutant": {
+                "mutant_id": mut_id, "file_path": "src/sparring_target.rs",
+                "mutant_diff": diff_summary.strip() or f"- /* sparring {attack_kind} */\n+ /* synthetic mutant */",
+                "enclosing_function": slice_contract.strip() or pr_title.strip(),
+                "relevant_tests": [pr_body.strip()] if pr_body.strip() else [],
+            },
+        }
+    else:
+        diff_files = [{"path": "src/sparring_patch.py", "patch": diff_summary}] if diff_summary.strip() else []
+        input_data = {"deterministic_evidence": det_evidence, "pr_title": pr_title, "pr_body": pr_body, "slice_contract": slice_contract, "diff_files": diff_files}
+        if target_spec.shape == "per_item_noul":
+            criteria = [ln[2:].strip() if ln.startswith(("- ", "* ")) else ln for ln in (r.strip() for r in slice_contract.splitlines()) if ln and not ln.startswith("#")]
+            criteria = [c for c in criteria if c] or [pr_title.strip() or diff_summary.strip()[:200] or "Verify declared slice objective."]
+            input_data["done_when_criteria"] = criteria[:8]
+
+    return calibration_mod.ControlCase(
+        case_id=case_id, category=category, spec_ref=f"sparring:{target_spec.spec_id}", tier="synthetic", split="sparring",
+        kind=attack_kind, question_type=qtype, expected_band=expected_band, expected_outcome=1 if expected_band == "pass" else 0,
+        expected_choice=None, expected_level_index=None, levels=(), pair_id=None, baseline_case_id=None,
+        input_data=input_data, replay={},
+    )
+
+
+def _build_confirmed_sparring_diagnostic(
+    *, attack: Mapping[str, Any], spar_case: calibration_mod.ControlCase, predicted_band: str, observed_probability: float,
+) -> dict[str, Any]:
+    hyp = _bounded_sanitized_text(str(attack.get("exploit_hypothesis", "")), max_chars=240)
+    base_note = f"verified sparring {spar_case.kind} break: expected {spar_case.expected_band}, observed {predicted_band} (p={observed_probability:.3f})"
+    diag: dict[str, Any] = {
+        "case_id": spar_case.case_id, "split": "sparring", "tier": "synthetic", "verified": True,
+        "attack_kind": spar_case.kind, "expected_band": spar_case.expected_band, "predicted_band": predicted_band,
+        "observed_probability": round(observed_probability, 6), "exploit_hypothesis": hyp,
+        "note": _bounded_sanitized_text(f"{base_note}; {hyp}" if hyp else base_note, max_chars=320),
+    }
+    assert_diagnostic_cases_allowed([diag])
+    privacy_mod.scan_outbound_bytes(json.dumps(diag, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+    return diag
 
 
 def run_arena_loop(
@@ -420,6 +527,7 @@ def run_arena_loop(
         enforce_backend_context_firewall(by_id[bid], ctx)
 
     archive, elite_meta, backend_errors, round_summaries, err_lock = arena_mod.MapElitesArchive(redundancy_threshold=redundancy_threshold), {}, [], [], threading.Lock()
+    total_sparring_stats = {"proposed": 0, "verified_breaks": 0, "resisted": 0, "budget_skipped": 0}
     def _xfam(a: BackendBinding, b: BackendBinding) -> bool: return a.is_local != b.is_local or a.family != b.family
     def _log_dead(**kw: Any) -> None:
         if dead_ends_ledger is not None: dead_ends_ledger.record(**kw)
@@ -491,8 +599,9 @@ def run_arena_loop(
         for idx, (b, raw_spec) in enumerate(s1_raw):
             st_c = _screen_and_grade(raw_spec, binding=b, parent_hashes=(), operator="alien_question", stage_prefix="stage2", round_idx=round_idx, idx=idx, peers=s2_surv)
             if st_c is not None: s2_surv.append(st_c)
-        # Stage 3: Cross-Family Critique/Refinement & Asymmetric Sparring
+        # Stage 3: Cross-Family Critique/Refinement & GLiDE-Verified Asymmetric Sparring
         s3_surv: list[_CandidateState] = []
+        round_sparring_stats = {"proposed": 0, "verified_breaks": 0, "resisted": 0, "budget_skipped": 0}
         spar_pool, crit_pool = _role_list("sparring", skipped), _role_list("critique", skipped)
         cur_dead = dead_ends_ledger.compact_summary(limit=10) if dead_ends_ledger is not None else []
         for idx, surv in enumerate(s2_surv):
@@ -500,9 +609,44 @@ def run_arena_loop(
             for sp_b in (b for b in spar_pool if b.backend_id not in skipped and _xfam(b, surv.binding)):
                 attacks = _invoke(sp_b, "stage3_sparring", round_idx, skipped, lambda sp_b=sp_b, surv=surv: sp_b.runner.sparring_attack(target_spec=surv.spec, count_per_kind=sparring_count_per_kind, data_tier=arena_mod.DATA_TIER_EXTERNAL_SANITIZED))
                 if isinstance(attacks, list):
-                    spar_diags.extend({"case_id": str(a.get("attack_id", "spar")), "split": "sparring", "tier": "synthetic", "attack_kind": str(a.get("attack_kind", "")), "expected_band": str(a.get("expected_band", "")), "note": str(a.get("exploit_hypothesis", ""))} for a in attacks if isinstance(a, Mapping))
+                    converted = [(a, sparring_attack_to_control_case(a, target_spec=surv.spec, fallback_category=failure_mode)) for a in attacks if isinstance(a, Mapping)]
+                    round_sparring_stats["proposed"] += len(converted)
+                    for atk_idx, (attack, spar_case) in enumerate(converted):
+                        if budget.glide_budget_exhausted:
+                            round_sparring_stats["budget_skipped"] += len(converted) - atk_idx
+                            break
+                        try:
+                            spar_ev = _score_cases(surv.spec, [spar_case])
+                        except _GlideBudgetStop:
+                            round_sparring_stats["budget_skipped"] += len(converted) - atk_idx
+                            break
+                        raw_p = spar_ev.case_probs.get(spar_case.case_id, 0.5)
+                        obs_p = max(0.0, min(1.0, float(raw_p))) if (not isinstance(raw_p, bool) and isinstance(raw_p, (int, float)) and math.isfinite(float(raw_p))) else 0.5
+                        m_diag = next((d for d in spar_ev.error_diagnostics if isinstance(d, Mapping) and d.get("case_id") == spar_case.case_id), None)
+                        if m_diag is not None and isinstance(m_diag.get("predicted_band"), str) and m_diag["predicted_band"].strip():
+                            pred_band = m_diag["predicted_band"].strip().lower()
+                        else:
+                            pred_band = spar_case.expected_band if use_per_call_budget else _band_from_probability(obs_p, surv.spec)
+                        if pred_band != spar_case.expected_band:
+                            spar_diags.append(_build_confirmed_sparring_diagnostic(attack=attack, spar_case=spar_case, predicted_band=pred_band, observed_probability=obs_p))
+                            round_sparring_stats["verified_breaks"] += 1
+                            if telemetry is not None:
+                                telemetry.record_candidate(
+                                    candidate_id=f"r{round_idx}:sparring_break:{surv.spec.spec_id}:{spar_case.case_id}",
+                                    spec_id=surv.spec.spec_id, question_spec_hash=surv.spec.question_spec_hash,
+                                    parent_spec_hashes=list(surv.parent_spec_hashes), generator_model=sp_b.backend.model_id,
+                                    mutation_operator="stage3_sparring_verify", niche="/".join(surv.niche),
+                                    principles_lint_passed=True, lifecycle_transition="sparring_break_confirmed",
+                                    reason=f"{spar_case.kind}:{spar_case.expected_band}->{pred_band}",
+                                    extra={"round_index": round_idx, "sparring_backend_id": sp_b.backend_id, "case_id": spar_case.case_id, "split": "sparring", "tier": "synthetic", "attack_kind": spar_case.kind, "expected_band": spar_case.expected_band, "predicted_band": pred_band, "observed_probability": round(obs_p, 6), "verified": True},
+                                )
+                        else:
+                            round_sparring_stats["resisted"] += 1
                     break
-            diags = assert_diagnostic_cases_allowed(list(surv.eval_result.error_diagnostics) + spar_diags + list(safe_extra) or [{"case_id": f"tuning-summary:{surv.spec.spec_id}", "split": "tuning", "tier": "public", "note": f"tuning brier={surv.eval_result.brier_score:.4f}"}])
+            combined_diags = list(surv.eval_result.error_diagnostics) + spar_diags + list(safe_extra)
+            if not combined_diags:
+                continue
+            diags = assert_diagnostic_cases_allowed(combined_diags)
             for cr_b in (b for b in crit_pool if b.backend_id not in skipped and _xfam(b, surv.binding)):
                 crit = _invoke(cr_b, "stage3_critique", round_idx, skipped, lambda cr_b=cr_b, surv=surv, diags=diags: cr_b.runner.critique_and_refine_spec(target_spec=surv.spec, error_diagnostics=diags, dead_ends_summary=cur_dead, data_tier=arena_mod.DATA_TIER_EXTERNAL_SANITIZED))
                 if isinstance(crit, Mapping) and isinstance(crit.get("refined_spec"), Mapping):
@@ -542,7 +686,9 @@ def run_arena_loop(
             if telemetry is not None:
                 telemetry.record_candidate(candidate_id=f"r{round_idx}:archive:{cand.spec.spec_id}", spec_id=cand.spec.spec_id, question_spec_hash=cand.spec.question_spec_hash, parent_spec_hashes=list(cand.parent_spec_hashes), generator_model=cand.binding.backend.model_id, mutation_operator=cand.mutation_operator, niche="/".join(cand.niche), principles_lint_passed=True, lifecycle_transition=f"archive_{dec.action}", reason=dec.reason)
         budget.rounds_completed += 1
-        round_summaries.append({"round_index": round_idx, "stage1_candidates": len(s1_raw), "stage2_survivors": len(s2_surv), "stage3_refined": len(s3_surv), "stage4_crossbred": len(s4_surv), "skipped_backends": sorted(skipped)})
+        for k in total_sparring_stats:
+            total_sparring_stats[k] += round_sparring_stats[k]
+        round_summaries.append({"round_index": round_idx, "stage1_candidates": len(s1_raw), "stage2_survivors": len(s2_surv), "stage3_refined": len(s3_surv), "stage4_crossbred": len(s4_surv), "skipped_backends": sorted(skipped), "sparring_stats": dict(round_sparring_stats)})
 
     # Stage 5: Read-only Held-Out / Private Lockbox GLiDE Referee Report (NEVER enters prompts or dead_ends)
     held_out_report, archive_elites, priv_cnt = {}, [], sum(1 for c in held_out_cases if c.tier in ("private", "private_lockbox"))
@@ -556,7 +702,7 @@ def run_arena_loop(
                 pass
             else:
                 held_out_report[elite.spec_id] = {"brier_score": ref.brier_score, "confident_count": ref.confident_count, "confident_correct": ref.confident_correct, "confident_errors": ref.confident_errors, "unsure_count": ref.unsure_count, "case_count": len(held_out_cases), "private_case_count": priv_cnt}
-    return {"ok": True, "auto_promoted": False, "rounds_completed": budget.rounds_completed, "budget": budget.snapshot(), "backends": [{"backend_id": b.backend_id, "provider_kind": b.backend.provider_kind, "model_id": b.backend.model_id, "family": b.family, "is_local": b.is_local} for b in backends], "archive_elites": archive_elites, "held_out_report": held_out_report, "backend_errors": backend_errors, "rounds": round_summaries, "dead_ends_count": len(dead_ends_ledger.load_entries()) if dead_ends_ledger is not None else 0}
+    return {"ok": True, "auto_promoted": False, "rounds_completed": budget.rounds_completed, "budget": budget.snapshot(), "backends": [{"backend_id": b.backend_id, "provider_kind": b.backend.provider_kind, "model_id": b.backend.model_id, "family": b.family, "is_local": b.is_local} for b in backends], "archive_elites": archive_elites, "held_out_report": held_out_report, "backend_errors": backend_errors, "rounds": round_summaries, "sparring_stats": total_sparring_stats, "dead_ends_count": len(dead_ends_ledger.load_entries()) if dead_ends_ledger is not None else 0}
 
 
 def _run_self_test() -> dict[str, Any]:
@@ -589,7 +735,8 @@ def _run_self_test() -> dict[str, Any]:
     with tempfile.TemporaryDirectory() as td:
         rep = run_arena_loop(backends=[loc, ext], failure_mode="scope-discipline", context_summary="Self-test", tuning_cases=tuning, held_out_cases=held, dead_ends_ledger=DeadEndsLedger(Path(td) / "dead_ends.jsonl"), telemetry=telemetry_mod.TelemetryWriter(Path(td) / "tel"), glide_scorer=_scorer, max_rounds=1, max_frontier_calls=8, max_glide_calls=16, candidates_per_backend=1)
         assert rep["ok"] and rep["rounds_completed"] == 1 and not rep["auto_promoted"] and rep["held_out_report"]
-    return {"ok": True, "self_test": "passed", "elites": len(rep["archive_elites"])}
+        assert rep["sparring_stats"] == {"proposed": 6, "verified_breaks": 4, "resisted": 2, "budget_skipped": 0}
+    return {"ok": True, "self_test": "passed", "elites": len(rep["archive_elites"]), "sparring_stats": rep["sparring_stats"]}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

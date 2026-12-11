@@ -109,9 +109,18 @@ class SpecsAndThresholdsTests(unittest.TestCase):
         pol = checks.load_thresholds()
         self.assertEqual(pol.calibrated_model, "glide_ro27")
         self.assertIn("mutant-triage", pol.categories)
-        self.assertEqual(pol.for_category("mutant-triage"), checks.ConfidenceBands(block_max=0.15, pass_min=0.85))
+        self.assertEqual(
+            pol.for_category("mutant-triage"),
+            checks.ConfidenceBands(block_max=0.15, pass_min=0.85, max_l1_shift=0.20),
+        )
+        self.assertEqual(
+            pol.for_category("mutant-triage").to_dict(),
+            {"block_max": 0.15, "pass_min": 0.85, "max_l1_shift": 0.2},
+        )
         for slot in checks.CATEGORY_SLOTS:
             self.assertIn(slot, pol.categories)
+            self.assertIsNone(pol.for_category(slot).max_l1_shift)
+            self.assertNotIn("max_l1_shift", pol.for_category(slot).to_dict())
 
     def test_all_seven_shipped_specs_pass_principles_lint(self) -> None:
         proc = subprocess.run(
@@ -414,6 +423,113 @@ class MutantTriageTests(unittest.TestCase):
             self.assertEqual(res.exit_code, 2)
             self.assertEqual(res.error_code, "spec_lint_failed")
             self.assertEqual(len(calls), 0)
+
+
+class DualOrderConsensusTests(unittest.TestCase):
+    ALLOWED = mutant_triage.REQUIRED_MUTANT_OPTIONS
+    VMAP = {"real_test_gap": "block", "equivalent_mutant": "pass", "unreachable_code": "pass", "uncertain": "unsure"}
+    BANDS = checks.ConfidenceBands(block_max=0.15, pass_min=0.85, max_l1_shift=0.20)
+
+    @staticmethod
+    def _ans(choice: str, rtg: float, eq: float, unr: float, unc: float) -> dict[str, Any]:
+        probs = {"real_test_gap": rtg, "equivalent_mutant": eq, "unreachable_code": unr, "uncertain": unc}
+        return {"type": "choice", "choice": choice, "confidence": float(probs.get(choice, 0.0)), "probabilities": probs}
+
+    def test_compute_prob_l1_and_perturbation_spec_hash(self) -> None:
+        p1 = {"real_test_gap": 0.02, "equivalent_mutant": 0.94, "unreachable_code": 0.02, "uncertain": 0.02}
+        p2 = {"real_test_gap": 0.02, "equivalent_mutant": 0.84, "unreachable_code": 0.12, "uncertain": 0.02}
+        self.assertEqual(mutant_triage.compute_prob_l1(p1, p1), 0.0)
+        self.assertAlmostEqual(mutant_triage.compute_prob_l1(p1, p2), 0.20, places=12)
+        self.assertEqual(mutant_triage.compute_prob_l1(p1, p2), mutant_triage.compute_prob_l1(p2, p1))
+        self.assertAlmostEqual(mutant_triage.compute_prob_l1({"a": 1.0, "b": 0.0}, {"a": 0.0, "b": 1.0}), 2.0, places=12)
+        self.assertAlmostEqual(mutant_triage.compute_prob_l1({"a": 0.75}, {"b": 0.25}), 1.0, places=12)
+        for bad_a in ({"a": True}, {"a": -0.1}, {"a": 1.1}, {"a": float("nan")}, {"a": float("inf")}, {"a": 10**400}, {"": 0.5}, "bad"):
+            with self.assertRaises(ValueError):
+                mutant_triage.compute_prob_l1(bad_a, {"a": 0.5})  # type: ignore[arg-type]
+
+        canon = ("real_test_gap", "equivalent_mutant", "unreachable_code", "uncertain")
+        rev = tuple(reversed(canon))
+        h1 = mutant_triage.perturbation_spec_hash(canon, rev)
+        self.assertEqual(h1, mutant_triage.perturbation_spec_hash(list(canon), list(rev)))
+        self.assertEqual(len(h1), 64)
+        self.assertNotEqual(h1, mutant_triage.perturbation_spec_hash(canon, canon))
+        self.assertNotEqual(h1, mutant_triage.perturbation_spec_hash(canon, rev, op="cyclic_option_order"))
+        for bad_args in (("abcd", rev, "reverse_option_order"), ((), rev, "reverse_option_order"), (canon, (), "reverse_option_order"), (canon, rev, " "), ((canon[0], ""), rev, "reverse_option_order")):
+            with self.assertRaises(ValueError):
+                mutant_triage.perturbation_spec_hash(bad_args[0], bad_args[1], op=bad_args[2])  # type: ignore[arg-type]
+
+    def test_consensus_decision_table(self) -> None:
+        exact_bands = checks.ConfidenceBands(block_max=0.15, pass_min=0.85, max_l1_shift=0.25)
+        zero_bands = checks.ConfidenceBands(block_max=0.15, pass_min=0.85, max_l1_shift=0.0)
+        hi_eq = self._ans("equivalent_mutant", 0.02, 0.92, 0.03, 0.03)
+        lo_eq = self._ans("equivalent_mutant", 0.04, 0.84, 0.06, 0.06)
+        c_one = self._ans("equivalent_mutant", 0.0, 1.0, 0.0, 0.0)
+        unc = self._ans("uncertain", 0.01, 0.01, 0.02, 0.96)
+
+        # (name, canon_ans, rev_ans, bands, want_band, want_conc, want_chosen, want_flip, want_l1_ex, want_reason)
+        table = [
+            ("agreed_pass_eq", self._ans("equivalent_mutant", 0.02, 0.94, 0.02, 0.02), self._ans("equivalent_mutant", 0.03, 0.90, 0.04, 0.03), self.BANDS, "pass", "success", "equivalent_mutant", False, False, "agreed_pass"),
+            ("agreed_pass_unr", self._ans("unreachable_code", 0.02, 0.02, 0.94, 0.02), self._ans("unreachable_code", 0.03, 0.04, 0.90, 0.03), self.BANDS, "pass", "success", "unreachable_code", False, False, "agreed_pass"),
+            ("agreed_block", self._ans("real_test_gap", 0.93, 0.02, 0.03, 0.02), self._ans("real_test_gap", 0.90, 0.04, 0.03, 0.03), self.BANDS, "block", "failure", "real_test_gap", False, False, "agreed_block"),
+            ("cross_pass_disagree", self._ans("equivalent_mutant", 0.01, 0.95, 0.02, 0.02), self._ans("unreachable_code", 0.01, 0.02, 0.95, 0.02), self.BANDS, "unsure", "failure", None, True, True, "order_disagreement"),
+            ("perm_flip_pass_block", self._ans("equivalent_mutant", 0.02, 0.94, 0.02, 0.02), self._ans("real_test_gap", 0.92, 0.04, 0.02, 0.02), self.BANDS, "unsure", "failure", None, True, True, "order_disagreement"),
+            ("exact_l1_at_cap", c_one, self._ans("equivalent_mutant", 0.0, 0.875, 0.125, 0.0), exact_bands, "pass", "success", "equivalent_mutant", False, False, "agreed_pass"),
+            ("exact_l1_over_cap", c_one, self._ans("equivalent_mutant", 0.0, 0.874, 0.126, 0.0), exact_bands, "unsure", "failure", "equivalent_mutant", False, True, "l1_shift_exceeded"),
+            ("zero_l1_exact_pass", c_one, c_one, zero_bands, "pass", "success", "equivalent_mutant", False, False, "agreed_pass"),
+            ("zero_l1_tiny_shift", c_one, self._ans("equivalent_mutant", 0.0, 0.999999, 0.000001, 0.0), zero_bands, "unsure", "failure", "equivalent_mutant", False, True, "l1_shift_exceeded"),
+            ("block_l1_exceeded", self._ans("real_test_gap", 0.98, 0.01, 0.005, 0.005), self._ans("real_test_gap", 0.86, 0.13, 0.005, 0.005), self.BANDS, "unsure", "failure", "real_test_gap", False, True, "l1_shift_exceeded"),
+            ("asym_canon_hi_rev_lo", hi_eq, lo_eq, self.BANDS, "unsure", "failure", "equivalent_mutant", True, False, "low_confidence"),
+            ("asym_canon_lo_rev_hi", lo_eq, hi_eq, self.BANDS, "unsure", "failure", "equivalent_mutant", True, False, "low_confidence"),
+            ("both_low_conf", lo_eq, lo_eq, self.BANDS, "unsure", "failure", "equivalent_mutant", False, False, "low_confidence"),
+            ("agreed_uncertain", unc, unc, self.BANDS, "unsure", "failure", "uncertain", False, False, "agreed_uncertain"),
+        ]
+        for name, ans_c, ans_r, bands, w_band, w_conc, w_chosen, w_flip, w_l1_ex, w_reason in table:
+            with self.subTest(case=name):
+                dec = mutant_triage.resolve_dual_order_consensus(
+                    ans_c, ans_r, allowed_options=self.ALLOWED, verdict_map=self.VMAP, thresholds=bands,
+                )
+                self.assertEqual((dec.band, dec.check_conclusion, dec.chosen_option), (w_band, w_conc, w_chosen))
+                self.assertEqual((dec.decision_flipped, dec.l1_shift_exceeded, dec.consensus_reason), (w_flip, w_l1_ex, w_reason))
+                self.assertIsNone(dec.error_code)
+                self.assertIsNotNone(dec.delta_prob_l1)
+                json.dumps(dec.to_dict(), allow_nan=False)
+
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            dec.band = "block"  # type: ignore[misc]
+
+        # Malformed answers on canonical, reversed, or both fail closed with non-None error_code
+        good = self._ans("equivalent_mutant", 0.02, 0.94, 0.02, 0.02)
+        bad_sum = self._ans("equivalent_mutant", 0.1, 0.2, 0.1, 0.1)
+        bad_inc = self._ans("equivalent_mutant", 0.90, 0.04, 0.03, 0.03)
+        for label, ans_c, ans_r, want_err, want_l1_none in (
+            ("canon_missing", None, good, "malformed_choice_response", True),
+            ("rev_bad_sum", good, bad_sum, "malformed_probabilities", True),
+            ("rev_inconsistent", good, bad_inc, "inconsistent_choice_probabilities", False),
+            ("both_bad", None, bad_sum, "malformed_choice_response", True),
+        ):
+            with self.subTest(malformed=label):
+                dec_m = mutant_triage.resolve_dual_order_consensus(
+                    ans_c, ans_r, allowed_options=self.ALLOWED, verdict_map=self.VMAP, thresholds=self.BANDS,
+                )
+                self.assertEqual((dec_m.band, dec_m.check_conclusion, dec_m.chosen_option), ("unsure", "failure", None))
+                self.assertEqual((dec_m.error_code, dec_m.consensus_reason), (want_err, "malformed_answer"))
+                self.assertEqual(dec_m.delta_prob_l1 is None, want_l1_none)
+
+        # Missing or invalid max_l1_shift / thresholds fails closed with ThresholdPolicyError (exit 3)
+        for bad_th, bad_ov in (
+            (checks.ConfidenceBands(0.15, 0.85, max_l1_shift=None), None),
+            (checks.ConfidenceBands(0.15, 0.85, max_l1_shift=2.0), None),
+            (checks.ConfidenceBands(0.15, 0.85, max_l1_shift=-0.1), None),
+            (checks.ConfidenceBands(0.15, float("nan"), max_l1_shift=0.20), None),
+            (self.BANDS, True),
+            (self.BANDS, 10**400),
+        ):
+            with self.assertRaises(checks.ThresholdPolicyError) as ctx:
+                mutant_triage.resolve_dual_order_consensus(
+                    good, good, allowed_options=self.ALLOWED, verdict_map=self.VMAP,
+                    thresholds=bad_th, max_l1_shift=bad_ov,  # type: ignore[arg-type]
+                )
+            self.assertEqual(ctx.exception.exit_code, 3)
 
 
 class CalibrationMathAndHarnessTests(unittest.TestCase):

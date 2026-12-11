@@ -57,9 +57,13 @@ class SpecLintError(ValueError):
 class ConfidenceBands:
     block_max: float
     pass_min: float
+    max_l1_shift: float | None = None
 
     def to_dict(self) -> dict[str, float]:
-        return {"block_max": self.block_max, "pass_min": self.pass_min}
+        out: dict[str, float] = {"block_max": self.block_max, "pass_min": self.pass_min}
+        if self.max_l1_shift is not None:
+            out["max_l1_shift"] = self.max_l1_shift
+        return out
 
 
 @dataclass(frozen=True)
@@ -90,6 +94,7 @@ class QuestionVerdict:
 
     def to_dict(self) -> dict[str, Any]:
         out = asdict(self)
+        out["thresholds"] = self.thresholds.to_dict()
         for opt in ("criterion_index", "criterion_text"):
             if out.get(opt) is None:
                 out.pop(opt, None)
@@ -116,7 +121,11 @@ class CategoryVerdict:
     request_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {**asdict(self), "questions": [q.to_dict() for q in self.questions]}
+        return {
+            **asdict(self),
+            "thresholds": self.thresholds.to_dict(),
+            "questions": [q.to_dict() for q in self.questions],
+        }
 
 
 @dataclass(frozen=True)
@@ -154,9 +163,24 @@ class NoulSuiteResult:
         return {**asdict(self), "categories": {k: v.to_dict() for k, v in self.categories.items()}}
 
 
+def _validate_max_l1_shift(raw: Any, label: str = "max_l1_shift") -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ThresholdPolicyError(f"{label} must be a finite number")
+    try:
+        fl1 = float(raw)
+    except OverflowError as exc:
+        raise ThresholdPolicyError(f"{label} overflows float") from exc
+    if not (math.isfinite(fl1) and 0.0 <= fl1 < 2.0):
+        raise ThresholdPolicyError(f"{label} requires 0.0 <= max_l1_shift < 2.0 (got {fl1})")
+    return 0.0 if fl1 == 0.0 else fl1
+
+
 def _parse_bands(raw: Any, label: str) -> ConfidenceBands:
-    if not isinstance(raw, Mapping) or set(raw.keys()) != {"block_max", "pass_min"}:
-        raise ThresholdPolicyError(f"{label} must define exactly block_max and pass_min")
+    if not isinstance(raw, Mapping):
+        raise ThresholdPolicyError(f"{label} must be a mapping with block_max and pass_min")
+    keys = set(raw.keys())
+    if not {"block_max", "pass_min"}.issubset(keys) or not keys.issubset({"block_max", "pass_min", "max_l1_shift"}):
+        raise ThresholdPolicyError(f"{label} must define block_max and pass_min (with optional max_l1_shift)")
     bmax, pmin = raw["block_max"], raw["pass_min"]
     if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in (bmax, pmin)):
         raise ThresholdPolicyError(f"{label} bounds must be finite numbers")
@@ -166,7 +190,8 @@ def _parse_bands(raw: Any, label: str) -> ConfidenceBands:
         raise ThresholdPolicyError(f"{label} bounds overflow float") from exc
     if not (math.isfinite(fb) and math.isfinite(fp) and 0.0 < fb < fp < 1.0):
         raise ThresholdPolicyError(f"{label} requires 0.0 < block_max < pass_min < 1.0 (got {fb}, {fp})")
-    return ConfidenceBands(block_max=fb, pass_min=fp)
+    max_l1_shift = _validate_max_l1_shift(raw["max_l1_shift"], f"{label}.max_l1_shift") if "max_l1_shift" in raw else None
+    return ConfidenceBands(block_max=fb, pass_min=fp, max_l1_shift=max_l1_shift)
 
 
 def load_thresholds(policy_path: Union[PathLike, None] = None) -> ThresholdPolicy:
