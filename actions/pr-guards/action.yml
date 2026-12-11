@@ -19,6 +19,10 @@ inputs:
     description: Pull request head commit SHA (github.event.pull_request.head.sha)
     required: false
     default: ""
+  mode:
+    description: "Guard subset to run: 'all' (default), 'static' (zero-execution mixed-PR + epic-completeness), or 'test-ledger' (base-vs-head test ledger)"
+    required: false
+    default: "all"
 runs:
   using: composite
   steps:
@@ -29,4 +33,5 @@ runs:
         JUDGE_BASE_SHA: ${{ inputs.base-sha }}
         JUDGE_PR_NUMBER: ${{ inputs.pr-number }}
         JUDGE_PR_HEAD_SHA: ${{ inputs.pr-head-sha }}
+        JUDGE_PR_GUARDS_MODE: ${{ inputs.mode }}
       run: '"$GITHUB_ACTION_PATH/run.sh"'
