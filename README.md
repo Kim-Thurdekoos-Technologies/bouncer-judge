@@ -7,19 +7,25 @@ used by a change, start with that revision of Bouncer's caller and follow both p
 
 ## How it works
 
-Bouncer calls the judge on pull requests, pushes to `main`, and merge-group events. Two jobs
-check the candidate checkout on GitHub-hosted ARM64 Linux runners with read-only contents access.
+Bouncer calls the judge on pull requests, pushes to `main`, and merge-group events. Every job runs
+on GitHub-hosted Linux runners with minimal permissions, starting with a zero-execution preflight
+gate:
 
-- **judge / checks** compares the core protected files under `actions/judge/files/` (Rust/CI
-  config, `CODEOWNERS`, `scripts/ci.sh`, `scripts/status.sh`, `scripts/tree-hash.sh`, and
+- **judge / outer-gate** runs first with `contents: read` only and executes zero candidate Rust or
+  shell code. It compares the core protected files under `actions/judge/files/` (Rust/CI config,
+  `CODEOWNERS`, `scripts/ci.sh`, `scripts/status.sh`, `scripts/tree-hash.sh`, and
   `scripts/issue-check.sh`), verifies `Cargo.toml` workspace lints/package/profile policy and
-  member crate `[lints] workspace = true` inheritance, and verifies `.github/workflows/ci.yml`
-  against the judge caller template. The comparator rejects symlinks and reports `MISSING`,
-  `DIFFERENT`, or `UNKNOWN` for extra files under `.cargo/` or `.config/`. Developer helper
-  scripts and `scripts/tests/*` stay unlocked so tooling fixes ship with their own tests in one
-  PR. Once the comparison passes, the job installs the toolchain, fetches locked dependencies,
-  runs the PR guards (`actions/pr-guards/` — keeping product, planning, and governance lanes
-  separate, checking epic completeness, and detecting deleted or newly `#[ignore]`d Rust tests
+  member crate `[lints] workspace = true` inheritance, verifies `.github/workflows/ci.yml`
+  against the judge caller template, and runs the static PR guards (`actions/pr-guards/` in
+  `static` mode — keeping product, planning, and governance lanes separate and checking epic
+  completeness). The comparator rejects symlinks and reports `MISSING`, `DIFFERENT`, or `UNKNOWN`
+  for extra files under `.cargo/` or `.config/`. Developer helper scripts and `scripts/tests/*`
+  stay unlocked so tooling fixes ship with their own tests in one PR. On success, `outer-gate`
+  outputs the verified `candidate-tree` git tree hash; on failure, downstream untrusted jobs
+  (`checks`, `slice-worker`) are skipped and `judge / verdict` fails immediately.
+- **judge / checks** depends on `outer-gate`, verifies its checkout matches `candidate-tree`,
+  installs the toolchain, fetches locked dependencies, runs the deleted/ignored test ledger
+  (`actions/pr-guards/` in `test-ledger` mode — detecting deleted or newly `#[ignore]`d Rust tests
   or doctests against base unless exempted by Mia in `actions/pr-guards/policy/test-exceptions.json`),
   and runs `scripts/ci.sh --force` in Bouncer.
 - **judge / slice-worker** & **judge / slice-verdict** enforce the strict deterministic slice
@@ -27,12 +33,14 @@ check the candidate checkout on GitHub-hosted ARM64 Linux runners with read-only
   strength verification) on product PRs (`crates/`, `Cargo.toml`, `Cargo.lock`, `*.rs`), while
   planning-only and governance/docs/tooling PRs use GitHub's native owner-review gate
   (`bouncer-require-owner-review`) without requiring per-PR approval commits in `bouncer-judge`.
-  Rare product-PR overrides use a native `@athurdekoos` `APPROVED` review containing
-  `Override-slice: <reason>` on the exact head commit.
+  `slice-worker` depends on `outer-gate` and verifies its checkout matches `candidate-tree` before
+  running candidate tests. Rare product-PR overrides use a native `@athurdekoos` `APPROVED` review
+  containing `Override-slice: <reason>` on the exact head commit.
 - **judge / workflows** runs zizmor against the candidate's workflow files. Its findings appear
   in that job's log.
-- **judge / verdict** is the check required on Bouncer's `main`. It passes only when both jobs
-  succeed. The separate issue-sync and advisory workflows operate outside this verdict.
+- **judge / verdict** is the check required on Bouncer's `main`. It passes only when `outer-gate`,
+  `checks`, `workflows`, `slice-worker`, and `slice-verdict` all succeed. The separate issue-sync
+  and advisory workflows operate outside this verdict.
 
 [Judge workflow](.github/workflows/judge.yml) · [Comparator](actions/judge/compare.sh) · [Bouncer operations](https://github.com/Kim-Thurdekoos-Technologies/bouncer/blob/main/docs/development.md#github)
 
