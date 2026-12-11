@@ -37,3 +37,8 @@ pr *args:
 # List open non-bot pull requests from bottom to top of each stack.
 stack:
     scripts/stack.sh list
+
+# Live deterministic ASCII workflow dashboard for agent worktrees and open PRs.
+[positional-arguments]
+watch *args:
+    python3 -B scripts/watch-agents.py "$@"

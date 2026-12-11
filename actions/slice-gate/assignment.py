@@ -12,7 +12,7 @@ PLANNING_ISSUE_RE = re.compile(
     r"^issues/([a-z0-9][a-z0-9-]*)/(epic|[0-9]{2}-[a-z0-9][a-z0-9-]*)\.md$"
 )
 SLICE_PATH_RE = re.compile(r"^issues/[a-z0-9][a-z0-9-]*/[0-9]{2}-[a-z0-9][a-z0-9-]*\.md$")
-CLOSES_SLICE_RE = re.compile(r"^Closes-slice:\s*(\S+)\s*$", re.MULTILINE)
+CLOSES_SLICE_RE = re.compile(r"^Closes-slice:[ \t]*(\S+)[ \t]*\r?$", re.MULTILINE)
 OVERRIDE_SLICE_RE = re.compile(r"^Override-slice:\s*(\S.*?)\s*$", re.MULTILINE)
 DOCS_ONLY_RE = re.compile(r"^(docs/.*|README\.md)$")
 PRODUCT_RE = re.compile(r"^(crates/.*|Cargo\.toml|Cargo\.lock|.*\.rs)$")
@@ -143,6 +143,23 @@ def _find_native_github_override(
     return None
 
 
+def _parse_completed_slices(judge_policy: dict[str, Any]) -> set[str]:
+    """Validate and return completed_slices from judge_policy, failing closed on malformed entries."""
+    if "completed_slices" not in judge_policy:
+        return set()
+    raw = judge_policy["completed_slices"]
+    if not isinstance(raw, list):
+        raise AssignmentError("judge_policy.completed_slices must be a list of slice paths")
+    completed: set[str] = set()
+    for idx, entry in enumerate(raw):
+        if not isinstance(entry, str) or not SLICE_PATH_RE.fullmatch(entry):
+            raise AssignmentError(
+                f"malformed completed_slices entry at index {idx}: {entry!r}"
+            )
+        completed.add(entry)
+    return completed
+
+
 def resolve_pr_assignment(
     *,
     event_name: str,
@@ -163,6 +180,8 @@ def resolve_pr_assignment(
     """Resolve and verify authorization for one constituent PR."""
     if event_name not in ("pull_request", "merge_group", "push"):
         raise AssignmentError(f"unsupported event_name: {event_name!r}")
+
+    completed = _parse_completed_slices(judge_policy)
 
     classification, planning_epics = classify_changes(changed_paths, deleted_paths)
 
@@ -282,7 +301,7 @@ def resolve_pr_assignment(
             raise AssignmentError(
                 f"implementation PR #{pr_number} has no protected assignment and no Closes-slice trailer"
             )
-        if not SLICE_PATH_RE.match(requested):
+        if not SLICE_PATH_RE.fullmatch(requested):
             raise AssignmentError(f"invalid slice path in Closes-slice: {requested!r}")
         slice_path = requested
         planning_sha = main_sha
@@ -309,7 +328,6 @@ def resolve_pr_assignment(
                     f"slice {slice_path!r} cannot be bound on {event_name}: "
                     f"GitHub issue state is {state!r}, expected 'open'"
                 )
-            completed = {str(p) for p in judge_policy.get("completed_slices", [])}
             if slice_path in completed:
                 raise AssignmentError(
                     f"slice {slice_path!r} already landed on main; closed-slice replay is forbidden"
