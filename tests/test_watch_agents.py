@@ -2014,6 +2014,7 @@ class WatchAgentsTests(unittest.TestCase):
             ("checks.txt", "==> bash -n\ncheck: PASS\n"),
             ("checks.out", "==> bash -n\ncheck: PASS\n"),
             ("checks.log", "==> bash -n\ncheck: PASS\n"),
+            ("check.txt", "==> bash -n\ncheck: PASS\n==> eval\neval: PASS\n"),
             ("check.txt", "==> bash -n\ncheck: PASS\n==> eval\neval: PASS (offline)\n"),
             ("checks.txt", "==> bash -n\ncheck: PASS\n==> eval\neval: PASS (offline)\n\n"),
         ):
@@ -2031,6 +2032,7 @@ class WatchAgentsTests(unittest.TestCase):
             ("check_stale_then_eval_pass", "check: PASS\ncheck: STALE\neval: PASS (offline)\n"),
             ("trailing_error", "check: PASS\nTraceback: boom\n"),
             ("commented_pass", "# check: PASS\n"),
+            ("eval_pass_prefix_spoof", "check: PASS\neval: PASS_FOO\n"),
         ):
             clear_logs()
             (tdir / "checks.txt").write_text(body, encoding="utf-8")
@@ -2054,6 +2056,100 @@ class WatchAgentsTests(unittest.TestCase):
         row_auth = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
         assert row_auth is not None
         self.assertEqual((row_auth.check, row_auth.passed), ("[ ]", "[ ]"))
+
+    def test_post_fetch_merged_worktrees_zero_commits_ahead_and_bot_unknown_poll(self) -> None:
+        # Worktree A (s105-style): 1 round, check.txt + eval: PASS (offline), verdict.md = MERGE, tmux live
+        wt_a = self._add_worktree("s105-dual-order-exec")
+        h_a, t_a = self._commit_file(wt_a, "a.txt", "a1\n", "a1")
+        dir_a = wt_a / ".judge-dev" / "review" / t_a
+        dir_a.mkdir(parents=True)
+        (dir_a / "check.txt").write_text("==> bash -n\ncheck: PASS\neval: PASS (offline)\n", encoding="utf-8")
+        (dir_a / "verdict.md").write_text("# Merge Review Verdict: MERGE\n", encoding="utf-8")
+
+        # Worktree B (s30/s54-style): 2 rounds (prior_review=True), check.log, verdict.md = MERGE, tmux dead
+        wt_b = self._add_worktree("s30-replay-guard")
+        _, t_b1 = self._commit_file(wt_b, "b.txt", "b1\n", "b1")
+        dir_b1 = wt_b / ".judge-dev" / "review" / t_b1
+        dir_b1.mkdir(parents=True)
+        (dir_b1 / "verdict.md").write_text("- **Verdict:** MERGE AFTER FIXES\n", encoding="utf-8")
+        h_b, t_b2 = self._commit_file(wt_b, "b.txt", "b2\n", "b2")
+        dir_b2 = wt_b / ".judge-dev" / "review" / t_b2
+        dir_b2.mkdir(parents=True)
+        (dir_b2 / "check.log").write_text("check: PASS\n", encoding="utf-8")
+        (dir_b2 / "verdict.md").write_text("# Merge Review Verdict: MERGE\n", encoding="utf-8")
+
+        # Worktree C (s40-style): merged PR with NO local .judge-dev/review/ markers
+        wt_c = self._add_worktree("s40-outer-gate")
+        h_c, _ = self._commit_file(wt_c, "c.txt", "c1\n", "c1")
+
+        # Merge all 3 branches into main and advance origin/main ref so rev-list --count origin/main..HEAD == 0
+        for br in ("s105-dual-order-exec", "s30-replay-guard", "s40-outer-gate"):
+            git(self.repo, "merge", "--no-ff", "-q", "-m", f"Merge {br}", br)
+        main_tip = git(self.repo, "rev-parse", "main")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", main_tip)
+        for wt in (wt_a, wt_b, wt_c):
+            self.assertEqual(git(wt, "rev-list", "--count", "origin/main..HEAD"), "0")
+
+        closed_prs = [
+            make_closed_pr(136, branch="s105-dual-order-exec", title="Dual order (#105)", head_oid=h_a, state="MERGED"),
+            make_closed_pr(123, branch="s30-replay-guard", title="Replay guard (#30)", head_oid=h_b, state="MERGED"),
+            make_closed_pr(125, branch="s40-outer-gate", title="Outer gate (#40)", head_oid=h_c, state="MERGED"),
+        ]
+        rows = watch.collect_rows(
+            self.repo, [], "ok", {"judge-s105-dual-order-exec"}, closed_prs=closed_prs
+        )
+        by_branch = {r.branch: r for r in rows}
+
+        r_a = by_branch["s105-dual-order-exec"]
+        self.assertEqual(r_a.commits_ahead, 0)
+        self.assertEqual(
+            (r_a.code, r_a.check, r_a.review, r_a.passed, r_a.pr, r_a.merge_green, r_a.now),
+            ("[x]", "[x]", "[x]", "[x]", "[x]", "DONE", "MERGED #136 (rm wt)"),
+        )
+
+        r_b = by_branch["s30-replay-guard"]
+        self.assertEqual(r_b.commits_ahead, 0)
+        self.assertEqual(r_b.cycles, 2)
+        self.assertEqual(
+            (r_b.code, r_b.check, r_b.review, r_b.passed, r_b.pr, r_b.merge_green, r_b.now),
+            ("[x]", "[x]", "[x]", "[x]", "[x]", "DONE", "MERGED #123 (rm wt)"),
+        )
+
+        r_c = by_branch["s40-outer-gate"]
+        self.assertEqual(r_c.commits_ahead, 0)
+        self.assertEqual(
+            (r_c.code, r_c.check, r_c.review, r_c.passed, r_c.pr, r_c.merge_green, r_c.now),
+            ("[x]", "[ ]", "[ ]", "[ ]", "[x]", "DONE", "MERGED #125 (rm wt)"),
+        )
+
+        rendered = watch.render_dashboard(
+            rows, now_label="22:30:00 PST", gh_status="ok", gh_age=1.0, interactive=True, use_color=False
+        )
+        self.assertEqual({len(ln) for ln in rendered.splitlines()}, {116}, rendered)
+        self.assertIn("0/3 PR OPEN  |  0/3 MERGE GREEN  |  3 MERGED", rendered)
+        self.assertNotIn("ACTIVE", rendered)
+
+        # CLSD row with failure/active stage tokens must also be excluded from header ACTIVE count
+        clsd_row = watch.AgentRow("s127", "s127-closed", "#127", True, "[!]", "[!]", "[ ]", "[ ]", "[!]", 1, "CLSD", "CLOSED #127 (rm wt)", 127, head_oid="a" * 40)
+        rendered_clsd = watch.render_dashboard(
+            rows + [clsd_row], now_label="22:30:00 PST", gh_status="ok", gh_age=1.0, interactive=True, use_color=False
+        )
+        self.assertNotIn("ACTIVE", rendered_clsd)
+
+        # poll_due ignores bot PR with mergeable == UNKNOWN (does not shorten gh_interval to 5s)
+        st = watch.LiveState(offline=False, sbx_enabled=False)
+        ns = watch.argparse.Namespace(interval=2.0, gh_interval=15.0, sbx_interval=15.0, sandbox="sbx")
+        started: list[str] = []
+        st.start_fetch = lambda kind, _tgt: started.append(kind)  # type: ignore[method-assign]
+        with st.lock:
+            st.gh_status = "ok"
+            st.gh_dirty, st.local_dirty = False, False
+            st.gh_updated_at, st.local_updated_at = 100.0, 100.0
+            st.prs = [make_pr(999, branch="dependabot/bump", head_oid="d" * 40, mergeable="UNKNOWN", is_bot=True)]
+        st.poll_due(106.0, self.repo, ns)
+        self.assertNotIn("gh", started)
+        st.poll_due(115.5, self.repo, ns)
+        self.assertIn("gh", started)
 
 
 if __name__ == "__main__":

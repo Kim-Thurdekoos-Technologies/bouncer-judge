@@ -124,7 +124,7 @@ def parse_legacy_check_pass(tree_dir: pathlib.Path) -> bool:
                     continue
                 if pass_idx == len(lines) - 1:
                     return True
-                if lines[-1].startswith("eval: PASS") and not any(ln.startswith(LEGACY_FAIL_PREFIXES) for ln in lines[pass_idx + 1 :]):
+                if (lines[-1] == "eval: PASS" or lines[-1].startswith("eval: PASS ")) and not any(ln.startswith(LEGACY_FAIL_PREFIXES) for ln in lines[pass_idx + 1 :]):
                     return True
     return False
 
@@ -430,8 +430,16 @@ def inspect_worktree(
     cycles = max(round_count, max_round)
     cur_dir = safe_dir(review_root, head_tree) if (review_root and HEX40_RE.match(head_tree)) else None
 
+    pr_num = raw_num if (pr and is_int_not_bool(raw_num := pr.get("number"))) else None
+    valid_clean_head = pr_num is None and dirty == 0 and bool(head_sha) and bool(HEX40_RE.match(head_sha))
+    m_entry = merged_by_branch_oid.get((branch, head_sha)) if (valid_clean_head and merged_by_branch_oid) else None
+    is_merged_wt = m_entry is not None and is_int_not_bool(m_entry[0]) and m_entry[0] > 0
+    c_entry = closed_by_branch_oid.get((branch, head_sha)) if (valid_clean_head and not is_merged_wt and closed_by_branch_oid) else None
+    is_closed_wt = c_entry is not None and is_int_not_bool(c_entry[0]) and c_entry[0] > 0
+    has_branch_commits = commits_ahead > 0 or is_merged_wt
+
     check_state = "[*]" if (latest_path and is_check_running(check_latest, latest_path, now_ts)) else "[ ]"
-    if check_state == "[ ]" and dirty == 0 and commits_ahead > 0 and cur_dir:
+    if check_state == "[ ]" and dirty == 0 and has_branch_commits and cur_dir:
         cpath = cur_dir / "check.json"
         if cpath.is_symlink() or cpath.exists():
             cj = read_json_safe(cpath)
@@ -444,15 +452,17 @@ def inspect_worktree(
         check_state = "[!]"
 
     verdict, review_active = None, False
-    if dirty == 0 and commits_ahead > 0 and cur_dir:
+    if dirty == 0 and has_branch_commits and cur_dir:
         verdict, _ = parse_verdict_from_dir(cur_dir, head_tree)
         if verdict is None:
             rj, diff_p = read_json_safe(cur_dir / "review.json"), cur_dir / "diff.patch"
             review_active = bool((rj and rj.get("schema") == "bouncer-judge.review.v1" and rj.get("tree") == head_tree and str(rj.get("state") or "").upper() == "REVIEWING") or (check_state == "[x]" and not diff_p.is_symlink() and diff_p.exists() and diff_p.is_file()))
     review_state = "[x]" if verdict == "MERGE" else ("[!]" if verdict in VALID_VERDICTS else ("[*]" if review_active else "[ ]"))
     passed_state = "[x]" if (check_state == "[x]" and review_state == "[x]") else ("[!]" if review_state == "[!]" else "[ ]")
-    code_state = "[!]" if (review_state == "[!]" or (cycles > 0 and dirty > 0) or (prior_review and check_state != "[x]")) else ("[*]" if (dirty > 0 or (commits_ahead == 0 and tmux_live is True)) else ("[x]" if (commits_ahead > 0 and dirty == 0) else "[ ]"))
-    pr_num = raw_num if (pr and is_int_not_bool(raw_num := pr.get("number"))) else None
+    code_state = "[x]" if is_merged_wt else (
+        "[!]" if (review_state == "[!]" or (cycles > 0 and dirty > 0) or (prior_review and check_state != "[x]")) else
+        ("[*]" if (dirty > 0 or (commits_ahead == 0 and tmux_live is True)) else ("[x]" if (commits_ahead > 0 and dirty == 0) else "[ ]"))
+    )
     raw_pr_oid = str(pr.get("headRefOid") or "") if pr_num is not None else ""
     pr_state = "[ ]" if pr_num is None else ("[x]" if (dirty == 0 and head_sha and head_sha == raw_pr_oid) else "[!]")
     merge_green, ci_summary, merge_reason = evaluate_pr_merge_green(pr if pr_num is not None else None, has_worktree=True, dirty=dirty, head_sha=head_sha, gh_status=gh_status)
@@ -467,20 +477,16 @@ def inspect_worktree(
         (tmux_live is True, "Exploring / starting"), (True, "Idle (no tmux)"),
     ) if cond)
     base_ref = str(pr.get("baseRefName") or "") if pr is not None and pr_num is not None else ""
-    if pr_num is None and dirty == 0 and head_sha and HEX40_RE.match(head_sha):
-        key = (branch, head_sha)
-        if merged_by_branch_oid and (m_entry := merged_by_branch_oid.get(key)) is not None:
-            m_num, m_base, m_issue = m_entry
-            if is_int_not_bool(m_num) and m_num > 0:
-                pr_state, pr_num, merge_green, raw_pr_oid = "[x]", m_num, "DONE", head_sha
-                base_ref = m_base if isinstance(m_base, str) else ""
-                now_text, issue_str = f"MERGED #{m_num} (rm wt)", (issue_str or (m_issue if isinstance(m_issue, str) else ""))
-        elif closed_by_branch_oid and (c_entry := closed_by_branch_oid.get(key)) is not None:
-            c_num, c_base, c_issue = c_entry
-            if is_int_not_bool(c_num) and c_num > 0:
-                pr_state, pr_num, merge_green, raw_pr_oid = "[!]", c_num, "CLSD", head_sha
-                base_ref = c_base if isinstance(c_base, str) else ""
-                now_text, issue_str = f"CLOSED #{c_num} (rm wt)", (issue_str or (c_issue if isinstance(c_issue, str) else ""))
+    if is_merged_wt and m_entry is not None:
+        m_num, m_base, m_issue = m_entry
+        pr_state, pr_num, merge_green, raw_pr_oid = "[x]", m_num, "DONE", head_sha
+        base_ref = m_base if isinstance(m_base, str) else ""
+        now_text, issue_str = f"MERGED #{m_num} (rm wt)", (issue_str or (m_issue if isinstance(m_issue, str) else ""))
+    elif is_closed_wt and c_entry is not None:
+        c_num, c_base, c_issue = c_entry
+        pr_state, pr_num, merge_green, raw_pr_oid = "[!]", c_num, "CLSD", head_sha
+        base_ref = c_base if isinstance(c_base, str) else ""
+        now_text, issue_str = f"CLOSED #{c_num} (rm wt)", (issue_str or (c_issue if isinstance(c_issue, str) else ""))
     return AgentRow(
         name, branch, issue_str, True, code_state, check_state, review_state, passed_state, pr_state,
         cycles, merge_green, now_text, pr_num, tmux_live, dirty, commits_ahead, verdict,
@@ -667,7 +673,7 @@ def render_dashboard(
     total = len(rows)
     pr_open = sum(r.pr_number is not None and r.merge_green not in ("DONE", "CLSD") for r in rows)
     merge_yes, merged_done = sum(r.merge_green == "YES" for r in rows), sum(r.merge_green == "DONE" for r in rows)
-    active = sum(any(t in ("[*]", "[!]") for t in (r.code, r.check, r.review)) for r in rows)
+    active = sum(r.merge_green not in ("DONE", "CLSD") and any(t in ("[*]", "[!]") for t in (r.code, r.check, r.review)) for r in rows)
     tr_parts = [CTRL_RE.sub(" ", now_label), f"{pr_open}/{total} PR OPEN", f"{merge_yes}/{total} MERGE GREEN"]
     if merged_done:
         tr_parts.append(f"{merged_done} MERGED")
@@ -991,7 +997,12 @@ class LiveState:
 
     def poll_due(self, mono: float, repo_root: pathlib.Path, args: argparse.Namespace) -> bool:
         with self.lock:
-            has_unknown = any(isinstance(p, dict) and str(p.get("mergeable") or "").upper() == "UNKNOWN" for p in self.prs)
+            has_unknown = any(
+                isinstance(p, dict)
+                and not (isinstance(a := p.get("author"), dict) and a.get("is_bot") is True)
+                and str(p.get("mergeable") or "").upper() == "UNKNOWN"
+                for p in self.prs
+            )
             eff_gh_interval = min(args.gh_interval, 5.0) if has_unknown else args.gh_interval
             due = [(k, tgt) for k, tgt, ok in (
                 ("gh", repo_root, self.gh_status != "offline" and not self.gh_fetching and (self.gh_dirty or self.gh_updated_at is None or mono - self.gh_updated_at >= eff_gh_interval)),
