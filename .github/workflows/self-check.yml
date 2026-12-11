@@ -58,7 +58,7 @@ jobs:
           set -euo pipefail
           while IFS= read -r py_script; do
             python3 -B -c 'import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"), filename=sys.argv[1])' "$py_script"
-          done < <(find actions tests -type f -name '*.py' ! -path 'actions/judge/files/*' | LC_ALL=C sort)
+          done < <(find actions tests scripts -type f -name '*.py' ! -path 'actions/judge/files/*' | LC_ALL=C sort)
       - name: Lint workflow files with actionlint
         run: actionlint
       - name: Scan workflows with zizmor
