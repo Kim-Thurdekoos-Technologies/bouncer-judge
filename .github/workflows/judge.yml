@@ -40,7 +40,7 @@ jobs:
       - name: Download every dependency named in Cargo.lock
         run: cargo fetch --locked
       - name: Enforce mixed-PR, epic-completeness, and deleted/ignored test guards
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@3b762fb83cc1fdf506033ccaabfee163bde248ec
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@aca3c9bc083dec21687fd8c0fa2acec3a99f632e
         with:
           event-name: ${{ github.event_name }}
           repository: ${{ github.repository }}
