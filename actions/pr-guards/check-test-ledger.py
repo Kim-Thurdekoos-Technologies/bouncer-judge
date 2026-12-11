@@ -17,9 +17,13 @@ HELPER_FILE_RE = re.compile(r"^(?:lib|common|helpers?|.*[-_](?:lib|helpers?))\.s
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 TEST_FUNC_RE = re.compile(r"^test_[A-Za-z0-9_]+$")
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+FAIL_ASSIGN_NONZERO_RE = re.compile(r"^(?:fail|failed|failures|errors)=(?!0$).*")
+FAIL_ASSIGN_ZERO_RE = re.compile(r"^(?:fail|failed|failures|errors)=0$")
+FAIL_ARITH_RE = re.compile(r"^\(\(.*\b(?:fail|failed|failures|errors)\b.*(?:\+\+|\+=|=).*\)\)$")
 FD_REDIR_RE = re.compile(r"^[0-9]*(&?>|>>|<&|>&|<>|<|<<<|<<-?)$")
 DYNAMIC_RUNNER_RE = re.compile(r"\b(?:declare\s+-F|typeset\s+-f|compgen\s+-A\s+function|shunit2)\b")
 LOCAL_DESC_RE = re.compile(r"^(?:what|desc|description|name|label|title)=\$(1|2)$")
+PREFIX_KW = frozenset({"if", "then", "elif", "else", "do", "!"})
 SKIP_CMDS = frozenset({"skip", "skip_test", "xfail"})
 TRIVIAL_ZERO_CMDS = frozenset({"true", ":", "echo", "printf", "return", "exit"})
 NOOP_BODY_CMDS = frozenset({"true", ":", "echo", "printf", "local", "declare", "typeset"})
@@ -41,6 +45,7 @@ class ShellCmd:
     dead_reason: str | None = None
     conditional: bool = False
     in_subshell: bool = False
+    fn_ver: int | None = None
 
 
 @dataclass
@@ -174,7 +179,9 @@ def unquote_word(raw: str) -> str:
 
 
 def _scan_balanced_paren(text: str, i: int) -> int:
+    """Scan from '(' in $(...) to past its matching ')', handling case patterns and nested quotes."""
     n, depth, i = len(text), 1, i + 1
+    case_stack: list[str] = []  # "header", "pattern", "body"
     while i < n and depth > 0:
         ch = text[i]
         if ch == "\\" and i + 1 < n:
@@ -187,8 +194,33 @@ def _scan_balanced_paren(text: str, i: int) -> int:
         elif ch == "#" and (i == 0 or text[i - 1] in " \t\n;|&("):
             nl = text.find("\n", i)
             i = n if nl == -1 else nl
+        elif text[i : i + 2] == ";;" and case_stack and case_stack[-1] == "body":
+            case_stack[-1] = "pattern"
+            i += 2
+        elif ch == "(":
+            if not (case_stack and case_stack[-1] == "pattern"):
+                depth += 1
+            i += 1
+        elif ch == ")":
+            if case_stack and case_stack[-1] == "pattern":
+                case_stack[-1] = "body"
+            else:
+                depth -= 1
+            i += 1
+        elif ch.isalpha() and (i == 0 or text[i - 1] in " \t\n;|&({;"):
+            j = i
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            kw = text[i:j]
+            if j == n or text[j] in " \t\n;|&);":
+                if kw == "case":
+                    case_stack.append("header")
+                elif kw == "in" and case_stack and case_stack[-1] == "header":
+                    case_stack[-1] = "pattern"
+                elif kw == "esac" and case_stack:
+                    case_stack.pop()
+            i = j
         else:
-            depth += 1 if ch == "(" else (-1 if ch == ")" else 0)
             i += 1
     return i
 
@@ -214,7 +246,7 @@ def _scan_double_quote(text: str, i: int) -> int:
 
 
 def tokenize_shell(text: str) -> tuple[list[tuple[str, str]], list[str], list[str]]:
-    """Static bash lexer handling quotes, $(...), line continuations, comments, and heredocs."""
+    """Static bash lexer handling quotes, $(...), ((...)), line continuations, comments, and heredocs."""
     tokens: list[tuple[str, str]] = []
     comments: list[str] = []
     noop_heredocs: list[str] = []
@@ -254,6 +286,15 @@ def tokenize_shell(text: str) -> tuple[list[tuple[str, str]], list[str], list[st
             comments.append(text[i + 1 : end])
             i = end
             continue
+        if text[i : i + 2] == "((":
+            end = text.find("))", i + 2)
+            if end != -1 and "\n" not in text[i : end + 2]:
+                arith = text[i : end + 2]
+                if line_head is None:
+                    line_head = arith
+                tokens.append(("WORD", arith))
+                i = end + 2
+                continue
         if text[i : i + 3] in ("<<<", "<<-", ";;&"):
             op = text[i : i + 3]
             if op == "<<-":
@@ -361,8 +402,8 @@ def _eval_single_test(words: list[str]) -> bool | None:
         res = True
     elif head == "false":
         res = False
-    elif head == "((":
-        inner = " ".join(rem[1:]).rstrip(")").strip()
+    elif head.startswith("((") and head.endswith("))"):
+        inner = head[2:-2].strip()
         if re.fullmatch(r"[+-]?\d+", inner):
             res = int(inner) != 0
     elif head in ("[", "test", "[["):
@@ -391,10 +432,42 @@ def _eval_chain_truth(cmds: list[tuple[str | None, list[str]]]) -> bool | None:
     return truth
 
 
+def _strip_cmd_wrappers(words: list[str]) -> list[str]:
+    idx = 0
+    while idx < len(words):
+        w = unquote_word(words[idx])
+        if ENV_ASSIGN_RE.match(w):
+            idx += 1
+        elif w in ("command", "builtin", "eval"):
+            idx += 1
+            while idx < len(words) and unquote_word(words[idx]).startswith("-"):
+                idx += 1
+        elif w == "env":
+            idx += 1
+            while idx < len(words):
+                cur = unquote_word(words[idx])
+                if cur in ("-u", "-C", "--unset"):
+                    idx += 2
+                elif cur.startswith("-") or ENV_ASSIGN_RE.match(cur):
+                    idx += 1
+                else:
+                    break
+        else:
+            break
+    return words[idx:]
+
+
+def _for_item_guaranteed_nonempty(raw: str) -> bool:
+    """True when a bash `for` item is quoted or a literal word without unquoted expansion/globbing."""
+    if raw.startswith(("'", '"', "$'")):
+        return True
+    return not any(ch in raw for ch in "$`*?[")
+
+
 def parse_shell_file(
     text: str,
-) -> tuple[list[ShellCmd], dict[str, tuple[list[ShellCmd], str | None]], list[str], list[str], bool]:
-    """Statically parse shell commands, functions, and reachability without executing code."""
+) -> tuple[list[ShellCmd], dict[str, list[tuple[list[ShellCmd], str | None]]], list[str], list[str], bool]:
+    """Statically parse shell commands, versioned functions, and reachability without executing code."""
     tokens, comments, noop_heredocs = tokenize_shell(text)
     has_dyn = bool(DYNAMIC_RUNNER_RE.search(text))
 
@@ -432,8 +505,16 @@ def parse_shell_file(
                 cur_raw.append((kind, val))
             i += 1
             continue
+        # Recognize `{` / `}` at command start OR immediately following command-prefix keywords (e.g. `then {`).
+        if kind == "WORD" and val in ("{", "}") and (
+            not cur_raw or (val == "{" and all(k == "WORD" and v in PREFIX_KW for k, v in cur_raw))
+        ):
+            if cur_raw:
+                flush(None)
+            units.append(("BRACE", val))
+            cur_op, i = None, i + 1
+            continue
         if not cur_raw and kind == "WORD":
-            # Detect `function name [()] {` or `name() {`
             fn_name, j = None, -1
             if val == "function" and i + 1 < nt and tokens[i + 1][0] == "WORD" and IDENT_RE.match(tokens[i + 1][1]):
                 fn_name, j = tokens[i + 1][1], i + 2
@@ -458,10 +539,6 @@ def parse_shell_file(
                 units.append(("KW", "esac"))
                 cur_op, i = None, i + 1
                 continue
-            if val in ("{", "}"):
-                units.append(("BRACE", val))
-                cur_op, i = None, i + 1
-                continue
         if kind == "OP":
             flush(val)
             if val in (";;", ";&", ";;&") and case_stack and case_stack[-1] == "body":
@@ -481,8 +558,7 @@ def parse_shell_file(
     flush()
 
     top_cmds: list[ShellCmd] = []
-    functions: dict[str, tuple[list[ShellCmd], str | None]] = {}
-    # Control-flow stacks: dicts keep state compact without extra boilerplate classes.
+    func_versions: dict[str, list[tuple[list[ShellCmd], str | None]]] = {}
     if_stack: list[dict[str, object]] = []
     loop_stack: list[dict[str, object]] = []
     func_frame: dict[str, object] | None = None
@@ -513,6 +589,7 @@ def parse_shell_file(
             or case_depth > 0
             or chain_cond
             or any(f["phase"] != "cond" and f["cond"] for f in if_stack)
+            or any(lp["phase"] == "body" and lp["cond"] for lp in loop_stack)
         )
 
     def emit_cmd(words: list[str], prefix_op: str | None, suffix_op: str | None) -> None:
@@ -531,24 +608,27 @@ def parse_shell_file(
             reset_chain()
 
         dead, cond = dead_reason_now(), is_cond_now()
-        cmd = ShellCmd(words, prefix_op, suffix_op, dead, cond, subshell_depth > 0)
+        core = _strip_cmd_wrappers(words)
+        core_head = unquote_word(core[0]) if core else ""
+        fn_ver = len(func_versions[core_head]) - 1 if core_head in func_versions else None
+        cmd = ShellCmd(words, prefix_op, suffix_op, dead, cond, subshell_depth > 0, fn_ver)
         (func_frame["cmds"] if func_frame is not None else top_cmds).append(cmd)  # type: ignore[union-attr]
         chain_truth = _combine_truth(chain_truth, prefix_op, _eval_single_test(words))
 
-        if subshell_depth == 0 and dead is None:
-            head = unquote_word(words[0])
+        if subshell_depth == 0 and dead is None and core:
+            is_exec_replace = core_head == "exec" and len(core) >= 2
             if func_frame is None:
-                if head in ("exit", "finish"):
+                if core_head in ("exit", "finish") or is_exec_replace:
                     if not cond:
                         top_term = True
-                    elif head == "finish" or len(words) == 1 or unquote_word(words[1]) == "0":
+                    elif core_head == "finish" or is_exec_replace or len(core) == 1 or unquote_word(core[1]) == "0":
                         top_cond_exit = True
-            elif head in ("return", "exit"):
+            elif core_head in ("return", "exit") or is_exec_replace:
                 if not cond:
                     func_frame["term"] = True
-                elif len(words) == 1 or unquote_word(words[1]) == "0":
+                elif is_exec_replace or len(core) == 1 or unquote_word(core[1]) == "0":
                     func_frame["cond_exit"] = True
-            if loop_stack and loop_stack[-1]["phase"] == "body" and head in ("break", "continue") and not cond:
+            if loop_stack and loop_stack[-1]["phase"] == "body" and core_head in ("break", "continue") and not cond:
                 loop_stack[-1]["term"] = True
 
     def handle_cmd(op: str | None, words: list[str], next_op: str | None) -> None:
@@ -581,11 +661,15 @@ def parse_shell_file(
                 if_stack.pop()
                 reset_chain()
             elif kw in ("for", "while", "until"):
-                lp: dict[str, object] = {"kind": kw, "phase": "cond", "cmds": [], "dead": False, "term": False}
+                lp: dict[str, object] = {"kind": kw, "phase": "cond", "cmds": [], "dead": False, "cond": False, "term": False}
                 if kw == "for":
                     if "in" in words[2:]:
                         in_idx = words.index("in", 2)
-                        lp["dead"] = not any(w != "do" for w in words[in_idx + 1 :])
+                        items = [w for w in words[in_idx + 1 :] if w != "do"]
+                        lp["dead"] = len(items) == 0
+                        lp["cond"] = bool(items) and not any(_for_item_guaranteed_nonempty(w) for w in items)
+                    elif len(words) >= 2 and words[1].startswith("(("):
+                        lp["cond"] = True
                     loop_stack.append(lp)
                     if "do" in words:
                         lp["phase"] = "body"
@@ -598,7 +682,10 @@ def parse_shell_file(
                 lp = loop_stack[-1]
                 lp["phase"] = "body"
                 t = _eval_chain_truth(lp["cmds"])  # type: ignore[arg-type]
-                lp["dead"] = (lp["kind"] == "while" and t is False) or (lp["kind"] == "until" and t is True)
+                if lp["kind"] == "while":
+                    lp["dead"], lp["cond"] = (t is False), (t is None)
+                elif lp["kind"] == "until":
+                    lp["dead"], lp["cond"] = (t is True), (t is None)
                 reset_chain()
             elif kw == "done" and loop_stack:
                 loop_stack.pop()
@@ -615,6 +702,14 @@ def parse_shell_file(
                 return
             words, op = words[1:], None
 
+    def close_func() -> None:
+        nonlocal func_frame
+        assert func_frame is not None
+        func_versions.setdefault(str(func_frame["name"]), []).append(
+            (func_frame["cmds"], func_frame["dead"])  # type: ignore[arg-type]
+        )
+        func_frame = None
+
     for utype, payload in units:
         if utype == "FUNC_START":
             fn_name, open_tok = payload  # type: ignore[misc]
@@ -628,8 +723,7 @@ def parse_shell_file(
         elif utype == "BRACE" and func_frame is not None and func_frame["close"] == "}":
             func_frame["depth"] = int(func_frame["depth"]) + (1 if payload == "{" else -1)  # type: ignore[arg-type]
             if func_frame["depth"] == 0:
-                functions[str(func_frame["name"])] = (func_frame["cmds"], func_frame["dead"])  # type: ignore[assignment]
-                func_frame = None
+                close_func()
         elif utype == "SUBSHELL_START":
             if func_frame is not None and func_frame["close"] == ")":
                 func_frame["depth"] = int(func_frame["depth"]) + 1  # type: ignore[arg-type]
@@ -639,8 +733,7 @@ def parse_shell_file(
             if func_frame is not None and func_frame["close"] == ")":
                 func_frame["depth"] = int(func_frame["depth"]) - 1  # type: ignore[arg-type]
                 if func_frame["depth"] == 0:
-                    functions[str(func_frame["name"])] = (func_frame["cmds"], func_frame["dead"])  # type: ignore[assignment]
-                    func_frame = None
+                    close_func()
             elif subshell_depth > 0:
                 subshell_depth -= 1
         elif utype == "KW":
@@ -649,32 +742,7 @@ def parse_shell_file(
             op, words, next_op = payload  # type: ignore[misc]
             handle_cmd(op, words, next_op)
 
-    return top_cmds, functions, comments, noop_heredocs, has_dyn
-
-
-def _strip_cmd_wrappers(words: list[str]) -> list[str]:
-    idx = 0
-    while idx < len(words):
-        w = unquote_word(words[idx])
-        if ENV_ASSIGN_RE.match(w):
-            idx += 1
-        elif w in ("command", "builtin"):
-            idx += 1
-            while idx < len(words) and unquote_word(words[idx]).startswith("-"):
-                idx += 1
-        elif w == "env":
-            idx += 1
-            while idx < len(words):
-                cur = unquote_word(words[idx])
-                if cur in ("-u", "-C", "--unset"):
-                    idx += 2
-                elif cur.startswith("-") or ENV_ASSIGN_RE.match(cur):
-                    idx += 1
-                else:
-                    break
-        else:
-            break
-    return words[idx:]
+    return top_cmds, func_versions, comments, noop_heredocs, has_dyn
 
 
 def _is_trivial_check_cmd(want_code: str, cmd_words: list[str]) -> bool:
@@ -690,7 +758,7 @@ def _is_trivial_check_cmd(want_code: str, cmd_words: list[str]) -> bool:
     ):
         return True
     if head in ("sh", "bash") and len(core) >= 3 and unquote_word(core[1]) == "-c":
-        snippet = unquote_word(core[2]).strip()
+        snippet = unquote_word(core[2]).strip().rstrip(";").strip()
         if want_code == "0" and snippet in ("true", ":", "exit 0", "exit"):
             return True
         if want_code != "0" and snippet in (f"exit {want_code}", "false" if want_code == "1" else ""):
@@ -698,56 +766,99 @@ def _is_trivial_check_cmd(want_code: str, cmd_words: list[str]) -> bool:
     return False
 
 
-def _discover_runners(functions: dict[str, tuple[list[ShellCmd], str | None]]) -> dict[str, tuple[int, int, bool]]:
+def _leading_assignments(words: list[str]) -> list[str]:
+    assigns: list[str] = []
+    for w in words:
+        u = unquote_word(w)
+        if ENV_ASSIGN_RE.match(u):
+            assigns.append(u)
+        else:
+            break
+    return assigns
+
+
+def _discover_runners(
+    func_versions: dict[str, list[tuple[list[ShellCmd], str | None]]],
+) -> dict[str, tuple[int, int, bool]]:
     runners: dict[str, tuple[int, int, bool]] = {}
-    for fn_name, (cmds, _dead) in functions.items():
+    for fn_name, versions in func_versions.items():
         if fn_name in ("says", "finish") or TEST_FUNC_RE.match(fn_name):
             continue
-        has_fail = has_msg = False
-        desc_idx: int | None = None
-        for cmd in cmds:
-            u = [unquote_word(w) for w in cmd.words]
-            if not u:
-                continue
-            joined = " ".join(u)
-            has_fail = has_fail or "failed=1" in joined or (u[0] in ("exit", "return") and len(u) >= 2 and u[1] != "0")
-            has_msg = has_msg or "FAIL" in joined
-            if u[0] in ("local", "declare") or ENV_ASSIGN_RE.match(u[0]):
-                for tok in u:
-                    m = LOCAL_DESC_RE.match(tok)
-                    if m:
-                        desc_idx = int(m.group(1))
-        if has_fail and has_msg and desc_idx is not None:
-            runners[fn_name] = (desc_idx, desc_idx + 1, False)
+        for cmds, _dead in versions:
+            has_fail = has_msg = False
+            desc_idx: int | None = None
+            for cmd in cmds:
+                assigns = _leading_assignments(cmd.words)
+                if any(FAIL_ASSIGN_NONZERO_RE.match(a) for a in assigns):
+                    has_fail = True
+                core = _strip_cmd_wrappers(cmd.words)
+                u = [unquote_word(w) for w in core]
+                if not u:
+                    continue
+                if FAIL_ARITH_RE.match(u[0]) or (u[0] in ("exit", "return") and len(u) >= 2 and u[1] != "0"):
+                    has_fail = True
+                if "FAIL" in " ".join(u):
+                    has_msg = True
+                if u[0] in ("local", "declare") or assigns:
+                    for tok in assigns + u:
+                        m = LOCAL_DESC_RE.match(tok)
+                        if m:
+                            desc_idx = int(m.group(1))
+            if has_fail and has_msg and desc_idx is not None:
+                runners[fn_name] = (desc_idx, desc_idx + 1, False)
     return runners
 
 
 def _is_helper_neutralized(fn_name: str, cmds: list[ShellCmd]) -> bool:
+    """Detect neutralized/short-circuited test runners or `finish` helpers."""
     live = [c for c in cmds if c.dead_reason is None]
     if not live:
         return True
+    has_fail_path = False
     for cmd in live:
+        assigns = _leading_assignments(cmd.words)
         core = _strip_cmd_wrappers(cmd.words)
-        if not core:
-            continue
-        head = unquote_word(core[0])
-        if head in ("local", "declare", "typeset"):
-            continue
+        head = unquote_word(core[0]) if core else ""
+        # Any unconditional zero-reset of failure counter in finish() or runner neutralizes failures.
         if not cmd.conditional and not cmd.in_subshell:
-            if (head in ("return", "exit") and (len(core) == 1 or unquote_word(core[1]) == "0")) or head in SKIP_CMDS:
+            if any(FAIL_ASSIGN_ZERO_RE.match(a) for a in assigns):
                 return True
-        break
-    for cmd in live:
-        u = [unquote_word(w) for w in cmd.words]
-        if not u:
-            continue
-        if any(t.startswith("failed=") and t != "failed=0" for t in u):
-            return False
-        if u[0] in ("exit", "return") and (u[1] if len(u) >= 2 else "0") != "0":
-            return False
-        if u[0] in BUILTIN_RUNNERS and u[0] != fn_name:
-            return False
-    return True
+            if head in ("return", "exit") and (len(core) == 1 or unquote_word(core[1]) == "0"):
+                return True
+            if head in SKIP_CMDS or (head == "exec" and len(core) >= 2):
+                return True
+        if any(FAIL_ASSIGN_NONZERO_RE.match(a) for a in assigns) or FAIL_ARITH_RE.match(head):
+            has_fail_path = True
+        elif head in ("exit", "return") and len(core) >= 2 and unquote_word(core[1]) != "0":
+            has_fail_path = True
+        elif fn_name == "finish" and head in ("[", "test", "[["):
+            has_fail_path = True
+        elif head in BUILTIN_RUNNERS and head != fn_name:
+            has_fail_path = True
+    return not has_fail_path
+
+
+def _is_suspicious_trap(cmd: ShellCmd) -> bool:
+    """Flag EXIT/ERR/RETURN traps that suppress exit codes or reset failure counters."""
+    if cmd.dead_reason is not None or not cmd.words:
+        return False
+    core = _strip_cmd_wrappers(cmd.words)
+    if len(core) < 3 or unquote_word(core[0]) != "trap":
+        return False
+    action = unquote_word(core[1]).strip()
+    if action in ("", "-"):
+        return False
+    sigs = {unquote_word(s).upper() for s in core[2:]}
+    if not (sigs & {"EXIT", "0", "ERR", "RETURN"}):
+        return False
+    t_top, _, _, _, _ = parse_shell_file(action)
+    for tc in t_top:
+        if any(FAIL_ASSIGN_ZERO_RE.match(a) for a in _leading_assignments(tc.words)):
+            return True
+        t_core = _strip_cmd_wrappers(tc.words)
+        if t_core and unquote_word(t_core[0]) in ("exit", "return", "exec"):
+            return True
+    return False
 
 
 def _test_func_skip_reason(cmds: list[ShellCmd]) -> str | None:
@@ -763,11 +874,15 @@ def _test_func_skip_reason(cmds: list[ShellCmd]) -> str | None:
         if not cmd.conditional and not cmd.in_subshell:
             if head in SKIP_CMDS:
                 return "explicit skip"
+            if head == "exec" and len(core) >= 2:
+                return "short-circuited body"
             if head == "return" and len(core) >= 2 and unquote_word(core[1]) == "77":
                 return "skip exit code 77"
             if head in ("return", "exit") and not has_real:
                 return "short-circuited body"
-        if head not in NOOP_BODY_CMDS and head not in ("return", "exit"):
+        if head in ("return", "exit") and cmd.conditional and len(core) >= 2 and unquote_word(core[1]) != "0":
+            has_real = True
+        elif head not in NOOP_BODY_CMDS and head not in ("return", "exit"):
             has_real = True
     return None if has_real else "no-op body"
 
@@ -776,29 +891,55 @@ def _norm_case_name(raw: str) -> str:
     return " ".join(raw.replace("\r", " ").replace("\n", " ").split())
 
 
+def _is_failure_suppressed(cmd: ShellCmd) -> bool:
+    return (
+        cmd.in_subshell
+        or cmd.prefix_op in ("|", "|&")
+        or cmd.suffix_op in ("||", "|", "|&", "&")
+    )
+
+
 def analyze_shell_file(
-    parsed: tuple[list[ShellCmd], dict[str, tuple[list[ShellCmd], str | None]], list[str], list[str], bool],
+    parsed: tuple[list[ShellCmd], dict[str, list[tuple[list[ShellCmd], str | None]]], list[str], list[str], bool],
     runners: dict[str, tuple[int, int, bool]],
 ) -> ShellCaseSummary:
-    top_cmds, functions, comments, noop_heredocs, has_dyn = parsed
+    top_cmds, func_versions, comments, noop_heredocs, has_dyn = parsed
     summary = ShellCaseSummary()
 
-    for fn_name, (cmds, _dead) in functions.items():
-        if (fn_name in runners or fn_name == "finish") and _is_helper_neutralized(fn_name, cmds):
-            summary.neutralized_helpers.add(fn_name)
+    # Check neutralized runner helpers, finish(), aliases, traps, and post-test `failed=0` resets.
+    for fn_name, versions in func_versions.items():
+        if fn_name in runners or fn_name == "finish":
+            if any(_is_helper_neutralized(fn_name, cmds) for cmds, _dead in versions):
+                summary.neutralized_helpers.add(fn_name)
+    seen_top_runner = False
     for cmd in top_cmds:
-        if cmd.dead_reason is None and cmd.words and unquote_word(cmd.words[0]) == "alias":
-            for arg in cmd.words[1:]:
+        if cmd.dead_reason is not None or not cmd.words:
+            continue
+        if _is_suspicious_trap(cmd):
+            summary.neutralized_helpers.add("trap")
+        core = _strip_cmd_wrappers(cmd.words)
+        head = unquote_word(core[0]) if core else ""
+        if head in runners:
+            seen_top_runner = True
+        if seen_top_runner and any(FAIL_ASSIGN_ZERO_RE.match(a) for a in _leading_assignments(cmd.words)):
+            summary.neutralized_helpers.add("failed_reset")
+        if head == "alias":
+            for arg in core[1:]:
                 eq = unquote_word(arg).split("=", 1)
                 if len(eq) == 2 and (eq[0] in runners or eq[0] == "finish"):
                     summary.neutralized_helpers.add(eq[0])
+    for versions in func_versions.values():
+        for cmds, _dead in versions:
+            if any(_is_suspicious_trap(c) for c in cmds):
+                summary.neutralized_helpers.add("trap")
 
-    # Transitive reachability of helper and test_* functions from top-level code.
-    called_uncond: set[str] = set()
-    called_any: set[str] = set()
-    queue: list[tuple[str, bool]] = []
+    # Transitive reachability of versioned functions from top-level code.
+    called_uncond: set[tuple[str, int]] = set()
+    called_active: set[tuple[str, int]] = set()
+    called_suppressed: set[tuple[str, int]] = set()
+    queue: list[tuple[str, int, bool, bool]] = []
 
-    def mark_calls(cmds: list[ShellCmd], parent_cond: bool) -> None:
+    def mark_calls(cmds: list[ShellCmd], parent_cond: bool, parent_suppressed: bool) -> None:
         for cmd in cmds:
             if cmd.dead_reason is not None or not cmd.words:
                 continue
@@ -806,21 +947,29 @@ def analyze_shell_file(
             if not core:
                 continue
             head = unquote_word(core[0])
-            if head in functions:
+            if head in func_versions:
+                ver = cmd.fn_ver if cmd.fn_ver is not None else len(func_versions[head]) - 1
+                key = (head, ver)
+                is_sup = parent_suppressed or _is_failure_suppressed(cmd)
                 is_cond = parent_cond or cmd.conditional
-                if head not in called_any:
-                    called_any.add(head)
-                    queue.append((head, is_cond))
-                if not is_cond and head not in called_uncond:
-                    called_uncond.add(head)
-                    queue.append((head, False))
+                if is_sup:
+                    if key not in called_suppressed:
+                        called_suppressed.add(key)
+                        queue.append((head, ver, is_cond, True))
+                else:
+                    if key not in called_active:
+                        called_active.add(key)
+                        queue.append((head, ver, is_cond, False))
+                    if not is_cond and key not in called_uncond:
+                        called_uncond.add(key)
+                        queue.append((head, ver, False, False))
 
-    mark_calls(top_cmds, False)
+    mark_calls(top_cmds, False, False)
     while queue:
-        fn_name, is_cond = queue.pop(0)
-        fn_cmds, fn_dead = functions[fn_name]
+        fn_name, ver, is_cond, is_sup = queue.pop(0)
+        fn_cmds, fn_dead = func_versions[fn_name][ver]
         if fn_dead is None:
-            mark_calls(fn_cmds, is_cond)
+            mark_calls(fn_cmds, is_cond, is_sup)
 
     def record_calls(cmds: list[ShellCmd], extra_dead: str | None, extra_cond: bool) -> None:
         for cmd in cmds:
@@ -836,9 +985,7 @@ def analyze_shell_file(
             if not name:
                 continue
             reason = extra_dead or cmd.dead_reason
-            if reason is None and is_check_style and (
-                cmd.in_subshell or cmd.prefix_op in ("|", "|&") or cmd.suffix_op in ("|", "|&", "&")
-            ):
+            if reason is None and _is_failure_suppressed(cmd):
                 reason = "subshell or pipeline hides failure"
             elif reason is None and len(cmd.words) < min_args:
                 reason = "missing command"
@@ -853,25 +1000,36 @@ def analyze_shell_file(
                 summary.active_uncond[name] += 1
 
     record_calls(top_cmds, None, False)
-    for fn_name, (fn_cmds, fn_dead) in functions.items():
+    for fn_name, versions in func_versions.items():
         if fn_name in runners or fn_name in ("says", "finish"):
             continue
-        is_cond = not has_dyn and fn_name not in called_uncond
-        if TEST_FUNC_RE.match(fn_name):
-            skip_reason = fn_dead or _test_func_skip_reason(fn_cmds)
-            if skip_reason is None and not has_dyn and fn_name not in called_any:
-                skip_reason = "not called"
-            if skip_reason is not None:
-                summary.skipped[fn_name] += 1
-                summary.skip_reasons.setdefault(fn_name, skip_reason)
-            elif is_cond:
-                summary.active_cond[fn_name] += 1
+        for ver, (fn_cmds, fn_dead) in enumerate(versions):
+            key = (fn_name, ver)
+            is_cond = not has_dyn and key not in called_uncond
+            if TEST_FUNC_RE.match(fn_name):
+                skip_reason = fn_dead or _test_func_skip_reason(fn_cmds)
+                if skip_reason is None and not has_dyn and key not in called_active:
+                    skip_reason = "failure suppressed" if key in called_suppressed else "not called"
+                if skip_reason is not None:
+                    summary.skipped[fn_name] += 1
+                    summary.skip_reasons.setdefault(fn_name, skip_reason)
+                elif is_cond:
+                    summary.active_cond[fn_name] += 1
+                else:
+                    summary.active_uncond[fn_name] += 1
+                record_calls(fn_cmds, skip_reason, is_cond)
             else:
-                summary.active_uncond[fn_name] += 1
-            record_calls(fn_cmds, skip_reason, is_cond)
-        else:
-            uncalled = fn_dead or (f"inside uncalled function '{fn_name}'" if not has_dyn and fn_name not in called_any else None)
-            record_calls(fn_cmds, uncalled, is_cond)
+                if fn_dead is not None:
+                    uncalled: str | None = fn_dead
+                elif not has_dyn and key not in called_active:
+                    uncalled = (
+                        f"failure suppressed calling '{fn_name}'"
+                        if key in called_suppressed
+                        else f"inside uncalled function '{fn_name}'"
+                    )
+                else:
+                    uncalled = None
+                record_calls(fn_cmds, uncalled, is_cond)
 
     for snippet in [c.lstrip("#").strip() for c in comments] + noop_heredocs:
         if not snippet:
@@ -920,6 +1078,8 @@ def load_shell_tests(
     directory: Path,
     extra_runners: dict[str, tuple[int, int, bool]] | None = None,
 ) -> tuple[dict[str, ShellCaseSummary], dict[str, tuple[int, int, bool]]]:
+    if directory.name == "tests" and directory.parent.name == "scripts" and os.path.islink(directory.parent):
+        raise RuntimeError(f"symlink not allowed in shell tests parent path: {directory.parent}")
     if not os.path.lexists(directory):
         return {}, dict(BUILTIN_RUNNERS)
     if os.path.islink(directory) or not directory.is_dir():
@@ -937,9 +1097,8 @@ def load_shell_tests(
         parsed_files[entry.name] = parse_shell_file(_read_regular_utf8_no_symlink(entry_path))
 
     runners = dict(BUILTIN_RUNNERS)
-    for src in (extra_runners or {},):
-        for name, cfg in src.items():
-            runners.setdefault(name, cfg)
+    for name, cfg in (extra_runners or {}).items():
+        runners.setdefault(name, cfg)
     for parsed in parsed_files.values():
         for name, cfg in _discover_runners(parsed[1]).items():
             runners.setdefault(name, cfg)

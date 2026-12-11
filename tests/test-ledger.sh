@@ -294,4 +294,81 @@ d=$(init_shell_case shell-symlink)
 ln -s "$d/base-shell/guards.sh" "$d/head-shell/evil.sh"
 run_shell_case "symlink in shell tests dir fails closed" 1 "symlink not allowed" "$d" "42" "aaaa"
 
-echo "test-ledger tests: PASS (28/28)"
+# 28. Round 1 regressions: legitimate `fail=$((fail+1))` helper & `if` condition `test_*` pass.
+d=$(init_shell_case shell-legit-variants)
+cat > "$d/head-shell/extra.sh" << 'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+fail=0
+check() {
+  local want=$1 what=$2 got
+  shift 2
+  "$@" > /dev/null 2>&1
+  got=$?
+  if [ "$got" = "$want" ]; then echo "ok $what"; else fail=$((fail + 1)); echo "FAIL $what"; fi
+}
+check 0 "custom counter check passes" test -f Cargo.toml
+test_if_cond() {
+  if ! grep -q foo bar; then
+    return 1
+  fi
+}
+test_if_cond
+EOF
+run_shell_case "legitimate fail-counter helper and if-cond test_* pass" 0 "shell_added=2" "$d" "42" "aaaa"
+
+# 29. Round 1 security regressions: wrapper exit, exec, trap, brace desync, dynamic loop, redef, suppression.
+d=$(init_shell_case shell-sec-wrappers)
+printf 'builtin exit 0\n' | cat - "$d/base-shell/guards.sh" > "$d/head-shell/guards.sh"
+run_shell_case "builtin exit 0 bypass fails" 1 "unreachable after exit" "$d" "42" "aaaa"
+
+d=$(init_shell_case shell-sec-trap)
+printf "trap 'exit 0' EXIT\n" | cat - "$d/base-shell/guards.sh" > "$d/head-shell/guards.sh"
+run_shell_case "trap exit 0 EXIT bypass fails" 1 "short-circuited test helper" "$d" "42" "aaaa"
+
+d=$(init_shell_case shell-sec-helper-trick)
+cat > "$d/head-shell/lib.sh" << 'EOF'
+check() { echo failed=1; }
+finish() { exit "$failed"; }
+EOF
+run_shell_case "echo failed=1 helper neutralization fails" 1 "short-circuited test helper" "$d" "42" "aaaa"
+
+d=$(init_shell_case shell-sec-brace-desync)
+cat > "$d/head-shell/guards.sh" << 'EOF'
+#!/usr/bin/env bash
+unused() { if false; then { :; }; fi; check 0 "commit allowed on branch" scripts/guard.sh commit; check 1 "push blocked on main" scripts/guard.sh push; agy_decision allow "worktree edit allowed"; }
+finish guards
+EOF
+run_shell_case "brace desync hiding tests in uncalled function fails" 1 "inside uncalled function" "$d" "42" "aaaa"
+
+d=$(init_shell_case shell-sec-dyn-loop)
+cat > "$d/head-shell/guards.sh" << 'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+. "$(dirname "$0")/lib.sh"
+. "$(dirname "$0")/guard-helpers.sh"
+check 0 "commit allowed on branch" scripts/guard.sh commit
+for x in ${UNSET:-}; do check 1 "push blocked on main" scripts/guard.sh push; done
+agy_decision allow "worktree edit allowed"
+finish guards
+EOF
+run_shell_case "dynamic zero-iter for loop bypass fails" 1 "conditionally gated" "$d" "42" "aaaa"
+
+d=$(init_shell_case shell-sec-redef-suppress)
+cat > "$d/head-shell/unit.sh" << 'EOF'
+#!/usr/bin/env bash
+test_alpha() { return 0; }
+test_alpha
+test_alpha() { test -f Cargo.toml; }
+EOF
+run_shell_case "redefining test_* after no-op call fails" 1 "short-circuited body" "$d" "42" "aaaa"
+
+d=$(init_shell_case shell-sec-or-true)
+sed 's/^test_alpha$/test_alpha || true/' "$d/base-shell/unit.sh" > "$d/head-shell/unit.sh"
+run_shell_case "suppressing test_* failure with || true fails" 1 "failure suppressed" "$d" "42" "aaaa"
+
+d=$(init_shell_case shell-sec-subshell-runner)
+sed 's/^agy_decision allow "worktree edit allowed"$/( agy_decision allow "worktree edit allowed" )/' "$d/base-shell/guards.sh" > "$d/head-shell/guards.sh"
+run_shell_case "wrapping non-check runner in subshell fails" 1 "subshell or pipeline hides failure" "$d" "42" "aaaa"
+
+echo "test-ledger tests: PASS (37/37)"
