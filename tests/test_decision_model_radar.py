@@ -179,7 +179,7 @@ class HardCaseRadarTests(unittest.TestCase):
             radar.compute_fragility_score(decision_flipped=True, delta_prob_l1=0.30, permutations_tested=2, flipped_permutations=1),
         )
         # Invalid inputs fail closed with RadarInputError (exit 2)
-        for bad in ({"delta_prob_l1": -0.1}, {"delta_prob_l1": 2.5}, {"delta_prob_l1": float("nan")}, {"delta_prob_l1": True}, {"margin": 1.2}):
+        for bad in ({"delta_prob_l1": -0.1}, {"delta_prob_l1": 2.5}, {"delta_prob_l1": float("nan")}, {"delta_prob_l1": True}, {"delta_prob_l1": False}, {"margin": 1.2}):
             with self.assertRaises(radar.RadarInputError) as ctx:
                 radar.compute_fragility_score(bad)
             self.assertEqual(ctx.exception.exit_code, 2)
@@ -243,11 +243,29 @@ class HardCaseRadarTests(unittest.TestCase):
                     {"case_id": "launder-1", "split": "tuning", "tier": "public", "delta_prob_l1": 0.4},
                     {"case_id": "launder-1", "split": "held_out", "tier": "public", "delta_prob_l1": 0.1},
                 ],
+                [
+                    {"case_id": "launder-2", "split": "tuning", "tier": "public", "source_split": "tuning", "delta_prob_l1": 0.05},
+                    {"case_id": "launder-2", "split": "tuning", "tier": "public", "source_split": "held_out", "delta_prob_l1": 0.85, "decision_flipped": True},
+                ],
+                [
+                    {"case_id": "launder-3", "split": "tuning", "tier": "public", "delta_prob_l1": 0.05},
+                    {"case_id": "launder-3", "split": "tuning", "tier": "public", "meta": {"split": "held_out"}, "delta_prob_l1": 0.85},
+                ],
             ]
             for payload in bad_cases:
                 with self.assertRaises(radar.RadarPolicyError) as ctx:
                     radar.build_tuning_arena_diagnostics(payload)
                 self.assertEqual(ctx.exception.exit_code, 3)
+
+            # Malformed CalibrationReport fields fail closed with RadarInputError (exit 2)
+            for bad_rep in (
+                {"case_summaries": "corrupt", "tuning_sensitivity_radar": []},
+                {"case_summaries": [123], "tuning_sensitivity_radar": []},
+                {"case_summaries": [], "tuning_sensitivity_radar": [], "private_count": "bad"},
+            ):
+                with self.assertRaises(radar.RadarInputError) as ctx:
+                    radar.build_tuning_arena_diagnostics(None, calibration_report=bad_rep)
+                self.assertEqual(ctx.exception.exit_code, 2)
 
             # CalibrationReport with held_out or private_count > 0 refused on Arena export (exit 3), allowed on nomination pack
             ho_report = {
@@ -417,8 +435,11 @@ class HardCaseRadarTests(unittest.TestCase):
         self.assertEqual(st.returncode, 0, st.stderr)
         self.assertTrue(json.loads(st.stdout)["ok"])
 
-        # Missing input exits 2
+        # Missing input or empty-string CLI path flags exit 2
         self.assertEqual(_run_cli([]).returncode, 2)
+        self.assertEqual(_run_cli(["--telemetry-dir", ""]).returncode, 2)
+        self.assertEqual(_run_cli(["--telemetry-dir", str(REPO_ROOT), "--out-arena-diagnostics", ""]).returncode, 2)
+        self.assertEqual(_run_cli(["--telemetry-dir", str(REPO_ROOT), "--private-dir", ""]).returncode, 2)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

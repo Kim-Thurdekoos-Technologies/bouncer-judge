@@ -269,10 +269,14 @@ def _is_uncertain_undercalibrated(ev: Mapping[str, Any]) -> bool:
 
 
 def _score_and_reasons(ev: Mapping[str, Any], min_l1: float, low_m: float) -> tuple[float, list[str]]:
-    dl1 = _finite_float(ev.get("delta_prob_l1", 0.0) or 0.0, "delta_prob_l1", 0.0, 2.0)
-    rel = _finite_float(ev["label_reliability"] if ev.get("label_reliability") is not None else 1.0, "label_reliability", 0.0, 1.0)
+    raw_dl1 = ev.get("delta_prob_l1")
+    dl1 = _finite_float(0.0 if raw_dl1 is None else raw_dl1, "delta_prob_l1", 0.0, 2.0)
+    raw_rel = ev.get("label_reliability")
+    rel = _finite_float(1.0 if raw_rel is None else raw_rel, "label_reliability", 0.0, 1.0)
     mg = _finite_float(ev["margin"], "margin", 0.0, 1.0) if ev.get("margin") is not None else None
-    flips, perms = _int_ge(ev.get("flipped_permutations") or 0, "flipped_permutations"), max(1, _int_ge(ev.get("permutations_tested") or 1, "permutations_tested"))
+    raw_flips, raw_perms = ev.get("flipped_permutations"), ev.get("permutations_tested")
+    flips = _int_ge(0 if raw_flips is None else raw_flips, "flipped_permutations")
+    perms = max(1, _int_ge(1 if raw_perms is None else raw_perms, "permutations_tested"))
     reasons, score = [], 0.0
     if bool(ev.get("decision_flipped")) or flips > 0:
         reasons.append("permutation_flip")
@@ -328,9 +332,12 @@ def _dedup_key(rec: Mapping[str, Any], fallback: str) -> str:
 
 
 def _merge_candidate(bucket: dict[str, dict[str, Any]], key: str, patch: Mapping[str, Any], source: str) -> None:
-    dl1 = _finite_float(patch.get("delta_prob_l1", 0.0) or 0.0, "delta_prob_l1", 0.0, 2.0)
+    raw_dl1 = patch.get("delta_prob_l1")
+    dl1 = _finite_float(0.0 if raw_dl1 is None else raw_dl1, "delta_prob_l1", 0.0, 2.0)
     mg = _finite_float(patch["margin"], "margin", 0.0, 1.0) if patch.get("margin") is not None else None
-    perms, flips = _int_ge(patch.get("permutations_tested") or 0, "permutations_tested"), _int_ge(patch.get("flipped_permutations") or 0, "flipped_permutations")
+    raw_perms, raw_flips = patch.get("permutations_tested"), patch.get("flipped_permutations")
+    perms = _int_ge(0 if raw_perms is None else raw_perms, "permutations_tested")
+    flips = _int_ge(0 if raw_flips is None else raw_flips, "flipped_permutations")
     cur = bucket.get(key)
     if cur is None:
         bucket[key] = {**dict(patch), "candidate_id": key, "split": _merge_label(patch.get("split"), None, safe_default="tuning"), "tier": _merge_label(patch.get("tier"), None, safe_default="public", is_tier=True), "delta_prob_l1": dl1, "margin": mg, "permutations_tested": perms, "flipped_permutations": flips, "observation_count": 1, "sources": [source]}
@@ -338,6 +345,11 @@ def _merge_candidate(bucket: dict[str, dict[str, Any]], key: str, patch: Mapping
     cur["observation_count"], cur["sources"] = int(cur.get("observation_count", 1)) + 1, sorted(set(cur["sources"]) | {source})
     cur["split"] = _merge_label(cur.get("split"), patch.get("split"), safe_default="tuning")
     cur["tier"] = _merge_label(cur.get("tier"), patch.get("tier"), safe_default="public", is_tier=True)
+    if cur.get("source_split") is not None or patch.get("source_split") is not None:
+        cur["source_split"] = _merge_label(cur.get("source_split"), patch.get("source_split"), safe_default="tuning")
+    for tk in ("source_tier", "data_tier"):
+        if cur.get(tk) is not None or patch.get(tk) is not None:
+            cur[tk] = _merge_label(cur.get(tk), patch.get(tk), safe_default="public", is_tier=True)
     cur["decision_flipped"] = bool(cur.get("decision_flipped")) or bool(patch.get("decision_flipped"))
     cur["delta_prob_l1"] = max(float(cur.get("delta_prob_l1") or 0.0), dl1)
     cur["permutations_tested"] = max(int(cur.get("permutations_tested") or 0), perms)
@@ -352,7 +364,7 @@ def _merge_candidate(bucket: dict[str, dict[str, Any]], key: str, patch: Mapping
         cur["human_override"] = True
         if new_rel >= prev_rel:
             cur.update({fk: patch[fk] for fk in ("human_label", "label_source", "outcome_reason_code", "label_reliability") if patch.get(fk) is not None})
-    for fk in (*_COPY_KEYS, "source_split", "source_tier", "data_tier"):
+    for fk in _COPY_KEYS:
         if not cur.get(fk) and patch.get(fk) not in (None, ""):
             cur[fk] = patch[fk]
     for flag in ("is_private", "private_lockbox", "lockbox"):
@@ -419,15 +431,22 @@ def extract_candidates(
             patch = _base_patch(src, inf, out, split=_merge_label(inf.get("split") if inf else None, out.get("split"), safe_default="tuning"), tier=_merge_label(inf.get("tier") if inf else None, out.get("tier"), safe_default="public", is_tier=True), human_override=disagrees, human_label=out.get("label_value") if disagrees else None, label_source=out.get("label_source"), outcome_reason_code=out.get("reason_code"), label_reliability=rel)
             _merge_candidate(bucket, key, patch, "outcomes")
     if calibration_report is not None:
+        if not isinstance(calibration_report, Mapping):
+            raise RadarInputError("calibration_report must be a mapping", error_code="invalid_calibration_report")
         _assert_no_forbidden_payload(calibration_report, "calibration_report")
-        for entry in calibration_report.get("tuning_sensitivity_radar", ()) or ():
-            if isinstance(entry, Mapping):
-                patch = _base_patch(entry, split=entry.get("split"), tier=entry.get("tier"), delta_prob_l1=entry.get("delta_prob_l1", 0.0), decision_flipped=bool(entry.get("decision_flipped")), permutations_tested=entry.get("permutations_tested") or 1, flipped_permutations=entry.get("flipped_permutations") or 0)
-                _merge_candidate(bucket, _dedup_key(patch, str(entry.get("case_id") or "radar")), patch, "calibration_report")
-        for cs in calibration_report.get("case_summaries", ()) or ():
-            if isinstance(cs, Mapping):
-                patch = _base_patch(cs, split=cs.get("split"), tier=cs.get("tier"), abstained=(cs.get("confident") is False) or (cs.get("predicted_band") == "unsure"), delta_prob_l1=cs.get("shuffle_delta_l1") or 0.0, decision_flipped=bool(cs.get("shuffle_flipped")), permutations_tested=cs.get("shuffle_permutations_tested") or 0)
-                _merge_candidate(bucket, _dedup_key(patch, str(cs.get("case_id") or "summary")), patch, "calibration_report")
+        for list_key in ("tuning_sensitivity_radar", "case_summaries"):
+            raw_list = calibration_report.get(list_key)
+            if raw_list is not None and (isinstance(raw_list, (str, bytes, bytearray)) or not isinstance(raw_list, Sequence)):
+                raise RadarInputError(f"calibration_report.{list_key} must be a list of objects", error_code="invalid_calibration_report")
+            for idx, elem in enumerate(raw_list or ()):
+                if not isinstance(elem, Mapping):
+                    raise RadarInputError(f"calibration_report.{list_key}[{idx}] must be an object", error_code="invalid_calibration_report")
+        for entry in calibration_report.get("tuning_sensitivity_radar") or ():
+            patch = _base_patch(entry, split=entry.get("split"), tier=entry.get("tier"), delta_prob_l1=entry.get("delta_prob_l1", 0.0), decision_flipped=bool(entry.get("decision_flipped")), permutations_tested=entry.get("permutations_tested") or 1, flipped_permutations=entry.get("flipped_permutations") or 0)
+            _merge_candidate(bucket, _dedup_key(patch, str(entry.get("case_id") or "radar")), patch, "calibration_report")
+        for cs in calibration_report.get("case_summaries") or ():
+            patch = _base_patch(cs, split=cs.get("split"), tier=cs.get("tier"), abstained=(cs.get("confident") is False) or (cs.get("predicted_band") == "unsure"), delta_prob_l1=0.0 if cs.get("shuffle_delta_l1") is None else cs.get("shuffle_delta_l1"), decision_flipped=bool(cs.get("shuffle_flipped")), permutations_tested=0 if cs.get("shuffle_permutations_tested") is None else cs.get("shuffle_permutations_tested"))
+            _merge_candidate(bucket, _dedup_key(patch, str(cs.get("case_id") or "summary")), patch, "calibration_report")
     return list(bucket.values())
 
 
@@ -512,8 +531,11 @@ def build_tuning_arena_diagnostics(
         if isinstance(source, Mapping):
             for sname in _STREAMS:
                 arena_mod.assert_no_forbidden_split_metadata(list(source.get(sname, ())))
+        elif source is not None:
+            arena_mod.assert_no_forbidden_split_metadata(source)
         if calibration_report is not None:
-            if int(calibration_report.get("private_count") or 0) > 0:
+            raw_priv = calibration_report.get("private_count")
+            if _int_ge(0 if raw_priv is None else raw_priv, "private_count") > 0:
                 raise RadarPolicyError("3-tier firewall refusal: private_lockbox cases present", error_code="forbidden_split")
             arena_mod.assert_no_forbidden_split_metadata(calibration_report)
         for cand in candidates:
@@ -568,7 +590,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(_run_self_test(), sort_keys=True))
             return 0
         min_l1, top_k = _finite_float(args.min_l1_shift, "--min-l1-shift", 0.0, 2.0), _int_ge(args.top_k, "--top-k", 1)
-        if not args.telemetry_dir and not args.calibration_report:
+        for flag, val in (("--telemetry-dir", args.telemetry_dir), ("--calibration-report", args.calibration_report), ("--out-nominations", args.out_nominations), ("--out-arena-diagnostics", args.out_arena_diagnostics), ("--private-dir", args.private_dir)):
+            if val is not None and not str(val).strip():
+                raise RadarInputError(f"{flag} must be a non-empty path", error_code="invalid_path")
+        if args.telemetry_dir is None and args.calibration_report is None:
             raise RadarInputError("provide --telemetry-dir and/or --calibration-report", error_code="missing_input")
         streams = load_telemetry_streams(args.telemetry_dir) if args.telemetry_dir else None
         cal_report = load_calibration_report(args.calibration_report) if args.calibration_report else None
