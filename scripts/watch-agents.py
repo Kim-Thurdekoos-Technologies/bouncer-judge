@@ -73,7 +73,10 @@ def safe_dir(base: pathlib.Path, *parts: str) -> pathlib.Path | None:
     return cur
 def run_cmd(args: list[str], cwd: pathlib.Path | None = None, timeout: float = 10.0) -> tuple[int, str, str]:
     try:
-        p = subprocess.run(args, cwd=str(cwd) if cwd else None, capture_output=True, text=True, errors="replace", timeout=timeout, check=False)
+        p = subprocess.run(
+            args, cwd=str(cwd) if cwd else None, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, errors="replace", timeout=timeout, check=False,
+        )
         return p.returncode, p.stdout, p.stderr
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 127, "", str(exc)
@@ -136,12 +139,38 @@ def extract_issue(name: str, branch: str, pr: dict[str, Any] | None) -> str:
         if m := ISSUE_BRANCH_RE.match(cand):
             return f"#{m.group(1)}"
     return f"#{m.group(1) or m.group(2)}" if (pr and isinstance(pr.get("title"), str) and (m := ISSUE_TITLE_RE.search(pr["title"]))) else ""
+def extract_gh_error(out: str, err: str, rc: int) -> str:
+    if out.strip():
+        with suppress(json.JSONDecodeError):
+            if isinstance(data := json.loads(out), dict) and isinstance(msg := data.get("message"), str):
+                if clean := CTRL_RE.sub(" ", msg).strip():
+                    return clean
+    for stream in (err, out):
+        for ln in stream.splitlines():
+            if (clean := CTRL_RE.sub(" ", ln).strip()) and clean.lower() != "working...":
+                return clean
+    return f"exit {rc}"
+
+def merge_succeeded(rc: int, out: str, err: str) -> tuple[bool, str]:
+    if rc != 0:
+        return False, extract_gh_error(out, err, rc)
+    if out.strip():
+        with suppress(json.JSONDecodeError):
+            if isinstance(data := json.loads(out), dict) and data.get("merged") is not True:
+                return False, extract_gh_error(out, err, rc)
+    return True, ""
+
 def build_merge_command(pr_number: int, head_oid: str) -> list[str]:
     if not is_int_not_bool(pr_number) or pr_number <= 0:
         raise ValueError(f"invalid PR number: {pr_number!r}")
     if not isinstance(head_oid, str) or not HEX40_RE.match(head_oid):
         raise ValueError(f"invalid head commit SHA: {head_oid!r}")
-    return ["gh", "pr", "merge", str(pr_number), "--merge", "--match-head-commit", head_oid]
+    return [
+        "gh", "api", "-X", "PUT",
+        f"repos/{{owner}}/{{repo}}/pulls/{pr_number}/merge",
+        "-f", "merge_method=merge",
+        "-f", f"sha={head_oid}",
+    ]
 def can_merge_row(row: AgentRow, merging_prs: set[int], merged_prs: set[int]) -> bool:
     return row.merge_green == "YES" and is_int_not_bool(row.pr_number) and row.pr_number > 0 and bool(HEX40_RE.match(row.head_oid)) and row.pr_number not in merging_prs and row.pr_number not in merged_prs
 
@@ -270,7 +299,7 @@ def handle_key_event(
         return selected_key, None, None, ("toggle_sbx", None)
     plan = plan_merge_order(rows, merging_prs, merged_prs, default_branch)
     merge_all_avail = bool(plan) and not merge_all_active
-    if key in ("a", "A") or (key in ("ENTER", "m", "M") and selected_key == MERGE_ALL_KEY):
+    if key in ("a", "A") or (key in ("ENTER", " ", "m", "M") and selected_key == MERGE_ALL_KEY):
         if merge_all_active:
             return MERGE_ALL_KEY, None, "Merge All already running", None
         if not plan:
@@ -279,7 +308,7 @@ def handle_key_event(
         return MERGE_ALL_KEY, PendingMergeAll(items), "", None
     if nav := NAV_KEYS.get(key):
         return move_selection(rows, selected_key, direction=nav[0], merge_only=nav[1], merging_prs=merging_prs, merged_prs=merged_prs, merge_all_available=merge_all_avail), None, "", None
-    if key not in ("ENTER", "m", "M"):
+    if key not in ("ENTER", " ", "m", "M"):
         return selected_key, None, None, None
     if merge_all_active:
         return selected_key, None, "Merge All is running — wait or press x/Esc to stop", None
@@ -290,7 +319,7 @@ def handle_key_event(
         return selected_key, PendingMerge(pn, row.branch, row.base_ref, row.head_oid), "", None
     reason = (
         f"PR #{pn} is already merging" if (is_int_not_bool(pn) and pn in merging_prs) else
-        f"PR #{pn} already merged" if (is_int_not_bool(pn) and pn in merged_prs) else
+        f"PR #{pn} already merged" if (is_int_not_bool(pn) and (pn in merged_prs or row.merge_green == "DONE")) else
         (f"Cannot merge #{pn}: not MERGE GREEN" if row.merge_green != "YES" else f"Cannot merge #{pn}: invalid head SHA") if is_int_not_bool(pn) else
         f"Cannot merge {row.name}: no open PR"
     )
@@ -348,6 +377,7 @@ def evaluate_pr_merge_green(
 def inspect_worktree(
     wt_path: pathlib.Path, prs_by_branch: dict[str, dict[str, Any]], tmux_sessions: set[str] | None,
     gh_status: str, now_ts: float, base_sha: str | None = None,
+    merged_by_branch: dict[str, tuple[int, str, str]] | None = None,
 ) -> AgentRow | None:
     if wt_path.is_symlink() or not wt_path.is_dir():
         return None
@@ -416,6 +446,7 @@ def inspect_worktree(
     pr_state = "[ ]" if pr_num is None else ("[x]" if (dirty == 0 and head_sha and head_sha == raw_pr_oid) else "[!]")
     merge_green, ci_summary, merge_reason = evaluate_pr_merge_green(pr if pr_num is not None else None, has_worktree=True, dirty=dirty, head_sha=head_sha, gh_status=gh_status)
     detail = ci_summary if merge_green == "YES" else merge_reason
+    issue_str = extract_issue(name, branch, pr)
     now_text = next(txt for cond, txt in (
         (pr_num is not None, f"PR #{pr_num} ({detail})" if detail else f"PR #{pr_num}"), (passed_state == "[x]", "Ready to open PR"),
         (review_state == "[*]", f"Reviewing (R{max(cycles, 1)})"), (review_state == "[!]", f"{verdict}"),
@@ -424,17 +455,22 @@ def inspect_worktree(
         (dirty > 0, f"Coding ({dirty} file{'s' if dirty != 1 else ''})"), (commits_ahead > 0, f"Committed ({commits_ahead}c, unck)"),
         (tmux_live is True, "Exploring / starting"), (True, "Idle (no tmux)"),
     ) if cond)
+    if pr_num is None and merged_by_branch and (m_entry := merged_by_branch.get(branch)) is not None:
+        m_num, m_oid, m_issue = m_entry
+        if is_int_not_bool(m_num) and m_num > 0 and dirty == 0 and head_sha and isinstance(m_oid, str) and head_sha == m_oid and HEX40_RE.match(m_oid):
+            pr_state, pr_num, merge_green, raw_pr_oid = "[x]", m_num, "DONE", m_oid
+            now_text, issue_str = f"MERGED #{m_num} (rm wt)", (issue_str or (m_issue if isinstance(m_issue, str) else ""))
     return AgentRow(
-        name, branch, extract_issue(name, branch, pr), True, code_state, check_state, review_state, passed_state, pr_state,
+        name, branch, issue_str, True, code_state, check_state, review_state, passed_state, pr_state,
         cycles, merge_green, now_text, pr_num, tmux_live, dirty, commits_ahead, verdict,
-        str(pr.get("baseRefName") or "") if pr_num is not None else "", raw_pr_oid if HEX40_RE.match(raw_pr_oid) else "",
+        str(pr.get("baseRefName") or "") if pr is not None and pr_num is not None else "", raw_pr_oid if HEX40_RE.match(raw_pr_oid) else "",
     )
 
 def fetch_open_prs(repo_root: pathlib.Path) -> tuple[str, list[dict[str, Any]], str]:
     fields = "number,title,headRefName,headRefOid,baseRefName,isDraft,mergeable,author,statusCheckRollup,url"
     rc, out, err = run_cmd(["gh", "pr", "list", "--state", "open", "--limit", "100", "--json", fields], cwd=repo_root, timeout=15.0)
     if rc != 0:
-        return "error", [], (err.strip().splitlines()[0] if err.strip() else f"exit {rc}")
+        return "error", [], extract_gh_error(out, err, rc)
     with suppress(json.JSONDecodeError):
         if isinstance(data := json.loads(out), list):
             return "ok", [i for i in data if isinstance(i, dict)], ""
@@ -446,7 +482,7 @@ def fetch_single_pr(repo_root: pathlib.Path, pr_number: int) -> tuple[str, dict[
     fields = "number,state,isDraft,mergeable,headRefName,headRefOid,baseRefName,statusCheckRollup"
     rc, out, err = run_cmd(["gh", "pr", "view", str(pr_number), "--json", fields], cwd=repo_root, timeout=15.0)
     if rc != 0:
-        return "error", None, (err.strip().splitlines()[0] if err.strip() else f"exit {rc}")
+        return "error", None, extract_gh_error(out, err, rc)
     with suppress(json.JSONDecodeError):
         if isinstance(data := json.loads(out), dict):
             return "ok", data, ""
@@ -479,19 +515,27 @@ def fetch_tmux_sessions(sandbox: str) -> tuple[str, set[str] | None, str]:
     return ("ok", {ln.strip() for ln in out.splitlines() if ln.strip()}, "") if rc == 0 else (("ok", set(), "") if "no server running" in err.lower() else ("unavailable", None, err.strip().splitlines()[0] if err.strip() else f"exit {rc}"))
 
 def collect_rows(
-    repo_root: pathlib.Path, prs: list[dict[str, Any]], gh_status: str, tmux_sessions: set[str] | None, now_ts: float | None = None
+    repo_root: pathlib.Path, prs: list[dict[str, Any]], gh_status: str, tmux_sessions: set[str] | None,
+    now_ts: float | None = None, session_merged: dict[int, tuple[str, str, str]] | None = None,
 ) -> list[AgentRow]:
     now_ts, valid_prs = (time.time() if now_ts is None else now_ts), [p for p in prs if isinstance(p, dict)]
     prs_by_branch = {b: p for p in reversed(valid_prs) if isinstance(b := p.get("headRefName"), str)}
+    merged_by_branch = {
+        m_b: (m_n, m_oid, m_iss)
+        for m_n, (m_b, m_oid, m_iss) in sorted((session_merged or {}).items())
+        if is_int_not_bool(m_n) and m_n > 0 and isinstance(m_b, str) and m_b
+    }
     rows, seen = [], set()
     if wt_root := safe_dir(repo_root, ".claude", "worktrees"):
         children = sorted(wt_root.iterdir(), key=lambda p: p.name)
         base_sha = next((o.strip() for ref in ("origin/main", "main") for rc, o, _ in [run_cmd(["git", "-C", str(repo_root), "rev-parse", "-q", "--verify", ref], timeout=5.0)] if rc == 0 and HEX40_RE.match(o.strip())), None)
-        inspect_one = lambda ch: inspect_worktree(ch, prs_by_branch, tmux_sessions, gh_status, now_ts, base_sha)  # noqa: E731
+        inspect_one = lambda ch: inspect_worktree(ch, prs_by_branch, tmux_sessions, gh_status, now_ts, base_sha, merged_by_branch)  # noqa: E731
         with ThreadPoolExecutor(max_workers=min(8, max(len(children), 1))) as pool:
             inspected = list(pool.map(inspect_one, children)) if len(children) > 1 else [inspect_one(ch) for ch in children]
         rows = [row for row in inspected if row is not None]
         seen = {row.branch for row in rows}
+    open_pr_nums = {p["number"] for p in valid_prs if is_int_not_bool(p.get("number"))}
+    open_branches: set[str] = set()
     for pr in sorted(valid_prs, key=lambda p: p["number"] if is_int_not_bool(p.get("number")) else 0):
         author, pr_num, branch = pr.get("author"), pr.get("number"), str(pr.get("headRefName") or "")
         if (isinstance(author, dict) and author.get("is_bot") is True) or not branch or branch in seen or not is_int_not_bool(pr_num):
@@ -499,6 +543,13 @@ def collect_rows(
         mg, ci, reason = evaluate_pr_merge_green(pr, has_worktree=False, dirty=0, head_sha="", gh_status=gh_status)
         detail, raw_oid = (ci if mg == "YES" else reason), str(pr.get("headRefOid") or "")
         rows.append(AgentRow(branch, branch, extract_issue(branch, branch, pr), False, " - ", " - ", " - ", " - ", "[x]", None, mg, f"PR #{pr_num} ({detail}, no wt)" if detail else f"PR #{pr_num} (no wt)", pr_num, base_ref=str(pr.get("baseRefName") or ""), head_oid=raw_oid if HEX40_RE.match(raw_oid) else ""))
+        open_branches.add(branch)
+    for m_num, (m_branch, m_oid, m_issue) in sorted((session_merged or {}).items()):
+        if not is_int_not_bool(m_num) or m_num <= 0 or not isinstance(m_branch, str) or not m_branch or m_branch in seen or m_branch in open_branches or m_num in open_pr_nums:
+            continue
+        iss = m_issue if (isinstance(m_issue, str) and m_issue) else extract_issue(m_branch, m_branch, None)
+        oid = m_oid if (isinstance(m_oid, str) and HEX40_RE.match(m_oid)) else ""
+        rows.append(AgentRow(m_branch, m_branch, iss, False, " - ", " - ", " - ", " - ", "[x]", None, "DONE", f"MERGED #{m_num}", m_num, head_oid=oid))
     return rows
 
 def fit_text(text: str, width: int) -> str:
@@ -523,11 +574,18 @@ def render_dashboard(
     inner, col = 114, (lambda s, c: f"\x1b[{c}m{s}\x1b[0m" if (use_color and c) else s)
     merging, merged = merging_prs or set(), merged_prs or set()
     eq, dash = "+" + "=" * inner + "+", "+" + "-" * inner + "+"
-    total, pr_open, merge_yes = len(rows), sum(r.pr_number is not None for r in rows), sum(r.merge_green == "YES" for r in rows)
+    total = len(rows)
+    pr_open = sum(r.pr_number is not None and r.merge_green != "DONE" for r in rows)
+    merge_yes, merged_done = sum(r.merge_green == "YES" for r in rows), sum(r.merge_green == "DONE" for r in rows)
     active = sum(any(t in ("[*]", "[!]") for t in (r.code, r.check, r.review)) for r in rows)
-    tl, tr = "  BOUNCER-JUDGE WORKFLOW MONITOR", "  |  ".join([CTRL_RE.sub(" ", now_label), f"{pr_open}/{total} PR OPEN", f"{merge_yes}/{total} MERGE GREEN"] + ([f"{active} ACTIVE"] if active else [])) + "  "
+    tr_parts = [CTRL_RE.sub(" ", now_label), f"{pr_open}/{total} PR OPEN", f"{merge_yes}/{total} MERGE GREEN"]
+    if merged_done:
+        tr_parts.append(f"{merged_done} MERGED")
+    if active:
+        tr_parts.append(f"{active} ACTIVE")
+    tl, tr = "  BOUNCER-JUDGE WORKFLOW MONITOR", "  |  ".join(tr_parts) + "  "
     hdr = f"{tl}{' ' * (inner - len(tl) - len(tr))}{tr}" if inner - len(tl) - len(tr) >= 1 else fit_text(f"{tl}  {tr.strip()}", inner)
-    keys, leg_l = ("[Tab] next [Enter/m] merge [a] merge-all [r] ref [q] quit" if interactive else "Mode: --once (deterministic)"), "  [x] done [*] active [!] fail [ ] pending"
+    keys, leg_l = ("[Tab] next [Enter/Spc] merge [a] all [r] ref [q] quit" if interactive else "Mode: --once (deterministic)"), "  [x] done [*] active [!] fail [ ] pending"
     lines = [
         eq, f"|{hdr}|", eq,
         f"|{fit_text('  Pipeline:  CODE --> CHK --> REV --> PASS --> PR  |  CYC: review rounds (cap 2)  |  MERGE: YES/NO  |  ACTION', inner)}|",
@@ -543,9 +601,10 @@ def render_dashboard(
         np = fit_text(r.name, 22 - len(issue)).rstrip() if (issue and len(issue) < 21) else ""
         label = f"{np}{' ' * max(23 - len(np) - len(issue), 1)}{issue}" if np else fit_text(f"{r.name} {issue}".strip(), 23)
         conn = lambda t: col(" --> ", "32") if t == "[x]" else col("     " if t == " - " else " ... ", "2")  # noqa: E731
-        mcode = "32;1" if r.merge_green == "YES" else ("31;1" if (r.merge_green == "ERR" or (r.merge_green == "NO" and r.pr_number is not None)) else "2")
+        is_merged = r.merge_green == "DONE" or (is_int_not_bool(r.pr_number) and r.pr_number in merged)
+        mcode = "32;1" if r.merge_green in ("YES", "DONE") else ("31;1" if (r.merge_green == "ERR" or (r.merge_green == "NO" and r.pr_number is not None and not is_merged)) else "2")
         valid_pr = r.merge_green == "YES" and is_int_not_bool(r.pr_number) and r.pr_number > 0 and bool(HEX40_RE.match(r.head_oid))
-        action_s = col("[MERGING]", "33;1") if (valid_pr and r.pr_number in merging) else (col("[MERGED ]", "32;1") if (valid_pr and r.pr_number in merged) else (col("[ MERGE ]", "30;42;1" if is_sel else "32;1") if valid_pr else col("[  ---  ]", "2")))
+        action_s = col("[MERGED ]", "32;1") if is_merged else (col("[MERGING]", "33;1") if (valid_pr and r.pr_number in merging) else (col("[ MERGE ]", "30;42;1" if is_sel else "32;1") if valid_pr else col("[  ---  ]", "2")))
         stages = "".join(f"{col(t, TOKEN_COLORS.get(t, ''))}{conn(t)}" for t in (r.code, r.check, r.review, r.passed))
         lines.append(f"|{col('> ', '36;1') if is_sel else '  '}{label}  {stages}{col(r.pr, TOKEN_COLORS.get(r.pr, ''))}  {style_cycles(r.cycles, use_color)}  {col(f'{r.merge_green:^5}', mcode)}  {action_s}  {fit_text(r.now, 23)}  |")
     lines.append(eq)
@@ -592,7 +651,7 @@ class LiveState:
         self.gh_status, self.gh_error, self.gh_updated_at, self.gh_fetching = ("offline" if offline else "pending"), "", None, False
         self.sbx_enabled, self.tmux_sessions, self.sbx_updated_at, self.sbx_fetching = sbx_enabled and not offline, None, None, False
         self.sbx_status, self.local_updated_at, self.local_fetching, self.local_dirty, self.gh_dirty = ("pending" if self.sbx_enabled else "off"), None, False, True, False
-        self.merging_prs, self.merged_prs, self.toast = set(), set(), ""
+        self.merging_prs, self.merged_prs, self.session_merged, self.toast = set(), set(), {}, ""
         self.merge_all_active, self.merge_all_cancel, self.merge_all_progress = False, threading.Event(), ""
 
     def start_fetch(self, kind: str, target: Any) -> None:
@@ -602,11 +661,11 @@ class LiveState:
             setattr(self, f"{kind}_fetching", True)
             if kind in ("gh", "local"):
                 setattr(self, f"{kind}_dirty", False)
-            snap = (list(self.prs), self.gh_status, set(self.tmux_sessions) if self.tmux_sessions is not None else None) if kind == "local" else None
+            snap = (list(self.prs), self.gh_status, set(self.tmux_sessions) if self.tmux_sessions is not None else None, dict(self.session_merged)) if kind == "local" else None
         def worker() -> None:
             try:
                 if kind == "local" and snap is not None:
-                    rows = collect_rows(target, *snap)
+                    rows = collect_rows(target, snap[0], snap[1], snap[2], session_merged=snap[3])
                     with self.lock:
                         self.rows = rows
                 else:
@@ -616,7 +675,6 @@ class LiveState:
                             self.gh_status, prs, self.gh_error = res
                             if self.gh_status == "ok":
                                 self.prs = prs
-                                self.merged_prs.intersection_update({p.get("number") for p in prs if is_int_not_bool(p.get("number"))})
                         elif self.sbx_enabled:
                             self.sbx_status, self.tmux_sessions, _ = res
                         self.local_dirty = True
@@ -634,6 +692,13 @@ class LiveState:
     def start_local_fetch(self, repo_root: pathlib.Path) -> None:
         self.start_fetch("local", repo_root)
 
+    def _record_merged_locked(self, pr_number: int, branch: str, head_oid: str) -> None:
+        self.merged_prs.add(pr_number)
+        issue = next((r.issue for r in self.rows if r.pr_number == pr_number), "") or extract_issue(branch, branch, None)
+        self.session_merged[pr_number] = (branch, head_oid, issue)
+        self.gh_dirty = True
+        self.local_dirty = True
+
     def start_merge(self, pending: PendingMerge, repo_root: pathlib.Path) -> None:
         with self.lock:
             if self.merge_all_active or pending.pr_number in self.merging_prs or pending.pr_number in self.merged_prs:
@@ -643,13 +708,14 @@ class LiveState:
             self.redraw_event.set()
         def worker() -> None:
             try:
-                rc, _, err = run_cmd(build_merge_command(pending.pr_number, pending.head_oid), cwd=repo_root, timeout=30.0)
+                rc, out, err = run_cmd(build_merge_command(pending.pr_number, pending.head_oid), cwd=repo_root, timeout=30.0)
+                ok, reason = merge_succeeded(rc, out, err)
                 with self.lock:
-                    if rc == 0:
-                        self.merged_prs.add(pending.pr_number)
+                    if ok:
+                        self._record_merged_locked(pending.pr_number, pending.branch, pending.head_oid)
                         self.toast = f"Merged PR #{pending.pr_number} ({pending.branch}) — refreshing GitHub..."
                     else:
-                        self.toast = f"Merge #{pending.pr_number} failed: {CTRL_RE.sub(' ', err.strip().splitlines()[0] if err.strip() else f'exit {rc}')[:64]}"
+                        self.toast = f"Merge #{pending.pr_number} failed: {reason[:64]}"
             except Exception as exc:
                 with self.lock:
                     self.toast = f"Merge #{pending.pr_number} failed: {CTRL_RE.sub(' ', str(exc))[:64]}"
@@ -739,17 +805,16 @@ class LiveState:
                         with self.lock:
                             self.merge_all_progress = f"Merge All {idx + 1}/{total}: merging #{item.pr_number}..."
                             self.redraw_event.set()
-                        rc, _, merr = run_cmd(build_merge_command(item.pr_number, item.head_oid), cwd=repo_root, timeout=30.0)
-                        if rc == 0:
+                        rc, out, merr = run_cmd(build_merge_command(item.pr_number, item.head_oid), cwd=repo_root, timeout=30.0)
+                        ok, reason = merge_succeeded(rc, out, merr)
+                        if ok:
                             merged_count += 1
                             with self.lock:
-                                self.merged_prs.add(item.pr_number)
-                                self.gh_dirty = True
+                                self._record_merged_locked(item.pr_number, item.branch, item.head_oid)
                                 self.redraw_event.set()
                             self.start_fetch("gh", repo_root)
                         else:
-                            msg = CTRL_RE.sub(" ", merr.strip().splitlines()[0] if merr.strip() else f"exit {rc}")[:24]
-                            skipped.append(f"#{item.pr_number} {msg}")
+                            skipped.append(f"#{item.pr_number} {reason[:24]}")
                             failed_branches.add(item.branch)
                     finally:
                         with self.lock:
@@ -768,7 +833,7 @@ class LiveState:
                 with self.lock:
                     self.merge_all_active, self.merge_all_progress = False, ""
                     self.merging_prs.difference_update(it.pr_number for it in items)
-                    self.gh_dirty, self.gh_updated_at, self.toast = True, None, summary
+                    self.gh_dirty, self.local_dirty, self.gh_updated_at, self.toast = True, True, None, summary
                     self.redraw_event.set()
                 self.start_fetch("gh", repo_root)
 
