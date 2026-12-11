@@ -1257,6 +1257,7 @@ def _evaluate_choice_case(
         option_order=default_order,
         thresholds_path=thresholds_path,
         spec_path=spec_path,
+        dual_order=False,
     )
     if res_orig.exit_code == 5:
         if stop_event is not None:
@@ -1299,6 +1300,7 @@ def _evaluate_choice_case(
             option_order=shuf_order,
             thresholds_path=thresholds_path,
             spec_path=spec_path,
+            dual_order=False,
         )
         if res_shuf.exit_code == 5:
             if stop_event is not None:
