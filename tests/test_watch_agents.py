@@ -114,6 +114,29 @@ def make_pr(
     return pr
 
 
+def make_closed_pr(
+    number: int = 100,
+    *,
+    branch: str = "s30-replay-guard",
+    title: str = "Replay guard (#30)",
+    head_oid: str = "",
+    base_ref: str = "main",
+    state: str = "MERGED",
+    merged_at: str | None = "2026-12-11T20:00:00Z",
+    is_bot: bool = False,
+) -> dict:
+    return {
+        "number": number,
+        "title": title,
+        "state": state,
+        "headRefName": branch,
+        "headRefOid": head_oid,
+        "baseRefName": base_ref,
+        "mergedAt": merged_at,
+        "author": {"login": "bot" if is_bot else "athurdekoos-bot", "is_bot": is_bot},
+    }
+
+
 class WatchAgentsTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="watch-agents-test-")).resolve()
@@ -1120,10 +1143,12 @@ class WatchAgentsTests(unittest.TestCase):
 
         # Exception inside gh worker resets gh_fetching via try/finally
         orig_fetch_prs = watch.fetch_open_prs
+        orig_fetch_closed = watch.fetch_closed_prs
         try:
             def boom_prs(_root):
                 raise RuntimeError("boom")
             watch.fetch_open_prs = boom_prs
+            watch.fetch_closed_prs = lambda _root: ("ok", [], "")
             st3 = watch.LiveState(offline=False, sbx_enabled=False)
             st3.start_fetch("gh", self.repo)
             self.assertTrue(st3.redraw_event.wait(timeout=5.0))
@@ -1136,10 +1161,12 @@ class WatchAgentsTests(unittest.TestCase):
                 self.assertIn("boom", st3.gh_error)
         finally:
             watch.fetch_open_prs = orig_fetch_prs
+            watch.fetch_closed_prs = orig_fetch_closed
 
         # Mocked LiveState.start_merge: verifies exact REST API build_merge_command args, JSON merged=false fail-closed, error extraction, and finally cleanup
         orig_run_cmd = watch.run_cmd
         orig_fetch_prs2 = watch.fetch_open_prs
+        orig_fetch_closed2 = watch.fetch_closed_prs
         recorded_cmds: list[list[str]] = []
         try:
             sha = "a" * 40
@@ -1148,6 +1175,7 @@ class WatchAgentsTests(unittest.TestCase):
                 return 0, json.dumps({"sha": sha, "merged": True, "message": "Pull Request successfully merged"}), ""
             watch.run_cmd = fake_run_ok
             watch.fetch_open_prs = lambda _root: ("ok", [], "")
+            watch.fetch_closed_prs = lambda _root: ("ok", [], "")
             st4 = watch.LiveState(offline=False, sbx_enabled=False)
             st4.start_merge(watch.PendingMerge(120, "s51-lock", "main", sha), self.repo)
             deadline = time.monotonic() + 5.0
@@ -1198,6 +1226,7 @@ class WatchAgentsTests(unittest.TestCase):
         finally:
             watch.run_cmd = orig_run_cmd
             watch.fetch_open_prs = orig_fetch_prs2
+            watch.fetch_closed_prs = orig_fetch_closed2
 
     def test_plan_merge_order_topological_and_fail_closed(self) -> None:
         sha = "a" * 40
@@ -1333,6 +1362,7 @@ class WatchAgentsTests(unittest.TestCase):
         orig_fetch_single = watch.fetch_single_pr
         orig_run_cmd = watch.run_cmd
         orig_fetch_prs = watch.fetch_open_prs
+        orig_fetch_closed = watch.fetch_closed_prs
         try:
             # 1. Stacked wave: #120 (main) -> #128 (main) -> #129 (retargets watch-markers -> main, UNKNOWN -> MERGEABLE)
             merged_cmds: list[list[str]] = []
@@ -1355,6 +1385,7 @@ class WatchAgentsTests(unittest.TestCase):
             watch.fetch_single_pr = fake_single_1
             watch.run_cmd = fake_run_1
             watch.fetch_open_prs = lambda _root: ("ok", [], "")
+            watch.fetch_closed_prs = lambda _root: ("ok", [], "")
 
             st = watch.LiveState(offline=False, sbx_enabled=False)
             items = (
@@ -1499,6 +1530,7 @@ class WatchAgentsTests(unittest.TestCase):
             watch.fetch_single_pr = orig_fetch_single
             watch.run_cmd = orig_run_cmd
             watch.fetch_open_prs = orig_fetch_prs
+            watch.fetch_closed_prs = orig_fetch_closed
 
     def test_extract_gh_error_and_sticky_merged_state(self) -> None:
         # extract_gh_error: JSON message on stdout (sanitized), skipping Working... on stderr, fallback to out / exit rc
@@ -1606,6 +1638,518 @@ class WatchAgentsTests(unittest.TestCase):
         with st.lock:
             r_live = next(r for r in st.rows if r.pr_number == 125)
             self.assertEqual((r_live.merge_green, r_live.now), ("DONE", "MERGED #125"))
+
+    def test_external_merged_and_closed_worktrees_cli_once_json_and_precedence(self) -> None:
+        # classify_closed_pr fail-closed matrix
+        self.assertIsNone(watch.classify_closed_pr({"state": "OPEN", "mergedAt": "2026-12-11T20:00:00Z"}))
+        self.assertEqual(watch.classify_closed_pr({"state": "MERGED", "mergedAt": None}), "MERGED")
+        self.assertEqual(watch.classify_closed_pr({"state": "CLOSED", "mergedAt": "2026-12-11T20:00:00Z"}), "MERGED")
+        self.assertEqual(watch.classify_closed_pr({"state": "CLOSED", "mergedAt": None}), "CLOSED")
+        self.assertEqual(watch.classify_closed_pr({"state": "CLOSED", "mergedAt": "   "}), "CLOSED")
+        self.assertIsNone(watch.classify_closed_pr({"state": ""}))
+        self.assertIsNone(watch.classify_closed_pr("not-a-dict"))  # type: ignore[arg-type]
+
+        wt_merged = self._add_worktree("s122-req-register")
+        h_merged, t_merged = self._commit_file(wt_merged, "m.txt", "v1\n", "merged feat")
+        write_json(wt_merged / ".judge-dev" / "review" / t_merged / "check.json", self._check_marker(tree=t_merged, head=h_merged, status="PASS", dirty=False, exit_code=0))
+        write_json(wt_merged / ".judge-dev" / "review" / t_merged / "verdict.json", {"schema": "bouncer-judge.verdict.v1", "tree": t_merged, "round": 1, "verdict": "MERGE"})
+
+        wt_closed = self._add_worktree("s127-shell-ledger")
+        h_closed, _ = self._commit_file(wt_closed, "c.txt", "v1\n", "closed feat")
+
+        wt_prec = self._add_worktree("dm-arena-loop")
+        h_prec, _ = self._commit_file(wt_prec, "p.txt", "v1\n", "arena feat")
+
+        closed_prs = [
+            make_closed_pr(122, branch="s122-req-register", title="Req register (#54)", head_oid=h_merged, state="MERGED"),
+            make_closed_pr(127, branch="s127-shell-ledger", title="Shell ledger (#42)", head_oid=h_closed, state="CLOSED", merged_at=None),
+            # Historical PR-only merged PR (no worktree, never seen open -> MUST NOT appear on fresh startup)
+            make_closed_pr(50, branch="old-historical", title="Old (#10)", head_oid="e" * 40, state="MERGED"),
+            # Same (branch, head_oid): #100 CLOSED + #101 MERGED + #105 CLOSED -> MERGED #101 MUST win over CLOSED!
+            make_closed_pr(100, branch="dm-arena-loop", title="Arena (#100)", head_oid=h_prec, state="CLOSED", merged_at=None),
+            make_closed_pr(101, branch="dm-arena-loop", title="Arena (#101)", head_oid=h_prec, state="MERGED"),
+            make_closed_pr(105, branch="dm-arena-loop", title="Arena (#105)", head_oid=h_prec, state="CLOSED", merged_at=None),
+        ]
+
+        rows = watch.collect_rows(self.repo, [], "ok", None, closed_prs=closed_prs)
+        by_branch = {r.branch: r for r in rows}
+        self.assertEqual(set(by_branch.keys()), {"s122-req-register", "s127-shell-ledger", "dm-arena-loop"})
+
+        r_m = by_branch["s122-req-register"]
+        self.assertEqual((r_m.pr, r_m.pr_number, r_m.merge_green, r_m.base_ref, r_m.head_oid, r_m.now), ("[x]", 122, "DONE", "main", h_merged, "MERGED #122 (rm wt)"))
+        r_c = by_branch["s127-shell-ledger"]
+        self.assertEqual((r_c.pr, r_c.pr_number, r_c.merge_green, r_c.base_ref, r_c.head_oid, r_c.now), ("[!]", 127, "CLSD", "main", h_closed, "CLOSED #127 (rm wt)"))
+        r_p = by_branch["dm-arena-loop"]
+        self.assertEqual((r_p.pr, r_p.pr_number, r_p.merge_green, r_p.now, r_p.issue), ("[x]", 101, "DONE", "MERGED #101 (rm wt)", "#101"))
+
+        # Duplicate MERGED on same (branch, head_oid): highest PR# wins
+        rows_dup = watch.collect_rows(
+            self.repo, [], "ok", None,
+            closed_prs=closed_prs + [make_closed_pr(108, branch="dm-arena-loop", title="Arena (#108)", head_oid=h_prec, state="MERGED")],
+        )
+        self.assertEqual(next(r for r in rows_dup if r.branch == "dm-arena-loop").pr_number, 108)
+
+        # OPEN strictly beats MERGED and CLOSED on the same (branch, head_oid)
+        open_prec = make_pr(110, branch="dm-arena-loop", title="Arena (#110)", head_oid=h_prec)
+        rows_open = watch.collect_rows(self.repo, [open_prec], "ok", None, closed_prs=closed_prs)
+        r_p_open = next(r for r in rows_open if r.branch == "dm-arena-loop")
+        self.assertEqual((r_p_open.pr_number, r_p_open.merge_green), (110, "YES"))
+
+        # CLSD is not mergeable, excluded from plan_merge_order, gives clear Enter/Space/m toast, and renders cleanly at width 116
+        self.assertFalse(watch.can_merge_row(r_c, set(), set()))
+        self.assertEqual(watch.plan_merge_order(rows, set(), set()), [])
+        for act_key in ("ENTER", " ", "m"):
+            _, pm, toast, act = watch.handle_key_event(act_key, rows, ("s127-shell-ledger", 127), None, set(), set())
+            self.assertIsNone(pm)
+            self.assertIsNone(act)
+            self.assertEqual(toast, "PR #127 is closed (not merged)")
+
+        rendered = watch.render_dashboard(rows, now_label="21:30:00 PST", gh_status="ok", gh_age=0.0, interactive=True, use_color=False)
+        self.assertEqual({len(ln) for ln in rendered.splitlines()}, {116}, rendered)
+        self.assertIn("0/3 PR OPEN  |  0/3 MERGE GREEN  |  2 MERGED", rendered)
+        self.assertIn("CLSD", rendered)
+        self.assertIn("[CLOSED ]", rendered)
+        self.assertIn("CLOSED #127 (rm wt)", rendered)
+        self.assertNotIn("old-historical", rendered)
+
+        rendered_col = watch.render_dashboard(rows, now_label="21:30:00 PST", gh_status="ok", gh_age=0.0, interactive=True, use_color=True)
+        self.assertIn("\x1b[2mCLSD \x1b[0m", rendered_col)
+        self.assertIn("\x1b[2m[CLOSED ]\x1b[0m", rendered_col)
+
+        # CLI --once and --json with stub `gh` returning open + closed PRs
+        stub_bin = self.tmp / "bin"
+        stub_bin.mkdir()
+        open_file = self.tmp / "open.json"
+        closed_file = self.tmp / "closed.json"
+        open_file.write_text("[]\n", encoding="utf-8")
+        closed_file.write_text(json.dumps(closed_prs) + "\n", encoding="utf-8")
+        gh_stub = stub_bin / "gh"
+        gh_stub.write_text(
+            f"#!/bin/sh\n"
+            f"case \"$*\" in\n"
+            f"  *\"--state open\"*) cat \"{open_file}\" ;;\n"
+            f"  *\"--state closed\"*) cat \"{closed_file}\" ;;\n"
+            f"  *) exit 1 ;;\n"
+            f"esac\n",
+            encoding="utf-8",
+        )
+        gh_stub.chmod(0o755)
+        env = clean_git_env({"PATH": f"{stub_bin}:{os.environ.get('PATH', '')}"})
+
+        res_once = subprocess.run(
+            [sys.executable, "-B", str(WATCH_PY), "--once", "--no-sbx", "--no-color", "--root", str(self.repo)],
+            capture_output=True, text=True, env=env, timeout=10, check=True,
+        )
+        self.assertEqual({len(ln) for ln in res_once.stdout.splitlines()}, {116}, res_once.stdout)
+        self.assertIn("MERGED #122 (rm wt)", res_once.stdout)
+        self.assertIn("CLOSED #127 (rm wt)", res_once.stdout)
+        self.assertIn("[MERGED ]", res_once.stdout)
+        self.assertIn("[CLOSED ]", res_once.stdout)
+        self.assertNotIn("old-historical", res_once.stdout)
+
+        res_json = subprocess.run(
+            [sys.executable, "-B", str(WATCH_PY), "--json", "--no-sbx", "--root", str(self.repo)],
+            capture_output=True, text=True, env=env, timeout=10, check=True,
+        )
+        payload = json.loads(res_json.stdout)
+        self.assertEqual(payload["summary"], {"total": 3, "pr_open": 0, "merge_green": 0, "merged": 2, "closed": 1})
+        by_b_json = {a["branch"]: a for a in payload["agents"]}
+        self.assertEqual(by_b_json["s122-req-register"]["merge_green"], "DONE")
+        self.assertEqual(by_b_json["s127-shell-ledger"]["merge_green"], "CLSD")
+        self.assertNotIn("old-historical", by_b_json)
+
+        # Fail-closed on post-merge / post-close edits: dirty OR new commit clears DONE and CLSD
+        (wt_merged / "m.txt").write_text("dirty-edit\n", encoding="utf-8")
+        (wt_closed / "c.txt").write_text("dirty-edit\n", encoding="utf-8")
+        rows_dirty = {r.branch: r for r in watch.collect_rows(self.repo, [], "ok", None, closed_prs=closed_prs)}
+        self.assertEqual((rows_dirty["s122-req-register"].pr, rows_dirty["s122-req-register"].pr_number, rows_dirty["s122-req-register"].merge_green), ("[ ]", None, "NO"))
+        self.assertEqual((rows_dirty["s127-shell-ledger"].pr, rows_dirty["s127-shell-ledger"].pr_number, rows_dirty["s127-shell-ledger"].merge_green), ("[ ]", None, "NO"))
+
+        self._commit_file(wt_merged, "m.txt", "v2\n", "new commit after merge")
+        self._commit_file(wt_closed, "c.txt", "v2\n", "new commit after close")
+        rows_newc = {r.branch: r for r in watch.collect_rows(self.repo, [], "ok", None, closed_prs=closed_prs)}
+        self.assertEqual((rows_newc["s122-req-register"].pr_number, rows_newc["s122-req-register"].merge_green), (None, "NO"))
+        self.assertEqual((rows_newc["s127-shell-ledger"].pr_number, rows_newc["s127-shell-ledger"].merge_green), (None, "NO"))
+
+    def test_live_state_external_merge_wave_reopen_and_unknown_poll_interval(self) -> None:
+        wt_m = self._add_worktree("wt-merged")
+        h_m, _ = self._commit_file(wt_m, "a.txt", "1\n", "m")
+        wt_c = self._add_worktree("wt-closed")
+        h_c, _ = self._commit_file(wt_c, "b.txt", "1\n", "c")
+        wt_o = self._add_worktree("wt-open")
+        h_o, _ = self._commit_file(wt_o, "c.txt", "1\n", "o")
+        sha_pm, sha_pc, sha_hist = "a" * 40, "b" * 40, "c" * 40
+
+        hist_closed = make_closed_pr(50, branch="old-hist", title="Old", head_oid=sha_hist, state="MERGED")
+        open_state: list[dict] = [
+            make_pr(201, branch="wt-merged", title="M (#201)", head_oid=h_m),
+            make_pr(202, branch="wt-closed", title="C (#202)", head_oid=h_c),
+            make_pr(203, branch="wt-open", title="O (#203)", head_oid=h_o),
+            make_pr(204, branch="pr-only-merged", title="PM (#204)", head_oid=sha_pm),
+            make_pr(205, branch="pr-only-closed", title="PC (#205)", head_oid=sha_pc),
+        ]
+        closed_state: list[dict] = [hist_closed]
+
+        orig_open, orig_closed = watch.fetch_open_prs, watch.fetch_closed_prs
+        def sync_refresh(state: watch.LiveState) -> dict[str, watch.AgentRow]:
+            state.start_fetch("gh", self.repo)
+            deadline = time.monotonic() + 5.0
+            while state.gh_fetching and time.monotonic() < deadline:
+                time.sleep(0.01)
+            state.start_local_fetch(self.repo)
+            while state.local_fetching and time.monotonic() < deadline:
+                time.sleep(0.01)
+            with state.lock:
+                return {r.branch: r for r in state.rows}
+
+        try:
+            watch.fetch_open_prs = lambda _r: ("ok", list(open_state), "")
+            watch.fetch_closed_prs = lambda _r: ("ok", list(closed_state), "")
+
+            st = watch.LiveState(offline=False, sbx_enabled=False)
+            # Tick 1: 5 open PRs visible, historical #50 hidden
+            rows1 = sync_refresh(st)
+            self.assertEqual(set(rows1.keys()), {"wt-merged", "wt-closed", "wt-open", "pr-only-merged", "pr-only-closed"})
+            self.assertNotIn("old-hist", rows1)
+
+            # Tick 2: external merge wave (#201, #204 merged; #202, #205 closed; #203 UNKNOWN)
+            open_state[:] = [make_pr(203, branch="wt-open", title="O (#203)", head_oid=h_o, mergeable="UNKNOWN")]
+            closed_state[:] = [
+                hist_closed,
+                make_closed_pr(201, branch="wt-merged", title="M (#201)", head_oid=h_m, state="MERGED"),
+                make_closed_pr(202, branch="wt-closed", title="C (#202)", head_oid=h_c, state="CLOSED", merged_at=None),
+                make_closed_pr(204, branch="pr-only-merged", title="PM (#204)", head_oid=sha_pm, state="MERGED"),
+                make_closed_pr(205, branch="pr-only-closed", title="PC (#205)", head_oid=sha_pc, state="CLOSED", merged_at=None),
+            ]
+            rows2 = sync_refresh(st)
+            self.assertNotIn("old-hist", rows2)
+            self.assertEqual((rows2["wt-merged"].merge_green, rows2["wt-merged"].now), ("DONE", "MERGED #201 (rm wt)"))
+            self.assertEqual((rows2["wt-closed"].merge_green, rows2["wt-closed"].now), ("CLSD", "CLOSED #202 (rm wt)"))
+            self.assertEqual((rows2["wt-open"].merge_green, rows2["wt-open"].now), ("NO", "PR #203 (unknown)"))
+            self.assertEqual((rows2["pr-only-merged"].merge_green, rows2["pr-only-merged"].now), ("DONE", "MERGED #204"))
+            self.assertEqual((rows2["pr-only-closed"].merge_green, rows2["pr-only-closed"].now), ("CLSD", "CLOSED #205"))
+
+            # poll_due uses shortened 5s interval while mergeable == UNKNOWN is present
+            ns = watch.argparse.Namespace(interval=2.0, gh_interval=15.0, sbx_interval=15.0, sandbox="sbx")
+            started_kinds: list[str] = []
+            orig_start = st.start_fetch
+            st.start_fetch = lambda kind, _tgt: started_kinds.append(kind)  # type: ignore[method-assign]
+            try:
+                with st.lock:
+                    st.gh_dirty, st.local_dirty = False, False
+                    st.gh_updated_at, st.local_updated_at = 100.0, 100.0
+                st.poll_due(104.0, self.repo, ns)
+                self.assertNotIn("gh", started_kinds)
+                st.poll_due(105.5, self.repo, ns)
+                self.assertIn("gh", started_kinds)
+            finally:
+                st.start_fetch = orig_start  # type: ignore[method-assign]
+
+            # Tick 3: #203 resolves to CONFLICTING, #205 reopened, wt-merged removed mid-session -> #201 stays in-session as PR-only DONE!
+            git(self.repo, "worktree", "remove", "--force", str(wt_m))
+            open_state[:] = [
+                make_pr(203, branch="wt-open", title="O (#203)", head_oid=h_o, mergeable="CONFLICTING"),
+                make_pr(205, branch="pr-only-closed", title="PC (#205)", head_oid=sha_pc, mergeable="MERGEABLE"),
+            ]
+            rows3 = sync_refresh(st)
+            self.assertEqual((rows3["wt-merged"].has_worktree, rows3["wt-merged"].merge_green, rows3["wt-merged"].now), (False, "DONE", "MERGED #201"))
+            self.assertEqual((rows3["pr-only-closed"].merge_green, rows3["pr-only-closed"].pr_number), ("YES", 205))
+            self.assertEqual(rows3["wt-open"].now, "PR #203 (CONFLICT)")
+            with st.lock:
+                self.assertNotIn(205, st.session_closed)
+
+            # Once UNKNOWN is resolved, poll_due returns to full 15s gh_interval
+            started_kinds2: list[str] = []
+            st.start_fetch = lambda kind, _tgt: started_kinds2.append(kind)  # type: ignore[method-assign]
+            try:
+                with st.lock:
+                    st.gh_dirty, st.local_dirty = False, False
+                    st.gh_updated_at, st.local_updated_at = 200.0, 200.0
+                st.poll_due(206.0, self.repo, ns)
+                self.assertNotIn("gh", started_kinds2)
+                st.poll_due(215.5, self.repo, ns)
+                self.assertIn("gh", started_kinds2)
+            finally:
+                st.start_fetch = orig_start  # type: ignore[method-assign]
+
+            # Fresh restart: PR-only merged rows (#50, #201, #204) hidden, lingering closed worktree (#202) still shown!
+            st_fresh = watch.LiveState(offline=False, sbx_enabled=False)
+            rows_fresh = sync_refresh(st_fresh)
+            self.assertEqual(set(rows_fresh.keys()), {"wt-closed", "wt-open", "pr-only-closed"})
+            self.assertEqual((rows_fresh["wt-closed"].merge_green, rows_fresh["wt-closed"].now), ("CLSD", "CLOSED #202 (rm wt)"))
+        finally:
+            watch.fetch_open_prs = orig_open
+            watch.fetch_closed_prs = orig_closed
+
+    def test_external_merge_confirm_race_and_merge_all_stack_parent_already_merged(self) -> None:
+        sha1, sha2 = "1" * 40, "2" * 40
+        # 1. Confirm bar race: #128 flips to DONE externally -> both PendingMerge and PendingMergeAll abort fail-closed on 'y'
+        r128_done = watch.AgentRow("watch-markers", "watch-markers", "", False, " - ", " - ", " - ", " - ", "[x]", None, "DONE", "MERGED #128", 128, base_ref="main", head_oid=sha1)
+        r133_yes = watch.AgentRow("watch-agents-tui", "watch-agents-tui", "", False, " - ", " - ", " - ", " - ", "[x]", None, "YES", "PR #133 (CI 1/1)", 133, base_ref="watch-markers", head_oid=sha2)
+        pm1 = watch.PendingMerge(128, "watch-markers", "main", sha1)
+        _, p_out, t_out, a_out = watch.handle_key_event("y", [r128_done, r133_yes], ("watch-markers", 128), pm1, set(), set())
+        self.assertIsNone(p_out)
+        self.assertIsNone(a_out)
+        self.assertIn("aborted", t_out or "")
+
+        pm_all = watch.PendingMergeAll((pm1, watch.PendingMerge(133, "watch-agents-tui", "watch-markers", sha2)))
+        _, p_out2, t_out2, a_out2 = watch.handle_key_event("y", [r128_done, r133_yes], watch.MERGE_ALL_KEY, pm_all, set(), set())
+        self.assertIsNone(p_out2)
+        self.assertIsNone(a_out2)
+        self.assertIn("aborted", t_out2 or "")
+
+        # 2. start_merge_all on 2-PR stack where parent #128 is ALREADY merged externally -> child #133 proceeds & merges!
+        orig_single, orig_run, orig_open, orig_closed = watch.fetch_single_pr, watch.run_cmd, watch.fetch_open_prs, watch.fetch_closed_prs
+        try:
+            merged_cmds: list[list[str]] = []
+            pr133_polls = iter([
+                ("ok", make_pr(133, branch="watch-agents-tui", head_oid=sha2, mergeable="UNKNOWN") | {"baseRefName": "watch-markers"}, ""),
+                ("ok", make_pr(133, branch="watch-agents-tui", head_oid=sha2, mergeable="MERGEABLE") | {"baseRefName": "main"}, ""),
+            ])
+            def fake_single(_r, num):
+                if num == 128:
+                    return "ok", make_closed_pr(128, branch="watch-markers", head_oid=sha1, state="MERGED"), ""
+                if num == 133:
+                    return next(pr133_polls)
+                return "error", None, "unexpected"
+            def fake_run(cmd, cwd=None, timeout=10.0):
+                merged_cmds.append(list(cmd))
+                return 0, '{"merged": true}', ""
+            watch.fetch_single_pr = fake_single
+            watch.run_cmd = fake_run
+            watch.fetch_open_prs = lambda _r: ("ok", [], "")
+            watch.fetch_closed_prs = lambda _r: ("ok", [], "")
+
+            st = watch.LiveState(offline=False, sbx_enabled=False)
+            st.start_merge_all(pm_all.items, self.repo, wait_timeout=1.0, poll_interval=0.01)
+            deadline = time.monotonic() + 5.0
+            while st.merge_all_active and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(
+                merged_cmds,
+                [["gh", "api", "-X", "PUT", "repos/{owner}/{repo}/pulls/133/merge", "-f", "merge_method=merge", "-f", f"sha={sha2}"]],
+            )
+            with st.lock:
+                self.assertEqual(st.merged_prs, {128, 133})
+                self.assertIn(128, st.session_merged)
+                self.assertIn(133, st.session_merged)
+                self.assertIn("1 merged, 1 skipped", st.toast)
+                self.assertIn("#128 already merged", st.toast)
+
+            # 3. Negative control: parent #128 CLOSED (not merged) externally -> child #133 IS cascade-skipped!
+            merged_cmds_c: list[list[str]] = []
+            watch.fetch_single_pr = lambda _r, num: ("ok", make_closed_pr(128, branch="watch-markers", head_oid=sha1, state="CLOSED", merged_at=None), "") if num == 128 else ("error", None, "should not check child")
+            watch.run_cmd = lambda cmd, cwd=None, timeout=10.0: (merged_cmds_c.append(list(cmd)), (0, '{"merged": true}', ""))[1]
+            st_c = watch.LiveState(offline=True, sbx_enabled=False)
+            st_c.start_merge_all(pm_all.items, self.repo, wait_timeout=0.1, poll_interval=0.01)
+            deadline = time.monotonic() + 5.0
+            while st_c.merge_all_active and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(merged_cmds_c, [])
+            with st_c.lock:
+                self.assertEqual(st_c.merged_prs, set())
+                self.assertIn("#128 CLOSED", st_c.toast)
+                self.assertIn("#133 parent", st_c.toast)
+        finally:
+            watch.fetch_single_pr = orig_single
+            watch.run_cmd = orig_run
+            watch.fetch_open_prs = orig_open
+            watch.fetch_closed_prs = orig_closed
+
+    def test_fetch_all_prs_graceful_degradation_on_closed_error(self) -> None:
+        orig_open, orig_closed = watch.fetch_open_prs, watch.fetch_closed_prs
+        try:
+            open_pr = make_pr(301, branch="b-open", head_oid="a" * 40)
+            cached_closed = [make_closed_pr(300, branch="b-closed", head_oid="b" * 40, state="MERGED")]
+
+            # closed fails while open succeeds -> returns ("ok", open_prs, None, "")
+            watch.fetch_open_prs = lambda _r: ("ok", [open_pr], "")
+            watch.fetch_closed_prs = lambda _r: ("error", [], "rate limited")
+            self.assertEqual(watch.fetch_all_prs(self.repo), ("ok", [open_pr], None, ""))
+
+            # open fails -> returns ("error", [], None, open_err)
+            watch.fetch_open_prs = lambda _r: ("error", [], "auth failed")
+            watch.fetch_closed_prs = lambda _r: ("ok", cached_closed, "")
+            self.assertEqual(watch.fetch_all_prs(self.repo), ("error", [], None, "auth failed"))
+
+            # LiveState preserves cached closed_prs when closed fetch fails transiently
+            st = watch.LiveState(offline=False, sbx_enabled=False)
+            watch.fetch_open_prs = lambda _r: ("ok", [open_pr], "")
+            watch.fetch_closed_prs = lambda _r: ("ok", cached_closed, "")
+            st.start_fetch("gh", self.repo)
+            deadline = time.monotonic() + 5.0
+            while st.gh_fetching and time.monotonic() < deadline:
+                time.sleep(0.01)
+            with st.lock:
+                self.assertEqual(st.gh_status, "ok")
+                self.assertEqual(st.closed_prs, cached_closed)
+
+            watch.fetch_closed_prs = lambda _r: ("error", [], "transient error")
+            st.start_fetch("gh", self.repo)
+            while st.gh_fetching and time.monotonic() < deadline:
+                time.sleep(0.01)
+            with st.lock:
+                self.assertEqual(st.gh_status, "ok")
+                self.assertEqual(st.closed_prs, cached_closed)
+        finally:
+            watch.fetch_open_prs = orig_open
+            watch.fetch_closed_prs = orig_closed
+
+    def test_legacy_check_log_ghost_filenames_and_eval_pass_fail_closed(self) -> None:
+        wt = self._add_worktree("s31-enum-mutants")
+        now_ts = time.time()
+        head, tree = self._commit_file(wt, "m.txt", "v1\n", "v1")
+        tdir = wt / ".judge-dev" / "review" / tree
+        tdir.mkdir(parents=True)
+        (tdir / "verdict.md").write_text("# Merge Review Verdict: MERGE\n", encoding="utf-8")
+
+        def clear_logs() -> None:
+            for f in watch.LEGACY_CHECK_FILES:
+                p = tdir / f
+                if p.is_symlink() or p.exists():
+                    p.unlink()
+
+        # Positive cases: plural checks.* and combined `just check && just eval` logs
+        for fname, body in (
+            ("checks.txt", "==> bash -n\ncheck: PASS\n"),
+            ("checks.out", "==> bash -n\ncheck: PASS\n"),
+            ("checks.log", "==> bash -n\ncheck: PASS\n"),
+            ("check.txt", "==> bash -n\ncheck: PASS\n==> eval\neval: PASS\n"),
+            ("check.txt", "==> bash -n\ncheck: PASS\n==> eval\neval: PASS (offline)\n"),
+            ("checks.txt", "==> bash -n\ncheck: PASS\n==> eval\neval: PASS (offline)\n\n"),
+        ):
+            clear_logs()
+            (tdir / fname).write_text(body, encoding="utf-8")
+            row = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
+            assert row is not None
+            self.assertEqual((row.check, row.review, row.passed), ("[x]", "[x]", "[x]"), f"{fname}: {body!r}")
+
+        # Negative fail-closed cases: MUST yield CHK [ ] and PASS [ ]
+        for label, body in (
+            ("eval_fail", "check: PASS\neval: FAIL\n"),
+            ("eval_fail_then_pass", "check: PASS\neval: FAIL\neval: PASS (retry)\n"),
+            ("check_fail_then_eval_pass", "check: PASS\ncheck: FAIL\neval: PASS (offline)\n"),
+            ("check_stale_then_eval_pass", "check: PASS\ncheck: STALE\neval: PASS (offline)\n"),
+            ("trailing_error", "check: PASS\nTraceback: boom\n"),
+            ("commented_pass", "# check: PASS\n"),
+            ("eval_pass_prefix_spoof", "check: PASS\neval: PASS_FOO\n"),
+        ):
+            clear_logs()
+            (tdir / "checks.txt").write_text(body, encoding="utf-8")
+            row = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
+            assert row is not None
+            self.assertEqual((row.check, row.passed), ("[ ]", "[ ]"), label)
+
+        # Symlinked checks.txt rejected fail-closed
+        clear_logs()
+        outside = self.tmp / "outside-checks.txt"
+        outside.write_text("check: PASS\n", encoding="utf-8")
+        (tdir / "checks.txt").symlink_to(outside)
+        row_sym = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
+        assert row_sym is not None
+        self.assertEqual((row_sym.check, row_sym.passed), ("[ ]", "[ ]"))
+
+        # Authoritative check.json still overrides valid checks.txt
+        clear_logs()
+        (tdir / "checks.txt").write_text("check: PASS\neval: PASS (offline)\n", encoding="utf-8")
+        write_json(tdir / "check.json", self._check_marker(tree=tree, head=head, status="STALE", dirty=True))
+        row_auth = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
+        assert row_auth is not None
+        self.assertEqual((row_auth.check, row_auth.passed), ("[ ]", "[ ]"))
+
+    def test_post_fetch_merged_worktrees_zero_commits_ahead_and_bot_unknown_poll(self) -> None:
+        # Worktree A (s105-style): 1 round, check.txt + eval: PASS (offline), verdict.md = MERGE, tmux live
+        wt_a = self._add_worktree("s105-dual-order-exec")
+        h_a, t_a = self._commit_file(wt_a, "a.txt", "a1\n", "a1")
+        dir_a = wt_a / ".judge-dev" / "review" / t_a
+        dir_a.mkdir(parents=True)
+        (dir_a / "check.txt").write_text("==> bash -n\ncheck: PASS\neval: PASS (offline)\n", encoding="utf-8")
+        (dir_a / "verdict.md").write_text("# Merge Review Verdict: MERGE\n", encoding="utf-8")
+
+        # Worktree B (s30/s54-style): 2 rounds (prior_review=True), check.log, verdict.md = MERGE, tmux dead
+        wt_b = self._add_worktree("s30-replay-guard")
+        _, t_b1 = self._commit_file(wt_b, "b.txt", "b1\n", "b1")
+        dir_b1 = wt_b / ".judge-dev" / "review" / t_b1
+        dir_b1.mkdir(parents=True)
+        (dir_b1 / "verdict.md").write_text("- **Verdict:** MERGE AFTER FIXES\n", encoding="utf-8")
+        h_b, t_b2 = self._commit_file(wt_b, "b.txt", "b2\n", "b2")
+        dir_b2 = wt_b / ".judge-dev" / "review" / t_b2
+        dir_b2.mkdir(parents=True)
+        (dir_b2 / "check.log").write_text("check: PASS\n", encoding="utf-8")
+        (dir_b2 / "verdict.md").write_text("# Merge Review Verdict: MERGE\n", encoding="utf-8")
+
+        # Worktree C (s40-style): merged PR with NO local .judge-dev/review/ markers
+        wt_c = self._add_worktree("s40-outer-gate")
+        h_c, _ = self._commit_file(wt_c, "c.txt", "c1\n", "c1")
+
+        # Merge all 3 branches into main and advance origin/main ref so rev-list --count origin/main..HEAD == 0
+        for br in ("s105-dual-order-exec", "s30-replay-guard", "s40-outer-gate"):
+            git(self.repo, "merge", "--no-ff", "-q", "-m", f"Merge {br}", br)
+        main_tip = git(self.repo, "rev-parse", "main")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", main_tip)
+        for wt in (wt_a, wt_b, wt_c):
+            self.assertEqual(git(wt, "rev-list", "--count", "origin/main..HEAD"), "0")
+
+        closed_prs = [
+            make_closed_pr(136, branch="s105-dual-order-exec", title="Dual order (#105)", head_oid=h_a, state="MERGED"),
+            make_closed_pr(123, branch="s30-replay-guard", title="Replay guard (#30)", head_oid=h_b, state="MERGED"),
+            make_closed_pr(125, branch="s40-outer-gate", title="Outer gate (#40)", head_oid=h_c, state="MERGED"),
+        ]
+        rows = watch.collect_rows(
+            self.repo, [], "ok", {"judge-s105-dual-order-exec"}, closed_prs=closed_prs
+        )
+        by_branch = {r.branch: r for r in rows}
+
+        r_a = by_branch["s105-dual-order-exec"]
+        self.assertEqual(r_a.commits_ahead, 0)
+        self.assertEqual(
+            (r_a.code, r_a.check, r_a.review, r_a.passed, r_a.pr, r_a.merge_green, r_a.now),
+            ("[x]", "[x]", "[x]", "[x]", "[x]", "DONE", "MERGED #136 (rm wt)"),
+        )
+
+        r_b = by_branch["s30-replay-guard"]
+        self.assertEqual(r_b.commits_ahead, 0)
+        self.assertEqual(r_b.cycles, 2)
+        self.assertEqual(
+            (r_b.code, r_b.check, r_b.review, r_b.passed, r_b.pr, r_b.merge_green, r_b.now),
+            ("[x]", "[x]", "[x]", "[x]", "[x]", "DONE", "MERGED #123 (rm wt)"),
+        )
+
+        r_c = by_branch["s40-outer-gate"]
+        self.assertEqual(r_c.commits_ahead, 0)
+        self.assertEqual(
+            (r_c.code, r_c.check, r_c.review, r_c.passed, r_c.pr, r_c.merge_green, r_c.now),
+            ("[x]", "[ ]", "[ ]", "[ ]", "[x]", "DONE", "MERGED #125 (rm wt)"),
+        )
+
+        rendered = watch.render_dashboard(
+            rows, now_label="22:30:00 PST", gh_status="ok", gh_age=1.0, interactive=True, use_color=False
+        )
+        self.assertEqual({len(ln) for ln in rendered.splitlines()}, {116}, rendered)
+        self.assertIn("0/3 PR OPEN  |  0/3 MERGE GREEN  |  3 MERGED", rendered)
+        self.assertNotIn("ACTIVE", rendered)
+
+        # CLSD row with failure/active stage tokens must also be excluded from header ACTIVE count
+        clsd_row = watch.AgentRow("s127", "s127-closed", "#127", True, "[!]", "[!]", "[ ]", "[ ]", "[!]", 1, "CLSD", "CLOSED #127 (rm wt)", 127, head_oid="a" * 40)
+        rendered_clsd = watch.render_dashboard(
+            rows + [clsd_row], now_label="22:30:00 PST", gh_status="ok", gh_age=1.0, interactive=True, use_color=False
+        )
+        self.assertNotIn("ACTIVE", rendered_clsd)
+
+        # poll_due ignores bot PR with mergeable == UNKNOWN (does not shorten gh_interval to 5s)
+        st = watch.LiveState(offline=False, sbx_enabled=False)
+        ns = watch.argparse.Namespace(interval=2.0, gh_interval=15.0, sbx_interval=15.0, sandbox="sbx")
+        started: list[str] = []
+        st.start_fetch = lambda kind, _tgt: started.append(kind)  # type: ignore[method-assign]
+        with st.lock:
+            st.gh_status = "ok"
+            st.gh_dirty, st.local_dirty = False, False
+            st.gh_updated_at, st.local_updated_at = 100.0, 100.0
+            st.prs = [make_pr(999, branch="dependabot/bump", head_oid="d" * 40, mergeable="UNKNOWN", is_bot=True)]
+        st.poll_due(106.0, self.repo, ns)
+        self.assertNotIn("gh", started)
+        st.poll_due(115.5, self.repo, ns)
+        self.assertIn("gh", started)
 
 
 if __name__ == "__main__":
