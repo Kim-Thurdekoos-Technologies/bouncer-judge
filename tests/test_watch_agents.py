@@ -1351,7 +1351,7 @@ class WatchAgentsTests(unittest.TestCase):
                 return "error", None, "unexpected"
             def fake_run_1(cmd, cwd=None, timeout=10.0):
                 merged_cmds.append(list(cmd))
-                return 0, "Merged", ""
+                return 0, '{"merged": true}', ""
             watch.fetch_single_pr = fake_single_1
             watch.run_cmd = fake_run_1
             watch.fetch_open_prs = lambda _root: ("ok", [], "")
@@ -1393,7 +1393,7 @@ class WatchAgentsTests(unittest.TestCase):
                 raise AssertionError(f"should not check child PR #{num}")
             def fake_run_2(cmd, cwd=None, timeout=10.0):
                 merged_cmds2.append(list(cmd))
-                return 0, "Merged", ""
+                return 0, '{"merged": true}', ""
             watch.fetch_single_pr = fake_single_2
             watch.run_cmd = fake_run_2
 
@@ -1425,7 +1425,7 @@ class WatchAgentsTests(unittest.TestCase):
             def fake_run_3(cmd, cwd=None, timeout=10.0):
                 merged_cmds3.append(list(cmd))
                 st3.stop_merge_all()
-                return 0, "Merged", ""
+                return 0, '{"merged": true}', ""
             watch.fetch_single_pr = fake_single_3
             watch.run_cmd = fake_run_3
 
@@ -1451,7 +1451,7 @@ class WatchAgentsTests(unittest.TestCase):
                 if cmd and cmd[0] == "git":
                     return orig_run_cmd(cmd, cwd=cwd, timeout=timeout)
                 merged_cmds4.append(list(cmd))
-                return 0, "Merged", ""
+                return 0, '{"merged": true}', ""
             watch.fetch_single_pr = lambda _r, num: ("ok", make_pr(num, branch="feat-dirty", head_oid=dirty_head), "")
             watch.run_cmd = fake_run_4
             st4 = watch.LiveState(offline=True, sbx_enabled=False)
@@ -1483,6 +1483,18 @@ class WatchAgentsTests(unittest.TestCase):
                 self.assertIn("0 merged, 2 skipped", st5.toast)
                 self.assertIn("#140 Base branch modified", st5.toast)
                 self.assertIn("#141 parent", st5.toast)
+
+            # 6. start_merge_all preserves pre-existing merging_prs skipped as busy (only removes PRs it added)
+            st6 = watch.LiveState(offline=True, sbx_enabled=False)
+            with st6.lock:
+                st6.merging_prs.add(150)
+            st6.start_merge_all((watch.PendingMerge(150, "p-150", "main", sha1),), self.repo, wait_timeout=0.1, poll_interval=0.01)
+            deadline = time.monotonic() + 5.0
+            while st6.merge_all_active and time.monotonic() < deadline:
+                time.sleep(0.02)
+            with st6.lock:
+                self.assertIn(150, st6.merging_prs)
+                self.assertIn("#150 busy", st6.toast)
         finally:
             watch.fetch_single_pr = orig_fetch_single
             watch.run_cmd = orig_run_cmd
@@ -1504,6 +1516,18 @@ class WatchAgentsTests(unittest.TestCase):
         )
         self.assertEqual(watch.extract_gh_error("", "Working...\n  \n", 42), "exit 42")
         self.assertEqual(watch.extract_gh_error('{"merged": false}', "", 0), '{"merged": false}')
+
+        # merge_succeeded: strictly requires rc == 0 + JSON dict with merged is True (fails closed otherwise)
+        self.assertEqual(watch.merge_succeeded(0, '{"merged": true, "sha": "abc"}', ""), (True, ""))
+        self.assertEqual(watch.merge_succeeded(0, "", ""), (False, "missing merged=true in response"))
+        self.assertEqual(watch.merge_succeeded(0, "", "Working...\n"), (False, "missing merged=true in response"))
+        self.assertEqual(watch.merge_succeeded(0, "<html>502</html>", ""), (False, "<html>502</html>"))
+        self.assertEqual(watch.merge_succeeded(0, '{"merged": false', ""), (False, '{"merged": false'))
+        self.assertEqual(watch.merge_succeeded(0, "[]", ""), (False, "[]"))
+        self.assertEqual(watch.merge_succeeded(0, "null", ""), (False, "null"))
+        self.assertEqual(watch.merge_succeeded(0, '{"merged": 1}', ""), (False, '{"merged": 1}'))
+        self.assertEqual(watch.merge_succeeded(0, '{"merged": false, "message": "not mergeable"}', ""), (False, "not mergeable"))
+        self.assertEqual(watch.merge_succeeded(1, '{"merged": true}', "gh: error"), (False, "gh: error"))
 
         # Sticky [MERGED ] + DONE for BOTH local worktree row AND PR-only row after gh drops merged PRs
         wt = self._add_worktree("s51-merged-wt")

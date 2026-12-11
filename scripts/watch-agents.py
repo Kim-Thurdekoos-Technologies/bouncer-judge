@@ -152,13 +152,14 @@ def extract_gh_error(out: str, err: str, rc: int) -> str:
     return f"exit {rc}"
 
 def merge_succeeded(rc: int, out: str, err: str) -> tuple[bool, str]:
-    if rc != 0:
-        return False, extract_gh_error(out, err, rc)
-    if out.strip():
+    if rc == 0 and out.strip():
         with suppress(json.JSONDecodeError):
-            if isinstance(data := json.loads(out), dict) and data.get("merged") is not True:
-                return False, extract_gh_error(out, err, rc)
-    return True, ""
+            if isinstance(data := json.loads(out), dict) and data.get("merged") is True:
+                return True, ""
+    reason = extract_gh_error(out, err, rc)
+    if rc == 0 and reason == "exit 0":
+        reason = "missing merged=true in response"
+    return False, reason
 
 def build_merge_command(pr_number: int, head_oid: str) -> list[str]:
     if not is_int_not_bool(pr_number) or pr_number <= 0:
@@ -748,6 +749,7 @@ class LiveState:
             merged_count, cancelled_count, total = 0, 0, len(items)
             skipped: list[str] = []
             failed_branches: set[str] = set()
+            added_prs: set[int] = set()
             try:
                 for idx, item in enumerate(items):
                     if self.merge_all_cancel.is_set():
@@ -762,6 +764,7 @@ class LiveState:
                             skipped.append(f"#{item.pr_number} busy")
                             continue
                         self.merging_prs.add(item.pr_number)
+                        added_prs.add(item.pr_number)
                         self.merge_all_progress = f"Merge All {idx + 1}/{total}: checking #{item.pr_number}..."
                         self.redraw_event.set()
                     try:
@@ -819,6 +822,7 @@ class LiveState:
                     finally:
                         with self.lock:
                             self.merging_prs.discard(item.pr_number)
+                            added_prs.discard(item.pr_number)
                             self.redraw_event.set()
             except Exception as exc:
                 skipped.append(f"err: {CTRL_RE.sub(' ', str(exc))[:32]}")
@@ -832,7 +836,7 @@ class LiveState:
                     summary = f"Merge All done: {merged_count} merged"
                 with self.lock:
                     self.merge_all_active, self.merge_all_progress = False, ""
-                    self.merging_prs.difference_update(it.pr_number for it in items)
+                    self.merging_prs.difference_update(added_prs)
                     self.gh_dirty, self.local_dirty, self.gh_updated_at, self.toast = True, True, None, summary
                     self.redraw_event.set()
                 self.start_fetch("gh", repo_root)
