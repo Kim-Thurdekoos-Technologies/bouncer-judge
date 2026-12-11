@@ -301,7 +301,8 @@ class WatchAgentsTests(unittest.TestCase):
         row = watch.inspect_worktree(wt, {}, None, "ok", now_ts, self.base_sha)
         assert row is not None
         self.assertEqual((row.code, row.check, row.review, row.passed), ("[x]", "[x]", "[ ]", "[ ]"))
-        self.assertEqual(row.now, "Checked, awaiting review")
+        self.assertEqual(row.now, "Checked, need review")
+        self.assertLessEqual(len(row.now), 23)
         self.assertEqual(row.cycles, 0)
 
         # 7. R1 review active (review.json)
@@ -941,7 +942,14 @@ class WatchAgentsTests(unittest.TestCase):
         self.assertIsNone(act4)
         self.assertIn("aborted", toast4 or "")
 
-        # Confirm 'y' succeeds when PR is still YES with exact matching head_oid
+        # Confirm 'y' fails closed if base_ref drifted while confirm bar was open
+        r_retargeted = watch.AgentRow("s51", "s51-workflow-lock", "#51", True, "[x]", "[x]", "[x]", "[x]", "[x]", 1, "YES", "", 120, base_ref="other-base", head_oid=sha1)
+        _, pm4b, toast4b, act4b = watch.handle_key_event("y", [r_no, r_retargeted], ("s51-workflow-lock", 120), pm, set(), set())
+        self.assertIsNone(pm4b)
+        self.assertIsNone(act4b)
+        self.assertIn("aborted", toast4b or "")
+
+        # Confirm 'y' succeeds when PR is still YES with exact matching head_oid and base_ref
         _, pm5, toast5, act5 = watch.handle_key_event("y", rows, ("s51-workflow-lock", 120), pm, set(), set())
         self.assertIsNone(pm5)
         self.assertEqual(act5, ("merge", pm))
@@ -959,6 +967,7 @@ class WatchAgentsTests(unittest.TestCase):
             (b"\r", "ENTER"),
             (b"\x03", "CTRL_C"),
             (b"y", "y"),
+            (b"\xff", "OTHER"),
         ):
             r_fd, w_fd = os.pipe()
             try:
@@ -1131,6 +1140,267 @@ class WatchAgentsTests(unittest.TestCase):
         finally:
             watch.run_cmd = orig_run_cmd
             watch.fetch_open_prs = orig_fetch_prs2
+
+    def test_plan_merge_order_topological_and_fail_closed(self) -> None:
+        sha = "a" * 40
+        mk = lambda num, branch, base, mg="YES": watch.AgentRow(
+            branch, branch, "", False, " - ", " - ", " - ", " - ", "[x]",
+            None, mg, "", num, base_ref=base, head_oid=sha,
+        )
+        rows = [
+            mk(130, "watch-polish", "watch-agents-tui"),
+            mk(123, "s30-guard", "main"),
+            mk(129, "watch-agents-tui", "watch-markers"),
+            mk(120, "s51-lock", "main"),
+            mk(128, "watch-markers", "main"),
+            # Orphan stacked PR whose parent isn't green (plus its descendant)
+            mk(131, "parent-ungreen", "main", mg="NO"),
+            mk(132, "orphan-child", "parent-ungreen"),
+            mk(133, "orphan-grandchild", "orphan-child"),
+            # Cycle (neither targets main)
+            mk(140, "cyc-a", "cyc-b"),
+            mk(141, "cyc-b", "cyc-a"),
+            # Empty base_ref (fail-closed)
+            mk(142, "no-base", ""),
+            # Duplicate branch (lowest PR# wins deterministically)
+            mk(150, "s51-lock", "main"),
+        ]
+        plan = watch.plan_merge_order(rows, set(), set())
+        self.assertEqual([r.pr_number for r in plan], [120, 123, 128, 129, 130])
+
+        # Excluding parent #128 (e.g. already merging) also excludes stacked #129 and #130
+        plan_no_128 = watch.plan_merge_order(rows, {128}, set())
+        self.assertEqual([r.pr_number for r in plan_no_128], [120, 123])
+
+    def test_merge_all_navigation_confirm_and_format(self) -> None:
+        sha1, sha2, sha3 = "1" * 40, "2" * 40, "3" * 40
+        mk = lambda num, branch, base, oid, mg="YES": watch.AgentRow(
+            branch, branch, "", False, " - ", " - ", " - ", " - ", "[x]",
+            None, mg, "", num, base_ref=base, head_oid=oid,
+        )
+        rows = [
+            mk(120, "s51-lock", "main", sha1, "YES"),
+            mk(126, "s31-enum", "main", sha1, "NO"),
+            mk(128, "watch-markers", "main", sha2, "YES"),
+            mk(129, "watch-agents-tui", "watch-markers", sha3, "YES"),
+        ]
+
+        # Tab cycles green rows AND MERGE_ALL_KEY, wrapping cleanly; Shift-Tab goes backwards
+        sel = None
+        visited = []
+        for _ in range(5):
+            sel, _, _, _ = watch.handle_key_event("TAB", rows, sel, None, set(), set())
+            visited.append(sel)
+        self.assertEqual(
+            visited,
+            [("s51-lock", 120), ("watch-markers", 128), ("watch-agents-tui", 129), watch.MERGE_ALL_KEY, ("s51-lock", 120)],
+        )
+        sel_back, _, _, _ = watch.handle_key_event("SHIFT_TAB", rows, ("s51-lock", 120), None, set(), set())
+        self.assertEqual(sel_back, watch.MERGE_ALL_KEY)
+
+        # Hotkey 'a' focuses MERGE_ALL_KEY and opens PendingMergeAll in topological order
+        sel_a, pm_all, _, act = watch.handle_key_event("a", rows, None, None, set(), set())
+        self.assertEqual(sel_a, watch.MERGE_ALL_KEY)
+        self.assertIsInstance(pm_all, watch.PendingMergeAll)
+        assert isinstance(pm_all, watch.PendingMergeAll)
+        self.assertIsNone(act)
+        self.assertEqual([it.pr_number for it in pm_all.items], [120, 128, 129])
+
+        # Enter while MERGE_ALL_KEY is focused also opens PendingMergeAll
+        _, pm_enter, _, _ = watch.handle_key_event("ENTER", rows, watch.MERGE_ALL_KEY, None, set(), set())
+        self.assertEqual(pm_enter, pm_all)
+
+        # Format short & long (15 PRs) confirmation prompts within max_width=112
+        short_p = watch.format_confirm_all_prompt(pm_all.items, 112)
+        self.assertEqual(short_p, "CONFIRM MERGE ALL (3): #120 -> #128 -> #129  [y] Run  [n/Esc] Cancel")
+        many_items = tuple(watch.PendingMerge(100 + i, f"b-{i}", "main", sha1) for i in range(15))
+        long_p = watch.format_confirm_all_prompt(many_items, 112)
+        self.assertLessEqual(len(long_p), 112, long_p)
+        self.assertTrue(long_p.startswith("CONFIRM MERGE ALL (15): "))
+        self.assertTrue(long_p.endswith("  [y] Run  [n/Esc] Cancel"))
+        self.assertIn("#114", long_p)
+
+        # Cancel on n/Esc/q
+        for ck in ("n", "ESC", "q"):
+            _, pm_c, toast_c, act_c = watch.handle_key_event(ck, rows, watch.MERGE_ALL_KEY, pm_all, set(), set())
+            self.assertIsNone(pm_c)
+            self.assertIsNone(act_c)
+            self.assertEqual(toast_c, "Merge All cancelled")
+
+        # Drift check: 'y' aborts if any queued PR's head_oid changed
+        drifted_rows = [rows[0], rows[1], rows[2], mk(129, "watch-agents-tui", "watch-markers", "9" * 40, "YES")]
+        _, pm_d, toast_d, act_d = watch.handle_key_event("y", drifted_rows, watch.MERGE_ALL_KEY, pm_all, set(), set())
+        self.assertIsNone(pm_d)
+        self.assertIsNone(act_d)
+        self.assertIn("aborted", toast_d or "")
+
+        # Confirm 'y' succeeds when unchanged
+        _, pm_ok, _, act_ok = watch.handle_key_event("y", rows, watch.MERGE_ALL_KEY, pm_all, set(), set())
+        self.assertIsNone(pm_ok)
+        self.assertEqual(act_ok, ("merge_all", pm_all))
+
+        # Stop hotkey while active, and no merge-ready PRs toast
+        _, _, toast_stop, act_stop = watch.handle_key_event("x", rows, None, None, set(), set(), merge_all_active=True)
+        self.assertEqual(act_stop, ("stop_merge_all", None))
+        self.assertIn("Stopping Merge All", toast_stop or "")
+        _, pm_none, toast_none, _ = watch.handle_key_event("a", [rows[1]], None, None, set(), set())
+        self.assertIsNone(pm_none)
+        self.assertIn("No merge-ready PRs", toast_none or "")
+
+        # Render all new interactive footer/toolbar states at exact width 116
+        for label, extra in (
+            ("focused_btn", {"selected_key": watch.MERGE_ALL_KEY}),
+            ("disabled_btn", {"rows_override": [rows[1]]}),
+            ("confirm_all", {"selected_key": watch.MERGE_ALL_KEY, "pending_merge": watch.PendingMergeAll(many_items)}),
+            ("running_queue", {"merge_all_active": True, "merge_all_progress": "Merge All 2/10: merging #121...", "merging_prs": {121}}),
+        ):
+            r_list = extra.pop("rows_override", rows)
+            out = watch.render_dashboard(r_list, now_label="17:15:00 PST", gh_status="ok", gh_age=1.0, interactive=True, use_color=False, **extra)
+            self.assertEqual({len(ln) for ln in out.splitlines()}, {116}, f"{label}\n{out}")
+            if label == "focused_btn":
+                self.assertIn(">[ MERGE ALL (3) ]<", out)
+                self.assertIn("Order: #120 -> #128 -> #129", out)
+            elif label == "disabled_btn":
+                self.assertIn("[ MERGE ALL (0) ]", out)
+            elif label == "confirm_all":
+                self.assertIn("CONFIRM MERGE ALL (15):", out)
+            elif label == "running_queue":
+                self.assertIn("[ MERGING 2/10... ]", out)
+                self.assertIn("[x/Esc] Stop queue", out)
+
+    def test_start_merge_all_stacked_wave_conflict_and_cancel(self) -> None:
+        sha1, sha2, sha3 = "1" * 40, "2" * 40, "3" * 40
+        orig_fetch_single = watch.fetch_single_pr
+        orig_run_cmd = watch.run_cmd
+        orig_fetch_prs = watch.fetch_open_prs
+        try:
+            # 1. Stacked wave: #120 (main) -> #128 (main) -> #129 (retargets watch-markers -> main, UNKNOWN -> MERGEABLE)
+            merged_cmds: list[list[str]] = []
+            pr129_polls = iter([
+                ("ok", make_pr(129, branch="watch-agents-tui", head_oid=sha3, mergeable="MERGEABLE") | {"baseRefName": "watch-markers"}, ""),
+                ("ok", make_pr(129, branch="watch-agents-tui", head_oid=sha3, mergeable="UNKNOWN") | {"baseRefName": "main"}, ""),
+                ("ok", make_pr(129, branch="watch-agents-tui", head_oid=sha3, mergeable="MERGEABLE") | {"baseRefName": "main"}, ""),
+            ])
+            def fake_single_1(_root, num):
+                if num == 120:
+                    return "ok", make_pr(120, branch="s51-lock", head_oid=sha1), ""
+                if num == 128:
+                    return "ok", make_pr(128, branch="watch-markers", head_oid=sha2), ""
+                if num == 129:
+                    return next(pr129_polls)
+                return "error", None, "unexpected"
+            def fake_run_1(cmd, cwd=None, timeout=10.0):
+                merged_cmds.append(list(cmd))
+                return 0, "Merged", ""
+            watch.fetch_single_pr = fake_single_1
+            watch.run_cmd = fake_run_1
+            watch.fetch_open_prs = lambda _root: ("ok", [], "")
+
+            st = watch.LiveState(offline=False, sbx_enabled=False)
+            items = (
+                watch.PendingMerge(120, "s51-lock", "main", sha1),
+                watch.PendingMerge(128, "watch-markers", "main", sha2),
+                watch.PendingMerge(129, "watch-agents-tui", "watch-markers", sha3),
+            )
+            st.start_merge_all(items, self.repo, wait_timeout=1.0, poll_interval=0.01)
+            deadline = time.monotonic() + 5.0
+            while st.merge_all_active and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(st.merge_all_active)
+            self.assertEqual(
+                merged_cmds,
+                [
+                    ["gh", "pr", "merge", "120", "--merge", "--match-head-commit", sha1],
+                    ["gh", "pr", "merge", "128", "--merge", "--match-head-commit", sha2],
+                    ["gh", "pr", "merge", "129", "--merge", "--match-head-commit", sha3],
+                ],
+            )
+            with st.lock:
+                self.assertEqual(st.merging_prs, set())
+                self.assertEqual(st.toast, "Merge All done: 3 merged")
+
+            # 2. Mid-batch conflict on #121 skips #121 AND its stacked child #130, while merging independent #122
+            merged_cmds2: list[list[str]] = []
+            checked_nums: list[int] = []
+            def fake_single_2(_root, num):
+                checked_nums.append(num)
+                if num == 121:
+                    return "ok", make_pr(121, branch="feat-parent", head_oid=sha1, mergeable="CONFLICTING"), ""
+                if num == 122:
+                    return "ok", make_pr(122, branch="feat-indep", head_oid=sha2, mergeable="MERGEABLE"), ""
+                raise AssertionError(f"should not check child PR #{num}")
+            def fake_run_2(cmd, cwd=None, timeout=10.0):
+                merged_cmds2.append(list(cmd))
+                return 0, "Merged", ""
+            watch.fetch_single_pr = fake_single_2
+            watch.run_cmd = fake_run_2
+
+            st2 = watch.LiveState(offline=True, sbx_enabled=False)
+            items2 = (
+                watch.PendingMerge(121, "feat-parent", "main", sha1),
+                watch.PendingMerge(122, "feat-indep", "main", sha2),
+                watch.PendingMerge(130, "feat-child", "feat-parent", sha3),
+            )
+            st2.start_merge_all(items2, self.repo, wait_timeout=0.1, poll_interval=0.01)
+            deadline = time.monotonic() + 5.0
+            while st2.merge_all_active and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(checked_nums, [121, 122])
+            self.assertEqual(merged_cmds2, [["gh", "pr", "merge", "122", "--merge", "--match-head-commit", sha2]])
+            with st2.lock:
+                self.assertIn("1 merged, 2 skipped", st2.toast)
+                self.assertIn("#121 CONFLICT", st2.toast)
+                self.assertIn("#130 parent", st2.toast)
+
+            # 3. Cancel mid-batch stops cleanly after current PR
+            merged_cmds3: list[list[str]] = []
+            st3 = watch.LiveState(offline=True, sbx_enabled=False)
+            def fake_single_3(_root, num):
+                return "ok", make_pr(num, branch=f"b-{num}", head_oid=sha1, mergeable="MERGEABLE"), ""
+            def fake_run_3(cmd, cwd=None, timeout=10.0):
+                merged_cmds3.append(list(cmd))
+                st3.stop_merge_all()
+                return 0, "Merged", ""
+            watch.fetch_single_pr = fake_single_3
+            watch.run_cmd = fake_run_3
+
+            items3 = (
+                watch.PendingMerge(120, "b-120", "main", sha1),
+                watch.PendingMerge(121, "b-121", "main", sha1),
+                watch.PendingMerge(122, "b-122", "main", sha1),
+            )
+            st3.start_merge_all(items3, self.repo, wait_timeout=0.1, poll_interval=0.01)
+            deadline = time.monotonic() + 5.0
+            while st3.merge_all_active and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(len(merged_cmds3), 1)
+            with st3.lock:
+                self.assertEqual(st3.toast, "Merge All stopped: 1 merged, 0 skipped, 2 cancelled")
+
+            # 4. Dirty local worktree on PR branch fails closed (skips with unpushed, never merges)
+            wt_dirty = self._add_worktree("feat-dirty")
+            dirty_head, _ = self._commit_file(wt_dirty, "d.txt", "v1\n", "v1")
+            (wt_dirty / "d.txt").write_text("v2-dirty\n", encoding="utf-8")
+            merged_cmds4: list[list[str]] = []
+            def fake_run_4(cmd, cwd=None, timeout=10.0):
+                if cmd and cmd[0] == "git":
+                    return orig_run_cmd(cmd, cwd=cwd, timeout=timeout)
+                merged_cmds4.append(list(cmd))
+                return 0, "Merged", ""
+            watch.fetch_single_pr = lambda _r, num: ("ok", make_pr(num, branch="feat-dirty", head_oid=dirty_head), "")
+            watch.run_cmd = fake_run_4
+            st4 = watch.LiveState(offline=True, sbx_enabled=False)
+            st4.start_merge_all((watch.PendingMerge(125, "feat-dirty", "main", dirty_head),), self.repo, wait_timeout=0.1, poll_interval=0.01)
+            deadline = time.monotonic() + 5.0
+            while st4.merge_all_active and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(merged_cmds4, [])
+            with st4.lock:
+                self.assertIn("#125 unpushed", st4.toast)
+        finally:
+            watch.fetch_single_pr = orig_fetch_single
+            watch.run_cmd = orig_run_cmd
+            watch.fetch_open_prs = orig_fetch_prs
 
 
 if __name__ == "__main__":
