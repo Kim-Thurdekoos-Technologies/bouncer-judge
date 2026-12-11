@@ -7,6 +7,7 @@ installed, verifying both strong Rust tests (PASS) and weak assertion-free Rust 
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -24,10 +25,30 @@ for d in (SLICE_GATE_DIR, WORKER_DIR, VERDICT_DIR):
     if str(d) not in sys.path:
         sys.path.insert(0, str(d))
 
+from public_log import assert_public_payload_isolated  # noqa: E402
 from verify import VerdictError, run_privileged_verdict  # noqa: E402
 from worker_collect import collect_worker_evidence  # noqa: E402
 
 SLICE_PATH = "issues/required-measurements/01-check-required-results.md"
+ENUM_SLICE_MD = """# Check custom enum return
+
+## Outcome
+
+Returns a custom non-Default verdict enum.
+
+## Done when
+
+- Initial verdict starts held.
+  `required_measurements::starts_held`
+
+## Not in this slice
+
+- Other modules.
+
+## Read first
+
+- `PLAN.md`
+"""
 SLICE_MD = """# Check required results
 
 ## Outcome
@@ -95,7 +116,14 @@ def _setup_workspace(ws: Path, mod_rs: str) -> tuple[str, str, str]:
     return base_sha, head_sha, tree_sha
 
 
-def _make_ctx(head_sha: str, tree_sha: str, run_id: str, ev_sha: str) -> dict:
+def _make_ctx(
+    head_sha: str,
+    tree_sha: str,
+    run_id: str,
+    ev_sha: str,
+    *,
+    slice_md: str = SLICE_MD,
+) -> dict:
     return {
         "event_name": "pull_request",
         "repository": "Kim-Thurdekoos-Technologies/bouncer",
@@ -109,7 +137,7 @@ def _make_ctx(head_sha: str, tree_sha: str, run_id: str, ev_sha: str) -> dict:
         "changed_paths": ["src/lib.rs", "src/required_measurements.rs"],
         "deleted_paths": [],
         "commit_messages": [f"Implement pilot\n\nCloses-slice: {SLICE_PATH}"],
-        "main_files": {SLICE_PATH: SLICE_MD},
+        "main_files": {SLICE_PATH: slice_md},
         "issue_metadata": {
             SLICE_PATH: {
                 "state": "open",
@@ -122,6 +150,12 @@ def _make_ctx(head_sha: str, tree_sha: str, run_id: str, ev_sha: str) -> dict:
         "controls_path": str(POLICY_DIR / "controls.json"),
         "pinned_controls_version": "2026-12-06-v2",
     }
+
+
+def _assert_no_patch_leaks(text: str, extra_forbidden: tuple[str, ...] = ()) -> None:
+    assert_public_payload_isolated(text)
+    for token in ("changed by cargo-mutants", "diff_path", "Default::default()", *extra_forbidden):
+        assert token not in text, f"unexpected mutation patch token {token!r} leaked"
 
 
 def main() -> int:
@@ -183,20 +217,31 @@ mod nested {
             changed_paths=["src/lib.rs", "src/required_measurements.rs"],
             base_env=env,
         )
+        strong_pub_verdict = tmp / "strong-public-verdict.json"
         try:
             verdict = run_privileged_verdict(
                 evidence_path=strong_out / "worker-evidence.json",
                 context=_make_ctx(head_sha, tree_sha, "e2e-strong", res_strong["evidence_sha256"]),
                 candidate_dir=strong_ws,
+                public_output_path=strong_pub_verdict,
             )
         except VerdictError:
             print("strong selectors:", res_strong["evidence"]["selectors"], file=sys.stderr)
             print("strong mutations:", res_strong["evidence"]["rust_mutations_by_selector"], file=sys.stderr)
             raise
         assert verdict["overall_status"] == "PASS", verdict
+        strong_counts = res_strong["evidence"]["rust_mutant_counts_by_selector"]
+        for sel in selectors:
+            assert strong_counts[sel]["viable"] >= 1, strong_counts
+            assert strong_counts[sel]["caught"] >= 1, strong_counts
+        _assert_no_patch_leaks((strong_out / "worker-evidence.json").read_text(encoding="utf-8"))
+        _assert_no_patch_leaks((strong_out / "public-summary.json").read_text(encoding="utf-8"))
+        _assert_no_patch_leaks(
+            strong_pub_verdict.read_text(encoding="utf-8") + "\n" + "\n".join(verdict["public_log_lines"])
+        )
         print(
             "  ok  rust-mutants-e2e: strong tests (exact + suffix nextest + real cargo-mutants) -> PASS",
-            {k: len(v) for k, v in res_strong["evidence"]["rust_mutations_by_selector"].items()},
+            strong_counts,
         )
 
         # Case 2: Weak assertion-free test (`missing_holds` has no assert) -> FAIL CLOSED
@@ -216,16 +261,126 @@ mod nested {
             changed_paths=["src/lib.rs", "src/required_measurements.rs"],
             base_env=env,
         )
+        weak_counts = res_weak["evidence"]["rust_mutant_counts_by_selector"]
+        assert weak_counts["required_measurements::missing_holds"]["viable"] >= 1, weak_counts
+        assert weak_counts["required_measurements::missing_holds"]["caught"] == 0, weak_counts
+        assert weak_counts["required_measurements::missing_holds"]["missed"] >= 1, weak_counts
+        _assert_no_patch_leaks((weak_out / "worker-evidence.json").read_text(encoding="utf-8"))
+        _assert_no_patch_leaks((weak_out / "public-summary.json").read_text(encoding="utf-8"))
+        weak_ctx = _make_ctx(w_head, w_tree, "e2e-weak", res_weak["evidence_sha256"])
         try:
             run_privileged_verdict(
                 evidence_path=weak_out / "worker-evidence.json",
-                context=_make_ctx(w_head, w_tree, "e2e-weak", res_weak["evidence_sha256"]),
+                context=weak_ctx,
                 candidate_dir=weak_ws,
             )
-        except VerdictError:
+        except VerdictError as exc:
+            wdiag = exc.public_diagnostic or ""
+            assert "required_measurements::missing_holds" in wdiag, wdiag
+            assert "caught=0" in wdiag, wdiag
+            _assert_no_patch_leaks(wdiag)
             print("  ok  rust-mutants-e2e: weak assertion-free test caught by real cargo-mutants -> FAIL CLOSED")
         else:
             raise AssertionError("weak assertion-free Rust test unexpectedly passed!")
+
+        # Case 3: Custom non-Default enum return -> all mutants Unviable (viable=0) -> FAIL CLOSED
+        enum_src = """#[derive(Debug, PartialEq, Eq)]
+pub enum CustomVerdict {
+    Clear,
+    Hold,
+}
+
+pub fn initial_verdict() -> CustomVerdict {
+    CustomVerdict::Hold
+}
+
+#[cfg(test)]
+#[test]
+fn starts_held() {
+    assert_eq!(initial_verdict(), CustomVerdict::Hold);
+}
+"""
+        enum_sel = "required_measurements::starts_held"
+        enum_ws = tmp / "enum"
+        e_base, e_head, e_tree = _setup_workspace(enum_ws, enum_src)
+        enum_out = tmp / "enum-out"
+        res_enum = collect_worker_evidence(
+            candidate_dir=enum_ws,
+            output_dir=enum_out,
+            candidate_tree=e_tree,
+            head_sha=e_head,
+            base_sha=e_base,
+            run_id="e2e-enum",
+            run_attempt=1,
+            selectors=[enum_sel],
+            changed_paths=["src/lib.rs", "src/required_measurements.rs"],
+            base_env=env,
+        )
+        enum_counts = res_enum["evidence"]["rust_mutant_counts_by_selector"][enum_sel]
+        assert enum_counts["viable"] == 0, enum_counts
+        assert enum_counts["caught"] == 0, enum_counts
+        assert enum_counts["unviable"] >= 1, enum_counts
+        _assert_no_patch_leaks(
+            (enum_out / "worker-evidence.json").read_text(encoding="utf-8"),
+            extra_forbidden=("CustomVerdict::Hold", "initial_verdict"),
+        )
+        _assert_no_patch_leaks(
+            (enum_out / "public-summary.json").read_text(encoding="utf-8"),
+            extra_forbidden=("CustomVerdict::Hold", "initial_verdict"),
+        )
+
+        enum_ctx = _make_ctx(
+            e_head,
+            e_tree,
+            "e2e-enum",
+            res_enum["evidence_sha256"],
+            slice_md=ENUM_SLICE_MD,
+        )
+        expected_counts_frag = f"viable=0, unviable={enum_counts['unviable']}"
+        try:
+            run_privileged_verdict(
+                evidence_path=enum_out / "worker-evidence.json",
+                context=enum_ctx,
+                candidate_dir=enum_ws,
+            )
+        except VerdictError as exc:
+            ediag = exc.public_diagnostic or ""
+            assert enum_sel in ediag, ediag
+            assert expected_counts_frag in ediag, ediag
+            _assert_no_patch_leaks(ediag, extra_forbidden=("CustomVerdict::Hold", "initial_verdict"))
+        else:
+            raise AssertionError("zero-viable custom enum mutants unexpectedly passed!")
+
+        # Verify CLI verify.py emits actionable redacted diagnostic and exits non-zero.
+        enum_ctx_path = tmp / "enum-ctx.json"
+        enum_ctx_path.write_text(json.dumps(enum_ctx), encoding="utf-8")
+        cli_proc = subprocess.run(
+            [
+                sys.executable,
+                str(VERDICT_DIR / "verify.py"),
+                "--evidence-file",
+                str(enum_out / "worker-evidence.json"),
+                "--context-json",
+                str(enum_ctx_path),
+                "--candidate-dir",
+                str(enum_ws),
+                "--run-id",
+                "e2e-enum",
+                "--run-attempt",
+                "1",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert cli_proc.returncode == 1, (cli_proc.returncode, cli_proc.stdout, cli_proc.stderr)
+        assert enum_sel in cli_proc.stdout, cli_proc.stdout
+        assert expected_counts_frag in cli_proc.stdout, cli_proc.stdout
+        _assert_no_patch_leaks(cli_proc.stdout, extra_forbidden=("CustomVerdict::Hold", "initial_verdict"))
+        print(
+            "  ok  rust-mutants-e2e: zero-viable custom-enum mutants -> FAIL CLOSED",
+            enum_counts,
+        )
 
     print("rust-mutants-e2e: PASS")
     return 0
