@@ -6,6 +6,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -109,9 +110,18 @@ class SpecsAndThresholdsTests(unittest.TestCase):
         pol = checks.load_thresholds()
         self.assertEqual(pol.calibrated_model, "glide_ro27")
         self.assertIn("mutant-triage", pol.categories)
-        self.assertEqual(pol.for_category("mutant-triage"), checks.ConfidenceBands(block_max=0.15, pass_min=0.85))
+        self.assertEqual(
+            pol.for_category("mutant-triage"),
+            checks.ConfidenceBands(block_max=0.15, pass_min=0.85, max_l1_shift=0.20),
+        )
+        self.assertEqual(
+            pol.for_category("mutant-triage").to_dict(),
+            {"block_max": 0.15, "pass_min": 0.85, "max_l1_shift": 0.2},
+        )
         for slot in checks.CATEGORY_SLOTS:
             self.assertIn(slot, pol.categories)
+            self.assertIsNone(pol.for_category(slot).max_l1_shift)
+            self.assertNotIn("max_l1_shift", pol.for_category(slot).to_dict())
 
     def test_all_seven_shipped_specs_pass_principles_lint(self) -> None:
         proc = subprocess.run(
@@ -161,6 +171,7 @@ class MutantTriageTests(unittest.TestCase):
             self.assertEqual(res.mutants, ())
             self.assertTrue((tdir / "runs.jsonl").exists())
             self.assertFalse((tdir / "inferences.jsonl").exists())
+            self.assertFalse((tdir / "controls.jsonl").exists())
             with self.assertRaises(dataclasses.FrozenInstanceError):
                 res.band = "block"  # type: ignore[misc]
 
@@ -223,8 +234,8 @@ class MutantTriageTests(unittest.TestCase):
                 self.assertEqual(res.band, want_band)
                 self.assertEqual(res.check_conclusion, want_conclusion)
                 self.assertEqual(res.exit_code, want_rc)
-                self.assertEqual(res.api_calls, 1)
-                self.assertEqual(len(calls), 1)
+                self.assertEqual(res.api_calls, 2)
+                self.assertEqual(len(calls), 2)
                 self.assertEqual(len(res.mutants), 1)
                 self.assertEqual(res.mutants[0].candidate_tree, _valid_evidence()["candidate_tree"])
                 self.assertEqual(res.mutants[0].chosen_option, chosen)
@@ -237,7 +248,7 @@ class MutantTriageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp) / "tel"
             writer = telemetry.TelemetryWriter(tdir)
-            cli, _ = _stub_client_sequence([{"answers": ans_eq}, {"answers": ans_unr}])
+            cli, _ = _stub_client_sequence([{"answers": ans_eq}, {"answers": ans_eq}, {"answers": ans_unr}, {"answers": ans_unr}])
             res = mutant_triage.evaluate_mutant_triage(
                 glide_client=cli,
                 deterministic_evidence=_valid_evidence(),
@@ -246,16 +257,19 @@ class MutantTriageTests(unittest.TestCase):
             )
             self.assertTrue(res.ok)
             self.assertEqual(res.band, "pass")
-            self.assertEqual(res.api_calls, 2)
+            self.assertEqual(res.api_calls, 4)
             self.assertEqual(len(res.mutants), 2)
             runs = [json.loads(line) for line in (tdir / "runs.jsonl").read_text(encoding="utf-8").splitlines()]
             infs = [json.loads(line) for line in (tdir / "inferences.jsonl").read_text(encoding="utf-8").splitlines()]
+            ctrls = [json.loads(line) for line in (tdir / "controls.jsonl").read_text(encoding="utf-8").splitlines()]
             self.assertEqual(len(runs), 1)
-            self.assertEqual(len(infs), 2)
+            self.assertEqual(len(infs), 4)
+            self.assertEqual(len(ctrls), 2)
             self.assertEqual(infs[0]["question_type"], "choice")
             self.assertEqual(infs[0]["serving_model_id"], "glide_ro27")
+            self.assertTrue(all(c["control_kind"] == "runtime_option_order_consensus" for c in ctrls))
 
-        cli_mix, _ = _stub_client_sequence([{"answers": ans_eq}, {"answers": ans_gap}])
+        cli_mix, _ = _stub_client_sequence([{"answers": ans_eq}, {"answers": ans_eq}, {"answers": ans_gap}, {"answers": ans_gap}])
         res_mix = mutant_triage.evaluate_mutant_triage(
             glide_client=cli_mix,
             deterministic_evidence=_valid_evidence(),
@@ -346,7 +360,8 @@ class MutantTriageTests(unittest.TestCase):
                 self.assertEqual(res_ret.check_conclusion, "failure")
                 self.assertIn("RETENTION UNCONFIRMED — HARD STOP", res_ret.diagnostic)
                 self.assertEqual(res_ret.mutants, ())
-                self.assertEqual(len(calls_ret), 1)  # Did NOT send mutant #2!
+                self.assertEqual(res_ret.usage, {})
+                self.assertEqual(len(calls_ret), 2)  # Both orders of m1 ran; did NOT send mutant #2!
 
     def test_option_order_permutation_preserved_on_wire_and_private_fields_stripped(self) -> None:
         reversed_order = ("uncertain", "unreachable_code", "equivalent_mutant", "real_test_gap")
@@ -362,6 +377,7 @@ class MutantTriageTests(unittest.TestCase):
             deterministic_evidence=_valid_evidence(),
             surviving_mutants=[mutant],
             option_order=reversed_order,
+            dual_order=False,
         )
         self.assertTrue(res.ok)
         self.assertEqual(len(calls), 1)
@@ -414,6 +430,398 @@ class MutantTriageTests(unittest.TestCase):
             self.assertEqual(res.exit_code, 2)
             self.assertEqual(res.error_code, "spec_lint_failed")
             self.assertEqual(len(calls), 0)
+
+
+class DualOrderConsensusTests(unittest.TestCase):
+    ALLOWED = mutant_triage.REQUIRED_MUTANT_OPTIONS
+    VMAP = {"real_test_gap": "block", "equivalent_mutant": "pass", "unreachable_code": "pass", "uncertain": "unsure"}
+    BANDS = checks.ConfidenceBands(block_max=0.15, pass_min=0.85, max_l1_shift=0.20)
+
+    @staticmethod
+    def _ans(choice: str, rtg: float, eq: float, unr: float, unc: float) -> dict[str, Any]:
+        probs = {"real_test_gap": rtg, "equivalent_mutant": eq, "unreachable_code": unr, "uncertain": unc}
+        return {"type": "choice", "choice": choice, "confidence": float(probs.get(choice, 0.0)), "probabilities": probs}
+
+    def test_compute_prob_l1_and_perturbation_spec_hash(self) -> None:
+        p1 = {"real_test_gap": 0.02, "equivalent_mutant": 0.94, "unreachable_code": 0.02, "uncertain": 0.02}
+        p2 = {"real_test_gap": 0.02, "equivalent_mutant": 0.84, "unreachable_code": 0.12, "uncertain": 0.02}
+        self.assertEqual(mutant_triage.compute_prob_l1(p1, p1), 0.0)
+        self.assertAlmostEqual(mutant_triage.compute_prob_l1(p1, p2), 0.20, places=12)
+        self.assertEqual(mutant_triage.compute_prob_l1(p1, p2), mutant_triage.compute_prob_l1(p2, p1))
+        self.assertAlmostEqual(mutant_triage.compute_prob_l1({"a": 1.0, "b": 0.0}, {"a": 0.0, "b": 1.0}), 2.0, places=12)
+        self.assertAlmostEqual(mutant_triage.compute_prob_l1({"a": 0.75}, {"b": 0.25}), 1.0, places=12)
+        for bad_a in ({"a": True}, {"a": -0.1}, {"a": 1.1}, {"a": float("nan")}, {"a": float("inf")}, {"a": 10**400}, {"": 0.5}, "bad"):
+            with self.assertRaises(ValueError):
+                mutant_triage.compute_prob_l1(bad_a, {"a": 0.5})  # type: ignore[arg-type]
+
+        canon = ("real_test_gap", "equivalent_mutant", "unreachable_code", "uncertain")
+        rev = tuple(reversed(canon))
+        h1 = mutant_triage.perturbation_spec_hash(canon, rev)
+        self.assertEqual(h1, mutant_triage.perturbation_spec_hash(list(canon), list(rev)))
+        self.assertEqual(len(h1), 64)
+        self.assertNotEqual(h1, mutant_triage.perturbation_spec_hash(canon, canon))
+        self.assertNotEqual(h1, mutant_triage.perturbation_spec_hash(canon, rev, op="cyclic_option_order"))
+        for bad_args in (("abcd", rev, "reverse_option_order"), ((), rev, "reverse_option_order"), (canon, (), "reverse_option_order"), (canon, rev, " "), ((canon[0], ""), rev, "reverse_option_order")):
+            with self.assertRaises(ValueError):
+                mutant_triage.perturbation_spec_hash(bad_args[0], bad_args[1], op=bad_args[2])  # type: ignore[arg-type]
+
+    def test_consensus_decision_table(self) -> None:
+        exact_bands = checks.ConfidenceBands(block_max=0.15, pass_min=0.85, max_l1_shift=0.25)
+        zero_bands = checks.ConfidenceBands(block_max=0.15, pass_min=0.85, max_l1_shift=0.0)
+        hi_eq = self._ans("equivalent_mutant", 0.02, 0.92, 0.03, 0.03)
+        lo_eq = self._ans("equivalent_mutant", 0.04, 0.84, 0.06, 0.06)
+        c_one = self._ans("equivalent_mutant", 0.0, 1.0, 0.0, 0.0)
+        unc = self._ans("uncertain", 0.01, 0.01, 0.02, 0.96)
+
+        # (name, canon_ans, rev_ans, bands, want_band, want_conc, want_chosen, want_flip, want_l1_ex, want_reason)
+        table = [
+            ("agreed_pass_eq", self._ans("equivalent_mutant", 0.02, 0.94, 0.02, 0.02), self._ans("equivalent_mutant", 0.03, 0.90, 0.04, 0.03), self.BANDS, "pass", "success", "equivalent_mutant", False, False, "agreed_pass"),
+            ("agreed_pass_unr", self._ans("unreachable_code", 0.02, 0.02, 0.94, 0.02), self._ans("unreachable_code", 0.03, 0.04, 0.90, 0.03), self.BANDS, "pass", "success", "unreachable_code", False, False, "agreed_pass"),
+            ("agreed_block", self._ans("real_test_gap", 0.93, 0.02, 0.03, 0.02), self._ans("real_test_gap", 0.90, 0.04, 0.03, 0.03), self.BANDS, "block", "failure", "real_test_gap", False, False, "agreed_block"),
+            ("cross_pass_disagree", self._ans("equivalent_mutant", 0.01, 0.95, 0.02, 0.02), self._ans("unreachable_code", 0.01, 0.02, 0.95, 0.02), self.BANDS, "unsure", "failure", None, True, True, "order_disagreement"),
+            ("perm_flip_pass_block", self._ans("equivalent_mutant", 0.02, 0.94, 0.02, 0.02), self._ans("real_test_gap", 0.92, 0.04, 0.02, 0.02), self.BANDS, "unsure", "failure", None, True, True, "order_disagreement"),
+            ("exact_l1_at_cap", c_one, self._ans("equivalent_mutant", 0.0, 0.875, 0.125, 0.0), exact_bands, "pass", "success", "equivalent_mutant", False, False, "agreed_pass"),
+            ("exact_l1_over_cap", c_one, self._ans("equivalent_mutant", 0.0, 0.874, 0.126, 0.0), exact_bands, "unsure", "failure", "equivalent_mutant", False, True, "l1_shift_exceeded"),
+            ("zero_l1_exact_pass", c_one, c_one, zero_bands, "pass", "success", "equivalent_mutant", False, False, "agreed_pass"),
+            ("zero_l1_tiny_shift", c_one, self._ans("equivalent_mutant", 0.0, 0.999999, 0.000001, 0.0), zero_bands, "unsure", "failure", "equivalent_mutant", False, True, "l1_shift_exceeded"),
+            ("block_l1_exceeded", self._ans("real_test_gap", 0.98, 0.01, 0.005, 0.005), self._ans("real_test_gap", 0.86, 0.13, 0.005, 0.005), self.BANDS, "unsure", "failure", "real_test_gap", False, True, "l1_shift_exceeded"),
+            ("asym_canon_hi_rev_lo", hi_eq, lo_eq, self.BANDS, "unsure", "failure", "equivalent_mutant", True, False, "low_confidence"),
+            ("asym_canon_lo_rev_hi", lo_eq, hi_eq, self.BANDS, "unsure", "failure", "equivalent_mutant", True, False, "low_confidence"),
+            ("both_low_conf", lo_eq, lo_eq, self.BANDS, "unsure", "failure", "equivalent_mutant", False, False, "low_confidence"),
+            ("agreed_uncertain", unc, unc, self.BANDS, "unsure", "failure", "uncertain", False, False, "agreed_uncertain"),
+        ]
+        for name, ans_c, ans_r, bands, w_band, w_conc, w_chosen, w_flip, w_l1_ex, w_reason in table:
+            with self.subTest(case=name):
+                dec = mutant_triage.resolve_dual_order_consensus(
+                    ans_c, ans_r, allowed_options=self.ALLOWED, verdict_map=self.VMAP, thresholds=bands,
+                )
+                self.assertEqual((dec.band, dec.check_conclusion, dec.chosen_option), (w_band, w_conc, w_chosen))
+                self.assertEqual((dec.decision_flipped, dec.l1_shift_exceeded, dec.consensus_reason), (w_flip, w_l1_ex, w_reason))
+                self.assertIsNone(dec.error_code)
+                self.assertIsNotNone(dec.delta_prob_l1)
+                json.dumps(dec.to_dict(), allow_nan=False)
+
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            dec.band = "block"  # type: ignore[misc]
+
+        # Malformed answers on canonical, reversed, or both fail closed with non-None error_code
+        good = self._ans("equivalent_mutant", 0.02, 0.94, 0.02, 0.02)
+        bad_sum = self._ans("equivalent_mutant", 0.1, 0.2, 0.1, 0.1)
+        bad_inc = self._ans("equivalent_mutant", 0.90, 0.04, 0.03, 0.03)
+        for label, ans_c, ans_r, want_err, want_l1_none in (
+            ("canon_missing", None, good, "malformed_choice_response", True),
+            ("rev_bad_sum", good, bad_sum, "malformed_probabilities", True),
+            ("rev_inconsistent", good, bad_inc, "inconsistent_choice_probabilities", False),
+            ("both_bad", None, bad_sum, "malformed_choice_response", True),
+        ):
+            with self.subTest(malformed=label):
+                dec_m = mutant_triage.resolve_dual_order_consensus(
+                    ans_c, ans_r, allowed_options=self.ALLOWED, verdict_map=self.VMAP, thresholds=self.BANDS,
+                )
+                self.assertEqual((dec_m.band, dec_m.check_conclusion, dec_m.chosen_option), ("unsure", "failure", None))
+                self.assertEqual((dec_m.error_code, dec_m.consensus_reason), (want_err, "malformed_answer"))
+                self.assertEqual(dec_m.delta_prob_l1 is None, want_l1_none)
+
+        # Missing or invalid max_l1_shift / thresholds fails closed with ThresholdPolicyError (exit 3)
+        for bad_th, bad_ov in (
+            (checks.ConfidenceBands(0.15, 0.85, max_l1_shift=None), None),
+            (checks.ConfidenceBands(0.15, 0.85, max_l1_shift=2.0), None),
+            (checks.ConfidenceBands(0.15, 0.85, max_l1_shift=-0.1), None),
+            (checks.ConfidenceBands(0.15, float("nan"), max_l1_shift=0.20), None),
+            (self.BANDS, True),
+            (self.BANDS, 10**400),
+        ):
+            with self.assertRaises(checks.ThresholdPolicyError) as ctx:
+                mutant_triage.resolve_dual_order_consensus(
+                    good, good, allowed_options=self.ALLOWED, verdict_map=self.VMAP,
+                    thresholds=bad_th, max_l1_shift=bad_ov,  # type: ignore[arg-type]
+                )
+            self.assertEqual(ctx.exception.exit_code, 3)
+
+    @staticmethod
+    def _order_routed_client(
+        canonical_cfg: Mapping[str, Any],
+        reversed_cfg: Mapping[str, Any],
+        *,
+        barrier: threading.Barrier | None = None,
+    ) -> tuple[client.FastinoClient, list[dict[str, Any]]]:
+        canon_order = mutant_triage.REQUIRED_MUTANT_OPTIONS
+        rev_order = tuple(reversed(canon_order))
+        calls: list[dict[str, Any]] = []
+        lock = threading.Lock()
+
+        def transport(url: str, body: bytes, headers: Mapping[str, str], timeout: float) -> client.TransportResponse:
+            parsed = json.loads(body.decode("utf-8"))
+            keys = tuple(parsed["questions"]["classify_surviving_mutant"]["criteria"].keys())
+            with lock:
+                calls.append({"url": url, "raw_body": body, "body": parsed, "keys": keys})
+            if barrier is not None:
+                barrier.wait()
+            cfg = canonical_cfg if keys == canon_order else (reversed_cfg if keys == rev_order else {})
+            if cfg.get("raise_exc") is not None:
+                raise cfg["raise_exc"]
+            req_id = str(cfg.get("request_id", "req-canon" if keys == canon_order else "req-rev"))
+            hdrs: list[tuple[str, str]] = [("X-Request-Id", req_id)]
+            retention = cfg.get("retention", "not-stored")
+            if retention is not None:
+                hdrs.append(("X-Fastino-Data-Retention", str(retention)))
+            payload = json.dumps({
+                "model": cfg.get("serving_model", client.PINNED_SERVING_MODEL),
+                "request_id": req_id,
+                "answers": cfg.get("answers", {}),
+                "usage": cfg.get("usage", {"input_tokens": 300, "output_tokens": 0}),
+            }).encode("utf-8")
+            return client.TransportResponse(status=int(cfg.get("status", 200)), headers=tuple(hdrs), body=payload)
+
+        return client.FastinoClient(env={client.API_KEY_ENV_VAR: _fake_api_key()}, transport=transport, sleep_fn=lambda _: None), calls
+
+    def test_parallel_dual_order_concurrency_wire_order_and_telemetry_schema(self) -> None:
+        canon_order = mutant_triage.REQUIRED_MUTANT_OPTIONS
+        rev_order = tuple(reversed(canon_order))
+        ans_c = _choice_answer("equivalent_mutant", {"real_test_gap": 0.02, "equivalent_mutant": 0.94, "unreachable_code": 0.02, "uncertain": 0.02})
+        ans_r = _choice_answer("equivalent_mutant", {"real_test_gap": 0.03, "equivalent_mutant": 0.90, "unreachable_code": 0.04, "uncertain": 0.03})
+        barrier = threading.Barrier(2, timeout=5.0)
+        cli, calls = self._order_routed_client(
+            {"answers": ans_c, "request_id": "req-c-1", "retention": "zero", "usage": {"input_tokens": 310, "output_tokens": 0}},
+            {"answers": ans_r, "request_id": "req-r-1", "retention": "zero", "usage": {"input_tokens": 325, "output_tokens": 0}},
+            barrier=barrier,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp) / "tel"
+            writer = telemetry.TelemetryWriter(tdir)
+            res = mutant_triage.evaluate_mutant_triage(
+                glide_client=cli,
+                deterministic_evidence=_valid_evidence(run_id="run-dual-01"),
+                surviving_mutants=[_sample_mutant("m-par")],
+                telemetry=writer,
+                execution_mode="blocking",
+            )
+            self.assertTrue(res.ok)
+            self.assertEqual(res.exit_code, 0)
+            self.assertEqual(res.band, "pass")
+            self.assertEqual(res.check_conclusion, "success")
+            self.assertEqual(res.api_calls, 2)
+            self.assertEqual(res.retention, "zero")
+            self.assertEqual(res.usage, {"input_tokens": 635, "output_tokens": 0})
+            self.assertEqual(len(calls), 2)
+
+            # Verify exact canonical vs reversed wire criteria key order and policy option order.
+            by_keys = {c["keys"]: c for c in calls}
+            self.assertEqual(set(by_keys.keys()), {canon_order, rev_order})
+            for order in (canon_order, rev_order):
+                raw_wire = by_keys[order]["raw_body"].decode("utf-8")
+                crit_pos = [raw_wire.index(f'"{k}":') for k in order]
+                self.assertEqual(crit_pos, sorted(crit_pos))
+                state_xml = by_keys[order]["body"]["state"]
+                pol_pos = [state_xml.index(f"- {k}:") for k in order]
+                self.assertEqual(pol_pos, sorted(pol_pos))
+
+            # Verify MutantVerdict dual-order audit fields and JSON serialization.
+            mv = res.mutants[0]
+            self.assertEqual(mv.option_order, canon_order)
+            self.assertEqual(mv.reversed_option_order, rev_order)
+            self.assertEqual(mv.chosen_option, "equivalent_mutant")
+            self.assertEqual(mv.reversed_chosen_option, "equivalent_mutant")
+            self.assertAlmostEqual(mv.top_probability or 0.0, 0.94, places=6)
+            self.assertAlmostEqual(mv.reversed_top_probability or 0.0, 0.90, places=6)
+            self.assertEqual(mv.request_id, "req-c-1")
+            self.assertEqual(mv.reversed_request_id, "req-r-1")
+            self.assertAlmostEqual(mv.delta_prob_l1 or 0.0, 0.08, places=6)
+            self.assertAlmostEqual(mv.max_l1_shift or 0.0, 0.20, places=6)
+            self.assertFalse(mv.decision_flipped)
+            self.assertFalse(mv.l1_shift_exceeded)
+            self.assertEqual(mv.consensus_reason, "agreed_pass")
+            mv_dict = mv.to_dict()
+            self.assertEqual(mv_dict["reversed_option_order"], list(rev_order))
+            self.assertEqual(mv_dict["reversed_request_id"], "req-r-1")
+            self.assertEqual(mv_dict["consensus_reason"], "agreed_pass")
+            json.dumps(res.to_dict(), allow_nan=False)
+
+            # Verify inferences.jsonl + controls.jsonl schema and 0600 permissions.
+            inf_path, ctrl_path = tdir / "inferences.jsonl", tdir / "controls.jsonl"
+            self.assertEqual(stat.S_IMODE(tdir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(inf_path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(ctrl_path.stat().st_mode), 0o600)
+            infs = [json.loads(ln) for ln in inf_path.read_text(encoding="utf-8").splitlines()]
+            ctrls = [json.loads(ln) for ln in ctrl_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(infs), 2)
+            self.assertEqual(len(ctrls), 1)
+            self.assertEqual([r["prediction_id"] for r in infs], ["run-dual-01:m-par:canonical", "run-dual-01:m-par:reversed"])
+            self.assertEqual([r["variant"] for r in infs], ["canonical", "reversed"])
+            self.assertEqual([r["request_id"] for r in infs], ["req-c-1", "req-r-1"])
+            self.assertNotEqual(infs[0]["packet_hash"], infs[1]["packet_hash"])
+            ctrl = ctrls[0]
+            self.assertEqual(ctrl["control_kind"], "runtime_option_order_consensus")
+            self.assertEqual(ctrl["baseline_prediction_id"], "run-dual-01:m-par:canonical")
+            self.assertEqual(ctrl["prediction_id"], "run-dual-01:m-par:reversed")
+            self.assertEqual(ctrl["perturbation_spec_hash"], mutant_triage.perturbation_spec_hash(canon_order, rev_order))
+            self.assertEqual(ctrl["expected_relation"], "invariant")
+            self.assertAlmostEqual(ctrl["delta_prob_l1"], 0.08, places=6)
+            self.assertFalse(ctrl["decision_flipped"])
+            self.assertTrue(ctrl["relation_satisfied"])
+            self.assertEqual(ctrl["consensus_reason"], "agreed_pass")
+
+    def test_dual_order_runtime_consensus_outcomes_and_controls(self) -> None:
+        scenarios = [
+            (
+                "agreed_block",
+                _choice_answer("real_test_gap", {"real_test_gap": 0.94, "equivalent_mutant": 0.02, "unreachable_code": 0.02, "uncertain": 0.02}),
+                _choice_answer("real_test_gap", {"real_test_gap": 0.90, "equivalent_mutant": 0.04, "unreachable_code": 0.03, "uncertain": 0.03}),
+                "block", "failure", "real_test_gap", False, False, "agreed_block", True,
+            ),
+            (
+                "agreed_uncertain",
+                _choice_answer("uncertain", {"real_test_gap": 0.02, "equivalent_mutant": 0.02, "unreachable_code": 0.02, "uncertain": 0.94}),
+                _choice_answer("uncertain", {"real_test_gap": 0.03, "equivalent_mutant": 0.03, "unreachable_code": 0.02, "uncertain": 0.92}),
+                "unsure", "failure", "uncertain", False, False, "agreed_uncertain", True,
+            ),
+            (
+                "order_flip",
+                _choice_answer("equivalent_mutant", {"real_test_gap": 0.02, "equivalent_mutant": 0.94, "unreachable_code": 0.02, "uncertain": 0.02}),
+                _choice_answer("real_test_gap", {"real_test_gap": 0.92, "equivalent_mutant": 0.04, "unreachable_code": 0.02, "uncertain": 0.02}),
+                "unsure", "failure", None, True, True, "order_disagreement", False,
+            ),
+            (
+                "l1_shift_exceeded",
+                _choice_answer("equivalent_mutant", {"real_test_gap": 0.005, "equivalent_mutant": 0.98, "unreachable_code": 0.01, "uncertain": 0.005}),
+                _choice_answer("equivalent_mutant", {"real_test_gap": 0.125, "equivalent_mutant": 0.86, "unreachable_code": 0.01, "uncertain": 0.005}),
+                "unsure", "failure", "equivalent_mutant", False, True, "l1_shift_exceeded", False,
+            ),
+        ]
+        for name, ans_c, ans_r, w_band, w_conc, w_chosen, w_flip, w_l1_ex, w_reason, w_rel_ok in scenarios:
+            with self.subTest(scenario=name), tempfile.TemporaryDirectory() as tmp:
+                tdir = Path(tmp) / "tel"
+                cli, _ = self._order_routed_client({"answers": ans_c}, {"answers": ans_r})
+                res = mutant_triage.evaluate_mutant_triage(
+                    glide_client=cli,
+                    deterministic_evidence=_valid_evidence(run_id=f"run-{name}"),
+                    surviving_mutants=[_sample_mutant("m1")],
+                    telemetry=telemetry.TelemetryWriter(tdir),
+                )
+                self.assertFalse(res.ok)
+                self.assertEqual(res.exit_code, 1)
+                self.assertEqual((res.band, res.check_conclusion), (w_band, w_conc))
+                mv = res.mutants[0]
+                self.assertEqual((mv.chosen_option, mv.decision_flipped, mv.l1_shift_exceeded, mv.consensus_reason), (w_chosen, w_flip, w_l1_ex, w_reason))
+                ctrls = [json.loads(ln) for ln in (tdir / "controls.jsonl").read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(ctrls), 1)
+                self.assertEqual(ctrls[0]["relation_satisfied"], w_rel_ok)
+                self.assertEqual(ctrls[0]["decision_flipped"], w_flip)
+                self.assertEqual(ctrls[0]["l1_shift_exceeded"], w_l1_ex)
+
+    def test_dual_order_exit_precedence_reversed_drift_and_pre_send_validation(self) -> None:
+        ok_ans = _choice_answer("equivalent_mutant", {"real_test_gap": 0.02, "equivalent_mutant": 0.94, "unreachable_code": 0.02, "uncertain": 0.02})
+
+        # 1. Exit-5 on reversed wins over canonical 200 OK AND over canonical exit-4, emits 0 telemetry, stops mutant #2.
+        for label, canon_cfg, rev_cfg, want_err in (
+            ("rev_exit5_vs_canon_200", {"answers": ok_ans}, {"answers": ok_ans, "retention": "stored"}, "request_was_stored"),
+            ("rev_exit5_vs_canon_exit4", {"status": 500}, {"answers": ok_ans, "retention": None}, "retention_unconfirmed"),
+            ("canon_exit5_vs_rev_drift", {"answers": ok_ans, "retention": "stored"}, {"answers": ok_ans, "serving_model": "glide_v2"}, "request_was_stored"),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                tdir = Path(tmp) / "tel"
+                cli, calls = self._order_routed_client(canon_cfg, rev_cfg)
+                res = mutant_triage.evaluate_mutant_triage(
+                    glide_client=cli,
+                    deterministic_evidence=_valid_evidence(),
+                    surviving_mutants=[_sample_mutant("m1"), _sample_mutant("m2")],
+                    telemetry=telemetry.TelemetryWriter(tdir),
+                )
+                self.assertEqual(res.exit_code, 5)
+                self.assertEqual(res.error_code, want_err)
+                self.assertIn("RETENTION UNCONFIRMED — HARD STOP", res.diagnostic)
+                self.assertEqual(res.mutants, ())
+                self.assertEqual(res.usage, {})
+                self.assertEqual(len(calls), 2)  # Mutant #2 never dispatched
+                for stream in ("runs.jsonl", "inferences.jsonl", "controls.jsonl"):
+                    self.assertFalse((tdir / stream).exists(), f"{stream} must not be emitted on exit-5")
+
+        # 2. Reversed-call serving model drift -> exit 4 (model_drift) and stops mutant #2.
+        cli_drift, calls_drift = self._order_routed_client(
+            {"answers": ok_ans}, {"answers": ok_ans, "serving_model": "glide_v99"}
+        )
+        res_drift = mutant_triage.evaluate_mutant_triage(
+            glide_client=cli_drift,
+            deterministic_evidence=_valid_evidence(),
+            surviving_mutants=[_sample_mutant("m1"), _sample_mutant("m2")],
+        )
+        self.assertEqual(res_drift.exit_code, 4)
+        self.assertEqual(res_drift.error_code, "model_drift")
+        self.assertEqual(res_drift.serving_model, "glide_v99")
+        self.assertEqual(res_drift.mutants, ())
+        self.assertEqual(len(calls_drift), 2)
+
+        # 3. Exit-3 beats sibling exit-4 (precedence: 5 > 3 > 4 > 2).
+        cli_p3, _ = self._order_routed_client(
+            {"status": 500},
+            {"raise_exc": client.WirePolicyError("blocked", error_code="wire_policy")},
+        )
+        res_p3 = mutant_triage.evaluate_mutant_triage(
+            glide_client=cli_p3,
+            deterministic_evidence=_valid_evidence(),
+            surviving_mutants=[_sample_mutant("m1")],
+        )
+        self.assertEqual(res_p3.exit_code, 3)
+
+        # 4. Missing bands.max_l1_shift when dual_order=True fails closed (exit 3, 0 API calls); dual_order=False succeeds.
+        with tempfile.TemporaryDirectory() as tmp:
+            th = json.loads((DM_DIR / "policy" / "thresholds.json").read_text(encoding="utf-8"))
+            th["categories"]["mutant-triage"].pop("max_l1_shift", None)
+            th_path = Path(tmp) / "no-l1-thresholds.json"
+            th_path.write_text(json.dumps(th), encoding="utf-8")
+
+            cli_nol1, calls_nol1 = self._order_routed_client({"answers": ok_ans}, {"answers": ok_ans})
+            res_nol1 = mutant_triage.evaluate_mutant_triage(
+                glide_client=cli_nol1,
+                deterministic_evidence=_valid_evidence(),
+                surviving_mutants=[_sample_mutant("m1")],
+                thresholds_path=th_path,
+                dual_order=True,
+            )
+            self.assertEqual(res_nol1.exit_code, 3)
+            self.assertEqual(res_nol1.error_code, "missing_max_l1_shift")
+            self.assertEqual(res_nol1.api_calls, 0)
+            self.assertEqual(len(calls_nol1), 0)
+
+            res_single = mutant_triage.evaluate_mutant_triage(
+                glide_client=cli_nol1,
+                deterministic_evidence=_valid_evidence(),
+                surviving_mutants=[_sample_mutant("m1")],
+                thresholds_path=th_path,
+                dual_order=False,
+            )
+            self.assertTrue(res_single.ok)
+            self.assertEqual(res_single.api_calls, 1)
+
+        # 5. Pre-send validation rejects bad mutant #2 before mutant #1 is ever sent (0 API calls).
+        cli_pre, calls_pre = self._order_routed_client({"answers": ok_ans}, {"answers": ok_ans})
+        res_pre = mutant_triage.evaluate_mutant_triage(
+            glide_client=cli_pre,
+            deterministic_evidence=_valid_evidence(),
+            surviving_mutants=[_sample_mutant("m1"), _sample_mutant("m2", file_path="negative-controls/hidden.rs")],
+        )
+        self.assertEqual(res_pre.exit_code, 2)
+        self.assertEqual(len(calls_pre), 0)
+
+        # 6. Exit-5 on mutant #2 after mutant #1 succeeded still emits 0 telemetry, empty usage/mutants, and skips mutant #3.
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp) / "tel-m2"
+            cli_m2, calls_m2 = _stub_client_sequence([
+                {"answers": ok_ans}, {"answers": ok_ans},
+                {"answers": ok_ans}, {"answers": ok_ans, "retention": "stored"},
+            ])
+            res_m2 = mutant_triage.evaluate_mutant_triage(
+                glide_client=cli_m2,
+                deterministic_evidence=_valid_evidence(),
+                surviving_mutants=[_sample_mutant("m1"), _sample_mutant("m2"), _sample_mutant("m3")],
+                telemetry=telemetry.TelemetryWriter(tdir),
+            )
+            self.assertEqual(res_m2.exit_code, 5)
+            self.assertEqual(res_m2.mutants, ())
+            self.assertEqual(res_m2.usage, {})
+            self.assertEqual(len(calls_m2), 4)
+            for stream in ("runs.jsonl", "inferences.jsonl", "controls.jsonl"):
+                self.assertFalse((tdir / stream).exists())
 
 
 class CalibrationMathAndHarnessTests(unittest.TestCase):
@@ -1099,6 +1507,9 @@ class CalibrationMathAndHarnessTests(unittest.TestCase):
             ["--min-category-held-out-binom-lb", "-0.1"],
             ["--min-category-held-out-binom-lb", "1.5"],
             ["--min-category-held-out-binom-lb", "nan"],
+            ["--max-l1-shift", "-0.01"],
+            ["--max-l1-shift", "2.01"],
+            ["--max-l1-shift", "nan"],
         ):
             with self.subTest(cli_args=cli_args):
                 proc = subprocess.run(
@@ -1106,6 +1517,262 @@ class CalibrationMathAndHarnessTests(unittest.TestCase):
                     capture_output=True, text=True, check=False,
                 )
                 self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+
+    def test_percentile_and_sensitivity_stratification_math(self) -> None:
+        self.assertEqual(calibration.compute_percentile([], 0.50), 0.0)
+        self.assertAlmostEqual(calibration.compute_percentile([0.12], 0.95), 0.12, places=12)
+        vals = [0.00, 0.05, 0.10, 0.20, 0.40]
+        self.assertAlmostEqual(calibration.compute_percentile(vals, 0.0), 0.0, places=12)
+        self.assertAlmostEqual(calibration.compute_percentile(vals, 0.50), 0.10, places=12)
+        self.assertAlmostEqual(calibration.compute_percentile(vals, 0.95), 0.36, places=12)
+        self.assertAlmostEqual(calibration.compute_percentile(vals, 1.0), 0.40, places=12)
+        for bad_q in (-0.01, 1.01, float("nan"), True):
+            with self.assertRaises(ValueError):
+                calibration.compute_percentile(vals, bad_q)  # type: ignore[arg-type]
+        for bad_vals in ([float("nan")], [True], "0.1"):
+            with self.assertRaises(ValueError):
+                calibration.compute_percentile(bad_vals, 0.5)  # type: ignore[arg-type]
+
+        def _mk_eval(cid: str, split: str, tier: str, exp_choice: str, l1: float, flipped: bool) -> calibration.CaseEvaluation:
+            shuf = calibration.ShuffleCaseResult(
+                case_id=cid, category="mutant-triage",
+                original_order=("a", "b"), shuffled_order=("b", "a"),
+                original_choice=exp_choice, shuffled_choice="other" if flipped else exp_choice,
+                original_band="pass", shuffled_band="block" if flipped else "pass",
+                delta_prob_l1=l1, decision_flipped=flipped,
+            )
+            return calibration.CaseEvaluation(
+                case_id=cid, category="mutant-triage", tier=tier, split=split, kind="true_positive",
+                question_type="choice", expected_band="pass", predicted_band="pass",
+                expected_choice=exp_choice, predicted_choice=exp_choice,
+                serving_model="glide_ro27", serving_model_ok=True, confident=True, correct=True,
+                packet_hash="h", probability=0.9, probabilities={exp_choice: 0.9, "other": 0.1},
+                shuffle=shuf,
+            )
+
+        sample = [
+            _mk_eval("c1", "tuning", "public", "equivalent_mutant", 0.00, False),    # stable
+            _mk_eval("c2", "tuning", "public", "equivalent_mutant", 0.05, False),    # stable (== low_max)
+            _mk_eval("c3", "tuning", "public", "real_test_gap", 0.12, False),        # moderate
+            _mk_eval("c4", "held_out", "public", "real_test_gap", 0.20, False),      # high_shift (== high_min)
+            _mk_eval("c5", "held_out", "private_lockbox", "unreachable_code", 0.40, True),  # high_shift + flip
+        ]
+        strat = calibration.compute_sensitivity_stratification(sample, low_max=0.05, high_min=0.20)
+        self.assertEqual(strat.tested_count, 5)
+        self.assertEqual(strat.flip_count, 1)
+        self.assertEqual(strat.stable, 2)
+        self.assertEqual(strat.moderate, 1)
+        self.assertEqual(strat.high_shift, 2)
+        self.assertAlmostEqual(strat.p50_delta_prob_l1, 0.12, places=12)
+        self.assertAlmostEqual(strat.p95_delta_prob_l1, 0.36, places=12)
+        self.assertAlmostEqual(strat.max_delta_prob_l1, 0.40, places=12)
+        self.assertAlmostEqual(strat.mean_delta_prob_l1, 0.77 / 5.0, places=12)
+        self.assertEqual(strat.by_split["tuning"].tested_count, 3)
+        self.assertEqual(strat.by_split["tuning"].high_shift_count, 0)
+        self.assertEqual(strat.by_split["held_out"].tested_count, 2)
+        self.assertEqual(strat.by_split["held_out"].high_shift_count, 2)
+        self.assertEqual(strat.by_split["held_out"].flip_count, 1)
+        self.assertEqual(strat.by_expected_choice["equivalent_mutant"].stable_count, 2)
+        self.assertEqual(strat.by_expected_choice["real_test_gap"].moderate_count, 1)
+        self.assertEqual(strat.by_expected_choice["real_test_gap"].high_shift_count, 1)
+        self.assertEqual(strat.by_expected_choice["unreachable_code"].flip_count, 1)
+        # Stratification dict is aggregate-only and never leaks case_ids.
+        strat_json = json.dumps(strat.to_dict())
+        for cid in ("c1", "c2", "c3", "c4", "c5"):
+            self.assertNotIn(cid, strat_json)
+
+    def test_max_l1_shift_gate_api_and_cli(self) -> None:
+        base_rep = calibration.evaluate_calibration(mode="offline", controls_dir=REPO_ROOT / "evals" / "controls")
+        self.assertTrue(base_rep.passed, base_rep.failures)
+        self.assertGreater(base_rep.overall.max_delta_prob_l1, 0.0)
+        self.assertAlmostEqual(
+            base_rep.overall.p50_delta_prob_l1,
+            base_rep.per_category["mutant-triage"].p50_delta_prob_l1,
+            places=12,
+        )
+
+        # Passes when max_l1_shift >= observed max_delta_prob_l1.
+        rep_ok = calibration.evaluate_calibration(
+            mode="offline",
+            controls_dir=REPO_ROOT / "evals" / "controls",
+            max_l1_shift=base_rep.overall.max_delta_prob_l1,
+        )
+        self.assertTrue(rep_ok.passed, rep_ok.failures)
+
+        # Fails with l1_shift_threshold_exceeded when max_l1_shift < observed max_delta_prob_l1.
+        tight_limit = max(0.0, base_rep.overall.max_delta_prob_l1 - 0.005)
+        rep_fail = calibration.evaluate_calibration(
+            mode="offline",
+            controls_dir=REPO_ROOT / "evals" / "controls",
+            max_l1_shift=tight_limit,
+        )
+        self.assertFalse(rep_fail.passed)
+        self.assertTrue(any(f.startswith("l1_shift_threshold_exceeded:") for f in rep_fail.failures), rep_fail.failures)
+
+        for bad_l1 in (-0.01, 2.01, float("nan"), float("inf"), True, False):
+            with self.assertRaises(ValueError):
+                calibration.evaluate_calibration(mode="offline", max_l1_shift=bad_l1)
+
+        # CLI --max-l1-shift passes on generous limit and fails (exit 1) on tight limit.
+        cli_ok = subprocess.run(
+            [
+                sys.executable, "-B", str(DM_DIR / "calibration.py"),
+                "--offline", "--controls-dir", str(REPO_ROOT / "evals" / "controls"),
+                "--max-l1-shift", "0.50", "--report",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(cli_ok.returncode, 0, cli_ok.stdout + cli_ok.stderr)
+        ok_data = json.loads(cli_ok.stdout)
+        self.assertIn("sensitivity_stratification", ok_data)
+        self.assertIn("tuning_sensitivity_radar", ok_data)
+
+        cli_fail = subprocess.run(
+            [
+                sys.executable, "-B", str(DM_DIR / "calibration.py"),
+                "--offline", "--controls-dir", str(REPO_ROOT / "evals" / "controls"),
+                "--max-l1-shift", f"{tight_limit:.6f}", "--report",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(cli_fail.returncode, 1, cli_fail.stdout + cli_fail.stderr)
+        fail_data = json.loads(cli_fail.stdout)
+        self.assertFalse(fail_data["passed"])
+        self.assertTrue(any(f.startswith("l1_shift_threshold_exceeded:") for f in fail_data["failures"]))
+
+    def test_tuning_sensitivity_radar_ranking_and_strict_3tier_firewall(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "controls"
+            cdir.mkdir()
+            raw = json.loads((REPO_ROOT / "evals" / "controls" / "mutant-triage.json").read_text(encoding="utf-8"))
+            # Tuning case 0: moderate L1 shift (0.16), no flip.
+            raw["cases"][0]["replay"]["shuffled_answers"] = _choice_answer(
+                "equivalent_mutant",
+                {"real_test_gap": 0.08, "equivalent_mutant": 0.86, "unreachable_code": 0.04, "uncertain": 0.02},
+            )
+            # Tuning case 1: decision flip + large L1 shift (must rank #1).
+            raw["cases"][1]["replay"]["shuffled_answers"] = _choice_answer(
+                "equivalent_mutant",
+                {"real_test_gap": 0.05, "equivalent_mutant": 0.91, "unreachable_code": 0.02, "uncertain": 0.02},
+            )
+            # Held-out public case: huge flip — MUST NEVER appear in tuning_sensitivity_radar.
+            ho_case = next(c for c in raw["cases"] if c["split"] == "held_out")
+            ho_case["replay"]["shuffled_answers"] = _choice_answer(
+                "real_test_gap",
+                {"real_test_gap": 0.96, "equivalent_mutant": 0.02, "unreachable_code": 0.01, "uncertain": 0.01},
+            )
+            (cdir / "mutant-triage.json").write_text(json.dumps(raw), encoding="utf-8")
+
+            # Tier-2 private_lockbox with BOTH held_out AND tuning-labeled cases that flip — MUST NEVER appear in radar.
+            priv = base / "private-eval"
+            priv.mkdir(mode=0o700)
+            os.chmod(priv, 0o700)
+            p_tuning = json.loads(json.dumps(raw["cases"][1]))
+            p_tuning["case_id"] = "priv-tuning-flip-01"
+            p_tuning["split"] = "tuning"
+            p_ho = json.loads(json.dumps(ho_case))
+            p_ho["case_id"] = "priv-ho-flip-01"
+            p_ho["split"] = "held_out"
+            pfile = priv / "lockbox.json"
+            pfile.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "category": "mutant-triage",
+                        "spec_ref": "actions/decision-model/specs/mutant-triage.json",
+                        "calibrated_model": "glide_ro27",
+                        "cases": [p_tuning, p_ho],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(pfile, 0o600)
+
+            rep = calibration.evaluate_calibration(
+                mode="offline", controls_dir=cdir, private_dir=priv, validate_splits=False, radar_top_k=3
+            )
+            data = rep.to_dict()
+            radar = data["tuning_sensitivity_radar"]
+            self.assertEqual(len(radar), 3)
+            self.assertTrue(all(e["split"] == "tuning" and e["tier"] == "public" for e in radar))
+            radar_ids = [e["case_id"] for e in radar]
+            self.assertNotIn(ho_case["case_id"], radar_ids)
+            self.assertNotIn("priv-tuning-flip-01", radar_ids)
+            self.assertNotIn("priv-ho-flip-01", radar_ids)
+            # Flipped tuning case ranks #1, higher-L1 unflipped tuning case ranks #2.
+            self.assertEqual(radar[0]["case_id"], raw["cases"][1]["case_id"])
+            self.assertTrue(radar[0]["decision_flipped"])
+            self.assertEqual(radar[1]["case_id"], raw["cases"][0]["case_id"])
+            self.assertFalse(radar[1]["decision_flipped"])
+            self.assertGreaterEqual(radar[1]["delta_prob_l1"], radar[2]["delta_prob_l1"])
+            # Aggregate metrics still count private + held_out high-shift cases.
+            self.assertGreaterEqual(rep.overall.high_shift_count, 4)
+
+            # Fail-closed exit-3 firewall guard refuses any non-tuning or private entry injected into report.
+            bad_entry = dataclasses.replace(rep.tuning_sensitivity_radar[0], split="held_out")
+            tampered = dataclasses.replace(rep, tuning_sensitivity_radar=(bad_entry,))
+            with self.assertRaises(calibration.PrivateLockboxError) as ctx_ho:
+                tampered.to_dict()
+            self.assertEqual(ctx_ho.exception.exit_code, 3)
+
+            bad_priv = dataclasses.replace(rep.tuning_sensitivity_radar[0], tier="private_lockbox")
+            tampered_priv = dataclasses.replace(rep, tuning_sensitivity_radar=(bad_priv,))
+            with self.assertRaises(calibration.PrivateLockboxError) as ctx_pr:
+                tampered_priv.to_dict()
+            self.assertEqual(ctx_pr.exception.exit_code, 3)
+
+    def test_linked_calibration_telemetry_joins_metadata_and_zero_forbidden_keys(self) -> None:
+        required_meta = {
+            "case_id", "category", "split", "tier", "kind",
+            "expected_band", "expected_choice", "predicted_band", "predicted_choice", "shuffle_mode",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            t1, t4 = Path(tmp) / "tel-w1", Path(tmp) / "tel-w4"
+            rep = calibration.evaluate_calibration(
+                mode="offline",
+                controls_dir=REPO_ROOT / "evals" / "controls",
+                telemetry=telemetry.TelemetryWriter(t1),
+                workers=1,
+            )
+            rep4 = calibration.evaluate_calibration(
+                mode="offline",
+                controls_dir=REPO_ROOT / "evals" / "controls",
+                telemetry=telemetry.TelemetryWriter(t4),
+                workers=4,
+            )
+            self.assertTrue(rep.passed and rep4.passed)
+
+            inf_rows = [json.loads(ln) for ln in (t1 / "inferences.jsonl").read_text(encoding="utf-8").splitlines()]
+            ctrl_rows = [json.loads(ln) for ln in (t1 / "controls.jsonl").read_text(encoding="utf-8").splitlines()]
+            # 40 canonical + 10 shuffled inferences; 10 shuffle + 4 inv controls.
+            self.assertEqual(len(inf_rows), 50)
+            self.assertEqual(len(ctrl_rows), 14)
+
+            inf_by_id = {r["prediction_id"]: r for r in inf_rows}
+            self.assertEqual(len(inf_by_id), 50)
+            for row in inf_rows + ctrl_rows:
+                self.assertTrue(required_meta.issubset(row.keys()), f"missing metadata in {row}")
+                self.assertEqual(row["shuffle_mode"], "reversed")
+                self.assertTrue(telemetry.FORBIDDEN_KEYS.isdisjoint({k.lower() for k in row.keys()}))
+
+            for ctrl in ctrl_rows:
+                self.assertIn(ctrl["baseline_prediction_id"], inf_by_id)
+                self.assertIn(ctrl["prediction_id"], inf_by_id)
+                base_inf = inf_by_id[ctrl["baseline_prediction_id"]]
+                pert_inf = inf_by_id[ctrl["prediction_id"]]
+                self.assertEqual(ctrl["category"], pert_inf["category"])
+                if ctrl["control_kind"] == "option_order_shuffle":
+                    self.assertEqual(base_inf["case_id"], ctrl["case_id"])
+                    self.assertEqual(pert_inf["case_id"], ctrl["case_id"])
+                    self.assertEqual(base_inf["variant"], "canonical")
+                    self.assertEqual(pert_inf["variant"], "shuffled")
+
+            # workers=4 produces identical inferences.jsonl modulo recorded_at.
+            inf4 = [json.loads(ln) for ln in (t4 / "inferences.jsonl").read_text(encoding="utf-8").splitlines()]
+            for r in inf_rows + inf4:
+                r.pop("recorded_at", None)
+            self.assertEqual(inf4, inf_rows)
 
 
 if __name__ == "__main__":

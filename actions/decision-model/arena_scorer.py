@@ -840,7 +840,11 @@ class LiveGlideScorer:
                     diag["error_code"] = item.error_code
                 diags.append(diag)
 
-        split_label = "held_out" if any(c.split != "tuning" or c.tier != "public" for c in cases) else "tuning"
+        split_label = (
+            "sparring"
+            if all(c.split == "sparring" and c.tier == "synthetic" for c in cases)
+            else ("held_out" if any(c.split != "tuning" or c.tier != "public" for c in cases) else "tuning")
+        )
         return SpecEvalResult(
             spec_obj.spec_id,
             spec_obj.question_spec_hash,

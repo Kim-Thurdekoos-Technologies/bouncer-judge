@@ -263,9 +263,14 @@ rm "$d/head/bad.sh" && printf '#!/usr/bin/env bats\n@test "unclosed" {\n' > "$d/
 run_shell_case "broken .bats syntax fails closed" 1 "shfmt -ln bats failed" \
   --base-shell-tests-dir "$d/base" --head-shell-tests-dir "$d/head" --exceptions "$d/exceptions.json"
 
-# 17. actions/pr-guards/run.sh bats-junit mode end-to-end on a git repo.
+# 17. actions/pr-guards/run.sh bats-junit mode end-to-end on a git repo (never invokes Cargo/rustup).
 d="$tmp/run-sh-e2e"
-mkdir -p "$d/repo/scripts/tests" "$d/junit"
+trap_bin="$d/trap-bin"
+mkdir -p "$d/repo/scripts/tests" "$d/junit" "$trap_bin"
+for tool in cargo rustup; do
+  printf '#!/usr/bin/env bash\necho "TRAP_EXECUTED: %s" >&2\nexit 99\n' "$tool" > "$trap_bin/$tool"
+  chmod +x "$trap_bin/$tool"
+done
 git init -q -b main "$d/repo"
 git -C "$d/repo" config user.name Test && git -C "$d/repo" config user.email t@e && git -C "$d/repo" config commit.gpgsign false
 printf '#!/usr/bin/env bash\ncheck 0 "e2e case" true\n' > "$d/repo/scripts/tests/demo.sh"
@@ -274,14 +279,47 @@ base_rev=$(git -C "$d/repo" rev-parse HEAD)
 git -C "$d/repo" rm -q scripts/tests/demo.sh && mkdir -p "$d/repo/scripts/tests"
 printf '#!/usr/bin/env bats\n@test "e2e case" { true; }\n' > "$d/repo/scripts/tests/demo.bats"
 git -C "$d/repo" add . && git -C "$d/repo" commit -q -m migrate
+head_rev=$(git -C "$d/repo" rev-parse HEAD)
 run_bats_junit "$d/junit/demo" "$d/repo/scripts/tests/demo.bats"
-(
-  cd "$d/repo"
-  JUDGE_EVENT_NAME=pull_request JUDGE_REPOSITORY=o/r JUDGE_BASE_SHA="$base_rev" \
-    JUDGE_PR_NUMBER=42 JUDGE_PR_HEAD_SHA="$(git rev-parse HEAD)" \
-    JUDGE_MODE=bats-junit JUDGE_BATS_JUNIT_DIR="$d/junit" \
-    bash "$repo_root/actions/pr-guards/run.sh" | grep -qF "judge: PASS"
-)
-echo "  ok  pr-guards/run.sh mode=bats-junit passes end-to-end"
+
+run_guards_e2e() {
+  local name=$1 dir=$2 want_code=$3 want_text=$4 event=$5 base=$6 pr_num=$7 pr_head=$8 junit_dir=$9
+  local out code
+  set +e
+  out=$(cd "$dir" && PATH="$trap_bin:$PATH" \
+    JUDGE_EVENT_NAME="$event" JUDGE_REPOSITORY=o/r JUDGE_BASE_SHA="$base" \
+    JUDGE_PR_NUMBER="$pr_num" JUDGE_PR_HEAD_SHA="$pr_head" \
+    JUDGE_PR_GUARDS_MODE=bats-junit JUDGE_BATS_JUNIT_DIR="$junit_dir" \
+    bash "$repo_root/actions/pr-guards/run.sh" 2>&1)
+  code=$?
+  set -e
+  if [ "$code" != "$want_code" ] || ! grep -qF -- "$want_text" <<< "$out"; then
+    echo "FAIL [$name]: code=$code (want $want_code), want '$want_text'" >&2
+    printf '%s\n' "$out" >&2
+    exit 1
+  fi
+  if grep -qF "TRAP_EXECUTED" <<< "$out"; then
+    echo "FAIL [$name]: bats-junit mode executed forbidden toolchain command" >&2
+    printf '%s\n' "$out" >&2
+    exit 1
+  fi
+  echo "  ok  $name"
+}
+
+run_guards_e2e "pr-guards/run.sh mode=bats-junit passes end-to-end without cargo" \
+  "$d/repo" 0 "judge: PASS" pull_request "$base_rev" 42 "$head_rev" "$d/junit"
+
+# 18. bats-junit mode on initial push, empty bats-junit-dir, and symlinked scripts/tests.
+run_guards_e2e "bats-junit mode on initial push still checks JUnit" \
+  "$d/repo" 0 "bats_junit_passed=1" push "0000000000000000000000000000000000000000" "" "" "$d/junit"
+run_guards_e2e "bats-junit mode fails closed on empty bats-junit-dir" \
+  "$d/repo" 1 "bats-junit mode requires bats-junit-dir" pull_request "$base_rev" 42 "$head_rev" ""
+
+cp -R "$d/repo" "$d/sym-repo"
+rm -rf "$d/sym-repo/scripts/tests"
+mkdir -p "$d/sym-target"
+ln -s "$d/sym-target" "$d/sym-repo/scripts/tests"
+run_guards_e2e "bats-junit mode fails closed on symlinked scripts/tests" \
+  "$d/sym-repo" 1 "must not be a symlink" pull_request "$base_rev" 42 "$head_rev" "$d/junit"
 
 echo "test-ledger tests: PASS"

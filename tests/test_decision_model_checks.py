@@ -165,8 +165,16 @@ class PolicyAndSpecTests(unittest.TestCase):
         self.assertEqual(pol.schema_version, 1)
         self.assertEqual(pol.calibrated_model, "glide_ro27")
         self.assertEqual(pol.defaults, checks.ConfidenceBands(block_max=0.15, pass_min=0.85))
+        self.assertIsNone(pol.defaults.max_l1_shift)
+        self.assertEqual(pol.defaults.to_dict(), {"block_max": 0.15, "pass_min": 0.85})
         for slot in checks.CATEGORY_SLOTS:
-            self.assertEqual(pol.for_category(slot), checks.ConfidenceBands(block_max=0.15, pass_min=0.85))
+            slot_bands = pol.for_category(slot)
+            self.assertEqual(slot_bands, checks.ConfidenceBands(block_max=0.15, pass_min=0.85))
+            self.assertIsNone(slot_bands.max_l1_shift)
+            self.assertEqual(slot_bands.to_dict(), {"block_max": 0.15, "pass_min": 0.85})
+        mt_bands = pol.for_category("mutant-triage")
+        self.assertEqual(mt_bands, checks.ConfidenceBands(block_max=0.15, pass_min=0.85, max_l1_shift=0.20))
+        self.assertEqual(mt_bands.to_dict(), {"block_max": 0.15, "pass_min": 0.85, "max_l1_shift": 0.2})
 
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
@@ -195,6 +203,62 @@ class PolicyAndSpecTests(unittest.TestCase):
                 p.write_text(json.dumps(bad), encoding="utf-8")
                 with self.assertRaises(checks.ThresholdPolicyError):
                     checks.load_thresholds(p)
+
+    def test_parse_bands_max_l1_shift_validation_and_backwards_compat(self) -> None:
+        # Valid optional max_l1_shift bounds: 0.0 <= val < 2.0
+        for raw_val, want in ((0.0, 0.0), (0, 0.0), (-0.0, 0.0), (0.20, 0.20), (1.999, 1.999)):
+            with self.subTest(valid_max_l1_shift=raw_val):
+                b = checks._parse_bands({"block_max": 0.15, "pass_min": 0.85, "max_l1_shift": raw_val}, "cat")
+                self.assertEqual(b.max_l1_shift, want)
+                self.assertEqual(b.to_dict(), {"block_max": 0.15, "pass_min": 0.85, "max_l1_shift": want})
+
+        # Invalid max_l1_shift values and unknown/missing keys fail closed with exit_code=3
+        invalid_band_dicts: list[Any] = [
+            {"block_max": 0.15, "pass_min": 0.85, "max_l1_shift": None},
+            {"block_max": 0.15, "pass_min": 0.85, "max_l1_shift": True},
+            {"block_max": 0.15, "pass_min": 0.85, "max_l1_shift": False},
+            {"block_max": 0.15, "pass_min": 0.85, "max_l1_shift": "0.20"},
+            {"block_max": 0.15, "pass_min": 0.85, "max_l1_shift": -0.0001},
+            {"block_max": 0.15, "pass_min": 0.85, "max_l1_shift": -1},
+            {"block_max": 0.15, "pass_min": 0.85, "max_l1_shift": 2.0},
+            {"block_max": 0.15, "pass_min": 0.85, "max_l1_shift": 2},
+            {"block_max": 0.15, "pass_min": 0.85, "max_l1_shift": 2.5},
+            {"block_max": 0.15, "pass_min": 0.85, "max_l1_shift": math.nan},
+            {"block_max": 0.15, "pass_min": 0.85, "max_l1_shift": math.inf},
+            {"block_max": 0.15, "pass_min": 0.85, "max_l1_shift": -math.inf},
+            {"block_max": 0.15, "pass_min": 0.85, "max_l1_shift": 10**400},
+            {"block_max": 0.15, "pass_min": 0.85, "max_l1_shift": -(10**400)},
+            {"block_max": 0.15, "pass_min": 0.85, "max_l1_shift": 0.20, "unknown_key": 1},
+            {"block_max": 0.15, "max_l1_shift": 0.20},
+            {"pass_min": 0.85, "max_l1_shift": 0.20},
+        ]
+        for idx, raw_band in enumerate(invalid_band_dicts):
+            with self.subTest(invalid_band=idx, raw=raw_band):
+                with self.assertRaises(checks.ThresholdPolicyError) as ctx:
+                    checks._parse_bands(raw_band, f"test_{idx}")
+                self.assertEqual(ctx.exception.exit_code, 3)
+
+        # File-level load_thresholds rejects invalid/overflow/>=2.0 max_l1_shift with exit_code=3
+        with tempfile.TemporaryDirectory() as tmp:
+            base_doc = json.loads(checks.DEFAULT_THRESHOLDS_PATH.read_text(encoding="utf-8"))
+            for label, bad_val in (("neg", -0.01), ("eq_two", 2.0), ("gt_two", 2.5), ("bool", True), ("null", None), ("overflow", 10**400)):
+                doc = json.loads(json.dumps(base_doc))
+                doc["categories"]["mutant-triage"]["max_l1_shift"] = bad_val
+                p = Path(tmp) / f"bad-l1-{label}.json"
+                p.write_text(json.dumps(doc), encoding="utf-8")
+                with self.assertRaises(checks.ThresholdPolicyError) as ctx:
+                    checks.load_thresholds(p)
+                self.assertEqual(ctx.exception.exit_code, 3)
+
+        # QuestionVerdict & CategoryVerdict to_dict() omit max_l1_shift when None
+        noul_bands = checks.ConfidenceBands(block_max=0.15, pass_min=0.85)
+        qv = checks.QuestionVerdict("q1", "sq1", "scope-discipline", 0.95, "pass", "success", noul_bands)
+        cv = checks.CategoryVerdict(
+            "scope-discipline", "decision-model / scope-discipline", "s1", "h1", "pass", "success",
+            "t1", "p1", "glide_ro27", noul_bands, (qv,),
+        )
+        self.assertNotIn("max_l1_shift", qv.to_dict()["thresholds"])
+        self.assertNotIn("max_l1_shift", cv.to_dict()["thresholds"])
 
     def test_all_shipped_specs_pass_principles_lint_cli_and_policy_word_budget(self) -> None:
         proc = subprocess.run(

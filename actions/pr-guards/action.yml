@@ -20,7 +20,7 @@ inputs:
     required: false
     default: ""
   mode:
-    description: Guard mode ('all' for full PR guards, or 'bats-junit' for post-CI Bats JUnit verification)
+    description: "Guard subset to run: 'all' (default), 'static' (zero-execution mixed-PR + epic-completeness), 'test-ledger' (base-vs-head Rust/doctest/shell/Bats test ledger), or 'bats-junit' (post-CI Bats JUnit verification)"
     required: false
     default: "all"
   bats-junit-dir:
@@ -37,6 +37,6 @@ runs:
         JUDGE_BASE_SHA: ${{ inputs.base-sha }}
         JUDGE_PR_NUMBER: ${{ inputs.pr-number }}
         JUDGE_PR_HEAD_SHA: ${{ inputs.pr-head-sha }}
-        JUDGE_MODE: ${{ inputs.mode }}
+        JUDGE_PR_GUARDS_MODE: ${{ inputs.mode }}
         JUDGE_BATS_JUNIT_DIR: ${{ inputs.bats-junit-dir }}
       run: '"$GITHUB_ACTION_PATH/run.sh"'
