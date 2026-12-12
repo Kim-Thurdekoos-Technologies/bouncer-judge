@@ -352,7 +352,39 @@ def _parse_claim_comment(text: str, rel_path: str, line: int) -> list[str] | Non
     return ids
 
 
-def _read_attr_path(tokens: Sequence[_Tok], idx: int, rel_path: str) -> tuple[str, int]:
+def _strip_raw_ident(text: str) -> str:
+    return text[2:] if text.startswith("r#") else text
+
+
+def _parse_attr_head(body: Sequence[_Tok]) -> tuple[str, int]:
+    k = 0
+    if (
+        k + 1 < len(body)
+        and body[k].kind == "PUNCT"
+        and body[k].text == ":"
+        and body[k + 1].kind == "PUNCT"
+        and body[k + 1].text == ":"
+    ):
+        k += 2
+    parts: list[str] = []
+    while k < len(body) and body[k].kind == "IDENT":
+        parts.append(body[k].text)
+        k += 1
+        if (
+            k + 1 < len(body)
+            and body[k].kind == "PUNCT"
+            and body[k].text == ":"
+            and body[k + 1].kind == "PUNCT"
+            and body[k + 1].text == ":"
+        ):
+            parts.append("::")
+            k += 2
+        else:
+            break
+    return "".join(parts), k
+
+
+def _read_attr(tokens: Sequence[_Tok], idx: int, rel_path: str) -> tuple[str, tuple[_Tok, ...], int]:
     start_line, idx, depth, body = tokens[idx].line, idx + 1, 1, []
     while idx < len(tokens) and depth > 0:
         tok = tokens[idx]
@@ -368,16 +400,116 @@ def _read_attr_path(tokens: Sequence[_Tok], idx: int, rel_path: str) -> tuple[st
         idx += 1
     if depth != 0:
         raise MapperError(f"{rel_path}:{start_line}: unclosed attribute")
-    parts, k = [], 0
-    while k < len(body) and body[k].kind == "IDENT":
-        parts.append(body[k].text)
-        k += 1
-        if k + 1 < len(body) and body[k].text == ":" and body[k + 1].text == ":":
-            parts.append("::")
-            k += 2
-        else:
-            break
-    return "".join(parts), idx
+    attr_path, _ = _parse_attr_head(body)
+    return attr_path, tuple(body), idx
+
+
+def _normalize_attr_path(attr_path: str) -> str:
+    if not attr_path:
+        return ""
+    return "::".join(_strip_raw_ident(seg) for seg in attr_path.split("::"))
+
+
+def _split_top_level_commas(tokens: Sequence[_Tok]) -> list[list[_Tok]]:
+    groups: list[list[_Tok]] = []
+    cur: list[_Tok] = []
+    depth = 0
+    for tok in tokens:
+        if tok.kind == "PUNCT":
+            if tok.text in ("(", "[", "{"):
+                depth += 1
+            elif tok.text in (")", "]", "}"):
+                depth = max(0, depth - 1)
+            elif tok.text == "," and depth == 0:
+                groups.append(cur)
+                cur = []
+                continue
+        cur.append(tok)
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def _attr_contains_path(body: Sequence[_Tok]) -> bool:
+    attr_path, k = _parse_attr_head(body)
+    norm = _normalize_attr_path(attr_path)
+    if norm == "path":
+        return True
+    if norm == "cfg_attr" or norm.endswith("::cfg_attr"):
+        if k < len(body) and body[k].kind == "PUNCT" and body[k].text in ("(", "[", "{"):
+            open_ch = body[k].text
+            close_ch = {"(": ")", "[": "]", "{": "}"}[open_ch]
+            depth, j = 1, k + 1
+            while j < len(body) and depth > 0:
+                if body[j].kind == "PUNCT":
+                    if body[j].text == open_ch:
+                        depth += 1
+                    elif body[j].text == close_ch:
+                        depth -= 1
+                        if depth == 0:
+                            break
+                j += 1
+            for sub_attr in _split_top_level_commas(body[k + 1 : j])[1:]:
+                if sub_attr and _attr_contains_path(sub_attr):
+                    return True
+    return False
+
+
+def _is_exact_cfg_test(body: Sequence[_Tok]) -> bool:
+    return (
+        len(body) == 4
+        and body[0].kind == "IDENT"
+        and body[0].text == "cfg"
+        and body[1].kind == "PUNCT"
+        and body[1].text == "("
+        and body[2].kind == "IDENT"
+        and body[2].text == "test"
+        and body[3].kind == "PUNCT"
+        and body[3].text == ")"
+    )
+
+
+def _is_forbidden_cfg_attr(attr_path: str, body: Sequence[_Tok]) -> bool:
+    norm = _normalize_attr_path(attr_path)
+    if norm in ("cfg", "cfg_attr") or norm.endswith("::cfg") or norm.endswith("::cfg_attr"):
+        return not _is_exact_cfg_test(body)
+    return False
+
+
+def _format_attr(is_inner: bool, body: Sequence[_Tok]) -> str:
+    prefix = "#![" if is_inner else "#["
+    return f"{prefix}{''.join(t.text for t in body)}]"
+
+
+def _find_forbidden_package_constructs(tokens: Sequence[_Tok], rel_path: str) -> list[tuple[int, str]]:
+    """Find #[path]/#![path] (including inside cfg_attr) and include!(...) in tokenized Rust code."""
+    violations: list[tuple[int, str]] = []
+    n = len(tokens)
+    for i, tok in enumerate(tokens):
+        if tok.kind in ("ATTR_START", "INNER_ATTR_START"):
+            _, body, _ = _read_attr(tokens, i, rel_path)
+            if _attr_contains_path(body):
+                prefix = "#![" if tok.kind == "INNER_ATTR_START" else "#["
+                violations.append((tok.line, f"forbidden {prefix}path] attribute"))
+        elif tok.kind == "IDENT" and _strip_raw_ident(tok.text) == "include":
+            j = i + 1
+            while j < n and tokens[j].kind in ("LINE_COMMENT", "BLANK"):
+                j += 1
+            if j < n and tokens[j].kind == "PUNCT" and tokens[j].text == "!":
+                k = j + 1
+                while k < n and tokens[k].kind in ("LINE_COMMENT", "BLANK"):
+                    k += 1
+                if k < n and tokens[k].kind == "PUNCT" and tokens[k].text in ("(", "[", "{"):
+                    violations.append((tok.line, "forbidden include!(...) macro invocation"))
+    return violations
+
+
+def _skip_trivia_no_claims(tokens: Sequence[_Tok], idx: int, rel_path: str) -> int:
+    while idx < len(tokens) and tokens[idx].kind in ("LINE_COMMENT", "BLANK"):
+        if tokens[idx].kind == "LINE_COMMENT" and _parse_claim_comment(tokens[idx].text, rel_path, tokens[idx].line) is not None:
+            raise MapperError(f"{rel_path}:{tokens[idx].line}: requirement claim is not allowed inside an item header")
+        idx += 1
+    return idx
 
 
 def _skip_delimited(tokens: Sequence[_Tok], idx: int, open_ch: str, close_ch: str, rel_path: str) -> int:
@@ -419,26 +551,60 @@ def _skip_item(tokens: Sequence[_Tok], idx: int, rel_path: str, *, semi_only: bo
     return idx
 
 
+@dataclass(frozen=True)
+class _ParsedRustFile:
+    claims: list[TestClaim]
+    fn_sites: list[tuple[tuple[str, ...], str, int, str]]
+    forbidden_constructs: list[tuple[int, str]]
+    gated_mod_prefixes: list[tuple[tuple[str, ...], int, str]]
+
+
 def _parse_rust_claims_in_source(
     source: str, *, rel_path: str, package_name: str, target_kind: str, binary_names: tuple[str, ...], file_mod_parts: tuple[str, ...]
-) -> tuple[list[TestClaim], list[tuple[tuple[str, ...], str, int, str]]]:
+) -> _ParsedRustFile:
     tokens = _tokenize_rust(source, rel_path)
     claims: list[TestClaim] = []
     fn_sites: list[tuple[tuple[str, ...], str, int, str]] = []
+    forbidden_constructs = _find_forbidden_package_constructs(tokens, rel_path)
+    gated_mod_prefixes: list[tuple[tuple[str, ...], int, str]] = []
 
-    def parse_scope(idx: int, mod_stack: tuple[str, ...], expect_brace_end: bool) -> int:
+    def parse_scope(
+        idx: int,
+        mod_stack: tuple[str, ...],
+        expect_brace_end: bool,
+        inherited_forbidden_cfgs: tuple[tuple[int, str], ...] = (),
+    ) -> int:
         pending_claims: list[tuple[int, str]] = []
-        pending_attrs: list[str] = []
+        pending_attrs: list[tuple[int, str, tuple[_Tok, ...]]] = []
+        scope_inner_forbidden_cfgs: list[tuple[int, str]] = []
+        scope_out_of_line_mods: list[tuple[tuple[str, ...], list[tuple[int, str]]]] = []
+        scope_claims_start = len(claims)
 
         def reject_pending(reason: str) -> None:
             if pending_claims:
                 raise MapperError(f"{rel_path}:{pending_claims[0][0]}: requirement claim {pending_claims[0][1]!r} {reason}")
 
+        def finalize_scope() -> None:
+            if scope_inner_forbidden_cfgs:
+                if len(claims) > scope_claims_start:
+                    first_claim = claims[scope_claims_start]
+                    cfg_line, cfg_desc = scope_inner_forbidden_cfgs[0]
+                    raise MapperError(
+                        f"{rel_path}:{first_claim.line}: claiming test {first_claim.fn_name!r} must not be gated by "
+                        f"inner conditional attribute {cfg_desc} (line {cfg_line}); only exact #[cfg(test)] / #![cfg(test)] is allowed"
+                    )
+                cfg_line, cfg_desc = scope_inner_forbidden_cfgs[0]
+                gated_mod_prefixes.append(((*file_mod_parts, *(_strip_raw_ident(m) for m in mod_stack)), cfg_line, cfg_desc))
+            for decl_mod_parts, decl_cfgs in scope_out_of_line_mods:
+                combined_cfgs = decl_cfgs + scope_inner_forbidden_cfgs
+                if combined_cfgs:
+                    cfg_line, cfg_desc = combined_cfgs[0]
+                    gated_mod_prefixes.append((decl_mod_parts, cfg_line, cfg_desc))
+
         while idx < len(tokens):
             tok = tokens[idx]
             if tok.kind == "BLANK":
                 reject_pending("is detached from any #[test] function by a blank line")
-                pending_attrs.clear()
                 idx += 1
             elif tok.kind == "LINE_COMMENT":
                 parsed_ids = _parse_claim_comment(tok.text, rel_path, tok.line)
@@ -446,36 +612,55 @@ def _parse_rust_claims_in_source(
                     pending_claims.extend((tok.line, rid) for rid in parsed_ids)
                 idx += 1
             elif tok.kind == "ATTR_START":
-                attr_path, idx = _read_attr_path(tokens, idx, rel_path)
-                pending_attrs.append(attr_path)
+                attr_line = tok.line
+                attr_path, attr_body, idx = _read_attr(tokens, idx, rel_path)
+                pending_attrs.append((attr_line, attr_path, attr_body))
             elif tok.kind == "INNER_ATTR_START":
                 reject_pending("must not precede an inner attribute #![...]")
                 pending_attrs.clear()
-                _, idx = _read_attr_path(tokens, idx, rel_path)
+                attr_line = tok.line
+                attr_path, attr_body, idx = _read_attr(tokens, idx, rel_path)
+                if _is_forbidden_cfg_attr(attr_path, attr_body):
+                    scope_inner_forbidden_cfgs.append((attr_line, _format_attr(True, attr_body)))
             elif tok.kind == "PUNCT" and tok.text == "}":
                 reject_pending("is unattached at end of module block")
                 if not expect_brace_end:
                     raise MapperError(f"{rel_path}:{tok.line}: unexpected '}}' at top level")
+                finalize_scope()
                 return idx + 1
             else:
                 scan = idx
                 if scan < len(tokens) and tokens[scan].kind == "IDENT" and tokens[scan].text == "pub":
-                    scan += 1
+                    scan = _skip_trivia_no_claims(tokens, scan + 1, rel_path)
                     if scan < len(tokens) and tokens[scan].kind == "PUNCT" and tokens[scan].text == "(":
-                        scan = _skip_delimited(tokens, scan, "(", ")", rel_path)
+                        scan = _skip_trivia_no_claims(tokens, _skip_delimited(tokens, scan, "(", ")", rel_path), rel_path)
                 if scan < len(tokens) and tokens[scan].kind == "IDENT" and tokens[scan].text == "default":
-                    scan += 1
+                    scan = _skip_trivia_no_claims(tokens, scan + 1, rel_path)
 
                 if scan < len(tokens) and tokens[scan].kind == "IDENT" and tokens[scan].text == "mod":
                     reject_pending("must be attached to a #[test] function, not a module")
+                    mod_forbidden_cfgs = [
+                        (aline, _format_attr(False, abody))
+                        for aline, apath, abody in pending_attrs
+                        if _is_forbidden_cfg_attr(apath, abody)
+                    ]
                     pending_attrs.clear()
-                    scan += 1
+                    scan = _skip_trivia_no_claims(tokens, scan + 1, rel_path)
                     if scan >= len(tokens) or tokens[scan].kind != "IDENT":
                         raise MapperError(f"{rel_path}:{tok.line}: expected module identifier after 'mod'")
-                    mod_name, scan = tokens[scan].text, scan + 1
+                    mod_name = tokens[scan].text
+                    scan = _skip_trivia_no_claims(tokens, scan + 1, rel_path)
                     if scan < len(tokens) and tokens[scan].kind == "PUNCT" and tokens[scan].text == "{":
-                        idx = parse_scope(scan + 1, mod_stack + (mod_name,), expect_brace_end=True)
+                        child_inherited = inherited_forbidden_cfgs + tuple(scope_inner_forbidden_cfgs) + tuple(mod_forbidden_cfgs)
+                        idx = parse_scope(
+                            scan + 1,
+                            mod_stack + (mod_name,),
+                            expect_brace_end=True,
+                            inherited_forbidden_cfgs=child_inherited,
+                        )
                     elif scan < len(tokens) and tokens[scan].kind == "PUNCT" and tokens[scan].text == ";":
+                        decl_mod_parts = (*file_mod_parts, *(_strip_raw_ident(m) for m in mod_stack), _strip_raw_ident(mod_name))
+                        scope_out_of_line_mods.append((decl_mod_parts, list(inherited_forbidden_cfgs) + mod_forbidden_cfgs))
                         idx = scan + 1
                     else:
                         raise MapperError(f"{rel_path}:{tok.line}: expected '{{' or ';' after 'mod {mod_name}'")
@@ -485,14 +670,17 @@ def _parse_rust_claims_in_source(
                 while fn_scan < len(tokens) and tokens[fn_scan].kind == "IDENT":
                     word = tokens[fn_scan].text
                     if word in ("const", "async", "unsafe"):
-                        fn_scan += 1
+                        fn_scan = _skip_trivia_no_claims(tokens, fn_scan + 1, rel_path)
                     elif word == "extern":
-                        fn_scan += 1 + int(fn_scan + 1 < len(tokens) and tokens[fn_scan + 1].kind == "STRING")
+                        fn_scan = _skip_trivia_no_claims(tokens, fn_scan + 1, rel_path)
+                        if fn_scan < len(tokens) and tokens[fn_scan].kind == "STRING":
+                            fn_scan = _skip_trivia_no_claims(tokens, fn_scan + 1, rel_path)
                     else:
                         break
 
                 if fn_scan < len(tokens) and tokens[fn_scan].kind == "IDENT" and tokens[fn_scan].text == "fn":
-                    fn_line, name_idx = tokens[fn_scan].line, fn_scan + 1
+                    fn_line = tokens[fn_scan].line
+                    name_idx = _skip_trivia_no_claims(tokens, fn_scan + 1, rel_path)
                     if name_idx >= len(tokens) or tokens[name_idx].kind != "IDENT":
                         raise MapperError(f"{rel_path}:{fn_line}: expected function identifier after 'fn'")
                     fn_name = tokens[name_idx].text
@@ -501,8 +689,21 @@ def _parse_rust_claims_in_source(
                     if cand_ids:
                         fn_sites.append((cand_ids, rel_path, fn_line, fn_name))
                     if pending_claims:
-                        if not any(p == "test" or p.endswith("::test") for p in pending_attrs):
+                        attr_paths = [apath for _, apath, _ in pending_attrs]
+                        if not any(p == "test" or p.endswith("::test") for p in attr_paths):
                             reject_pending(f"is attached to non-test function {fn_name!r} (missing #[test])")
+                        fn_forbidden_cfgs = [
+                            (aline, _format_attr(False, abody))
+                            for aline, apath, abody in pending_attrs
+                            if _is_forbidden_cfg_attr(apath, abody)
+                        ]
+                        active_cfgs = list(inherited_forbidden_cfgs) + scope_inner_forbidden_cfgs + fn_forbidden_cfgs
+                        if active_cfgs:
+                            cfg_line, cfg_desc = active_cfgs[0]
+                            raise MapperError(
+                                f"{rel_path}:{fn_line}: claiming test {fn_name!r} must not be gated by "
+                                f"conditional attribute {cfg_desc} (line {cfg_line}); only exact #[cfg(test)] / #![cfg(test)] is allowed"
+                            )
                         claims.append(
                             TestClaim(
                                 file_path=rel_path,
@@ -513,7 +714,7 @@ def _parse_rust_claims_in_source(
                                 target_kind=target_kind,
                                 candidate_nextest_ids=cand_ids,
                                 requirement_ids=tuple(sorted({rid for _, rid in pending_claims})),
-                                ignored_in_source=any(p == "ignore" or p.endswith("::ignore") for p in pending_attrs),
+                                ignored_in_source=any(p == "ignore" or p.endswith("::ignore") for p in attr_paths),
                             )
                         )
                     pending_claims.clear()
@@ -530,10 +731,16 @@ def _parse_rust_claims_in_source(
         reject_pending("is unattached at end of file")
         if expect_brace_end:
             raise MapperError(f"{rel_path}: unclosed 'mod' block before EOF")
+        finalize_scope()
         return idx
 
     parse_scope(0, (), expect_brace_end=False)
-    return claims, fn_sites
+    return _ParsedRustFile(
+        claims=claims,
+        fn_sites=fn_sites,
+        forbidden_constructs=forbidden_constructs,
+        gated_mod_prefixes=gated_mod_prefixes,
+    )
 
 
 # --- Cargo target resolution ---
@@ -693,11 +900,23 @@ def _walk_rust_files_no_symlinks(root: Path, scan_dirs: Sequence[str]) -> list[P
     return found
 
 
+def _target_keys(target_kind: str, binary_names: tuple[str, ...], pkg: _CargoPackage) -> frozenset[tuple[str, str]]:
+    if target_kind == "lib_or_bin":
+        return frozenset({("lib", pkg.lib_name), ("bin", pkg.main_bin_name)})
+    if target_kind in ("lib", "bin", "test"):
+        return frozenset((target_kind, b) for b in binary_names)
+    return frozenset()
+
+
 def extract_claims(candidate_root: str | Path, *, scan_dirs: Sequence[str] = DEFAULT_SCAN_DIRS) -> tuple[TestClaim, ...]:
     """Statically extract all Rust test requirement claims under `crates/**/*.rs` and `tests/**/*.rs`."""
     root = Path(candidate_root)
     pkg_cache: dict[Path, _CargoPackage | None] = {}
     all_claims: list[TestClaim] = []
+    claim_entries: list[tuple[TestClaim, Path, frozenset[tuple[str, str]], tuple[str, ...]]] = []
+    claiming_pkgs: dict[Path, str] = {}
+    pkg_forbidden_constructs: dict[Path, list[tuple[str, int, str]]] = {}
+    pkg_gated_mod_prefixes: dict[Path, list[tuple[frozenset[tuple[str, str]], tuple[str, ...], str, int, str]]] = {}
     fn_sites_by_id: dict[str, list[tuple[str, int, str]]] = {}
 
     for rs_path in _walk_rust_files_no_symlinks(root, scan_dirs):
@@ -710,25 +929,58 @@ def extract_claims(candidate_root: str | Path, *, scan_dirs: Sequence[str] = DEF
 
         pkg = _find_enclosing_package(rs_path, root, pkg_cache)
         if pkg is None:
-            orphan, _ = _parse_rust_claims_in_source(
+            parsed_orphan = _parse_rust_claims_in_source(
                 source, rel_path=rel_posix, package_name="", target_kind="orphan", binary_names=(), file_mod_parts=()
             )
-            if orphan:
-                raise MapperError(f"{rel_posix}:{orphan[0].line}: claiming test {orphan[0].fn_name!r} has no Cargo.toml [package]")
+            if parsed_orphan.claims:
+                first = parsed_orphan.claims[0]
+                raise MapperError(f"{rel_posix}:{first.line}: claiming test {first.fn_name!r} has no Cargo.toml [package]")
             continue
 
         target_kind, binary_names, file_mod_parts = _resolve_rust_target(rs_path, pkg)
-        file_claims, file_fns = _parse_rust_claims_in_source(
+        tkeys = _target_keys(target_kind, binary_names, pkg)
+        parsed = _parse_rust_claims_in_source(
             source, rel_path=rel_posix, package_name=pkg.name, target_kind=target_kind, binary_names=binary_names, file_mod_parts=file_mod_parts
         )
-        if file_claims and not binary_names:
+        if parsed.claims and not binary_names:
             raise MapperError(
-                f"{rel_posix}:{file_claims[0].line}: claiming test {file_claims[0].fn_name!r} is not in a compiled Cargo target ({target_kind})"
+                f"{rel_posix}:{parsed.claims[0].line}: claiming test {parsed.claims[0].fn_name!r} is not in a compiled Cargo target ({target_kind})"
             )
-        for cand_ids, fpath, fline, fname in file_fns:
+        if parsed.forbidden_constructs:
+            pkg_forbidden_constructs.setdefault(pkg.pkg_dir, []).extend(
+                (rel_posix, line, reason) for line, reason in parsed.forbidden_constructs
+            )
+        if parsed.gated_mod_prefixes and tkeys:
+            pkg_gated_mod_prefixes.setdefault(pkg.pkg_dir, []).extend(
+                (tkeys, prefix, rel_posix, line, desc) for prefix, line, desc in parsed.gated_mod_prefixes
+            )
+        for cand_ids, fpath, fline, fname in parsed.fn_sites:
             for nid in cand_ids:
                 fn_sites_by_id.setdefault(nid, []).append((fpath, fline, fname))
-        all_claims.extend(file_claims)
+        if parsed.claims:
+            claiming_pkgs[pkg.pkg_dir] = pkg.name
+            for claim in parsed.claims:
+                claim_entries.append((claim, pkg.pkg_dir, tkeys, file_mod_parts))
+            all_claims.extend(parsed.claims)
+
+    for pkg_dir in sorted(claiming_pkgs):
+        violations = pkg_forbidden_constructs.get(pkg_dir)
+        if violations:
+            v_rel, v_line, v_reason = sorted(violations)[0]
+            raise MapperError(
+                f"{v_rel}:{v_line}: {v_reason} is not allowed in package {claiming_pkgs[pkg_dir]!r} containing claiming tests"
+            )
+
+    for claim, pkg_dir, claim_tkeys, claim_file_mods in sorted(
+        claim_entries, key=lambda e: (e[0].file_path, e[0].line, e[0].fn_name)
+    ):
+        for decl_tkeys, decl_prefix, decl_rel, decl_line, attr_desc in pkg_gated_mod_prefixes.get(pkg_dir, ()):
+            if claim_tkeys.intersection(decl_tkeys) and claim_file_mods[: len(decl_prefix)] == decl_prefix:
+                raise MapperError(
+                    f"{claim.file_path}:{claim.line}: claiming test {claim.fn_name!r} is reached via "
+                    f"forbidden conditional attribute {attr_desc} at {decl_rel}:{decl_line}; "
+                    "only exact #[cfg(test)] / #![cfg(test)] is allowed"
+                )
 
     all_claims.sort(key=lambda c: (c.file_path, c.line, c.fn_name))
     for claim in all_claims:

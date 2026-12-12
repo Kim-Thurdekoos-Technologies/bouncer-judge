@@ -292,24 +292,25 @@ mod sub {
                 ("on_mod", "// requirement: REQ-KNOWN\nmod tests { #[test] fn t() {} }\n", "not a module"),
                 ("on_struct", "// requirement: REQ-KNOWN\nstruct S;\n", "must be attached"),
                 ("eof", "// requirement: REQ-KNOWN\n", "unattached at end of file"),
-                ("dup", "// requirement: REQ-KNOWN\n#[cfg(unix)]\n#[test]\nfn d() {}\n// requirement: REQ-KNOWN\n#[cfg(windows)]\n#[test]\nfn d() {}\n", "duplicate claiming test ID"),
+                ("dup_direct", "// requirement: REQ-KNOWN\n#[test]\nfn d() {}\n#[cfg(feature = \"alt\")]\n#[test]\nfn d() {}\n", "duplicate claiming test ID"),
+                ("dup_cfg_claim", "// requirement: REQ-KNOWN\n#[cfg(unix)]\n#[test]\nfn d() {}\n// requirement: REQ-KNOWN\n#[cfg(windows)]\n#[test]\nfn d() {}\n", "conditional attribute"),
                 (
                     "shadow_unclaimed",
                     "#[cfg(test)]\nmod tests {\n// requirement: REQ-KNOWN\n#[cfg(feature = \"off\")]\n#[test]\nfn v() { panic!(); }\n"
                     "#[cfg(not(feature = \"off\"))]\n#[test]\nfn v() {}\n}\n",
-                    "duplicate claiming test ID",
+                    "conditional attribute",
                 ),
                 (
                     "shadow_cfg_attr",
                     "// requirement: REQ-KNOWN\n#[cfg(feature = \"off\")]\n#[test]\nfn v() {}\n"
                     "#[cfg_attr(not(feature = \"off\"), test)]\nfn v() {}\n",
-                    "duplicate claiming test ID",
+                    "conditional attribute",
                 ),
                 (
                     "shadow_mod",
                     "#[cfg(feature = \"off\")]\nmod m { // requirement: REQ-KNOWN\n#[test]\nfn v() {} }\n"
                     "#[cfg(not(feature = \"off\"))]\nmod m { #[test]\nfn v() {} }\n",
-                    "duplicate claiming test ID",
+                    "conditional attribute",
                 ),
             ]
             for name, src, pat in bad_sources:
@@ -388,6 +389,270 @@ mod sub {
 
             (repo / "crates/core/src/lib.rs").write_text("// requirement: REQ-UNKNOWN-999\n#[test]\nfn bad() {}\n", encoding="utf-8")
             self.assertEqual(mapper_main(args[:-1]), 1)
+
+    def test_rejects_path_attr_and_include_macro_exploits(self) -> None:
+        """Reproduces Round 2 Finding 1 (#[path] and include! module-path spoofing) and non-false-positives."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            dead_claim = "// requirement: REQ-AUTO-001\n#[test]\nfn t() { panic!(); }\n"
+            real_pass = "#[test]\nfn t() {}\n"
+
+            bad_crates = [
+                (
+                    "path_attr_exploit",
+                    {"src/lib.rs": '#[path = "real_pass.rs"]\npub mod shadow;\n', "src/real_pass.rs": real_pass, "src/shadow.rs": dead_claim},
+                    r"#\[path\]",
+                ),
+                (
+                    "inner_path_attr",
+                    {"src/lib.rs": '#![path = "real_pass.rs"]\npub mod shadow;\n', "src/shadow.rs": dead_claim},
+                    r"#!\[path\]",
+                ),
+                (
+                    "cfg_attr_path",
+                    {"src/lib.rs": '#[cfg_attr(all(), path = "real_pass.rs")]\npub mod shadow;\n', "src/real_pass.rs": real_pass, "src/shadow.rs": dead_claim},
+                    r"#\[path\]",
+                ),
+                (
+                    "nested_cfg_attr_path",
+                    {
+                        "src/lib.rs": '#[cfg_attr(test, allow(unused), cfg_attr(all(), path = "real_pass.rs"))]\npub mod shadow;\n',
+                        "src/real_pass.rs": real_pass,
+                        "src/shadow.rs": dead_claim,
+                    },
+                    r"#\[path\]",
+                ),
+                (
+                    "include_macro_exploit",
+                    {"src/lib.rs": 'pub mod shadow { include!("real_pass.rs"); }\n', "src/real_pass.rs": real_pass, "src/shadow.rs": dead_claim},
+                    r"include!\(\.\.\.\)",
+                ),
+                (
+                    "std_include_exploit",
+                    {"src/lib.rs": 'pub mod shadow { std::include!("real_pass.rs"); }\n', "src/real_pass.rs": real_pass, "src/shadow.rs": dead_claim},
+                    r"include!\(\.\.\.\)",
+                ),
+                (
+                    "core_include_brackets",
+                    {"src/lib.rs": 'pub mod shadow { ::core::include!["real_pass.rs"]; }\n', "src/real_pass.rs": real_pass, "src/shadow.rs": dead_claim},
+                    r"include!\(\.\.\.\)",
+                ),
+            ]
+            for name, files, pat in bad_crates:
+                _write_crate(base / name, "crates/a", "a", files)
+                with self.assertRaisesRegex(MapperError, pat, msg=name):
+                    extract_claims(base / name)
+
+            # Comments, strings, include_str!/include_bytes!, `include !=`, #[serde(path = ...)],
+            # and unrelated packages without claiming tests must not false-positive.
+            ok_repo = base / "ok_non_false_positives"
+            _write_crate(
+                ok_repo,
+                "crates/a",
+                "a",
+                {
+                    "src/lib.rs": (
+                        '// #[path = "real_pass.rs"] include!("real_pass.rs")\n'
+                        '/* #[path = "real_pass.rs"] std::include!("real_pass.rs") */\n'
+                        'const S: &str = "include!(\\"real_pass.rs\\") #[path = \\"real_pass.rs\\"]";\n'
+                        'const R: &str = r#"core::include!("real_pass.rs") #[cfg_attr(all(), path = "a.rs")]"#;\n'
+                        'const TXT: &str = include_str!("Cargo.toml");\n'
+                        'const BIN: &[u8] = include_bytes!("Cargo.toml");\n'
+                        "fn check_var(include: i32) -> bool { include != 0 }\n"
+                        '#[allow(dead_code)]\n#[serde(path = "foo")]\nstruct Dummy;\n'
+                        "#[cfg(test)]\nmod tests {\n"
+                        "    // requirement: REQ-AUTO-001\n"
+                        "    #[test]\n"
+                        "    fn ok() { assert!(super::check_var(1)); }\n"
+                        "}\n"
+                    )
+                },
+            )
+            _write_crate(
+                ok_repo,
+                "crates/generated",
+                "generated",
+                {"src/lib.rs": '#[path = "alt.rs"]\nmod alt;\ninclude!("out.rs");\n'},
+            )
+            claims = extract_claims(ok_repo)
+            self.assertEqual([c.fn_name for c in claims], ["ok"])
+
+    def test_rejects_non_test_cfg_and_allows_exact_cfg_test(self) -> None:
+        """Reproduces Round 2 Finding 2 (#[cfg] + macro_rules! shadow, enclosing/out-of-line mod cfg) and verifies #[cfg(test)]."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            bad_cases = [
+                (
+                    "cfg_fn_macro_shadow",
+                    {
+                        "src/lib.rs": (
+                            "macro_rules! shadow_pass { () => { #[test] fn v() {} }; }\n"
+                            "// requirement: REQ-AUTO-001\n"
+                            '#[cfg(feature = "off")]\n'
+                            "#[test]\n"
+                            "fn v() { panic!(); }\n"
+                            '#[cfg(not(feature = "off"))]\n'
+                            "shadow_pass!();\n"
+                        )
+                    },
+                ),
+                (
+                    "cfg_fn_blank_line",
+                    {
+                        "src/lib.rs": (
+                            '#[cfg(feature = "off")]\n\n'
+                            "// requirement: REQ-AUTO-001\n"
+                            "#[test]\n"
+                            "fn v() {}\n"
+                        )
+                    },
+                ),
+                (
+                    "cfg_attr_on_fn",
+                    {
+                        "src/lib.rs": (
+                            "// requirement: REQ-AUTO-001\n"
+                            '#[cfg_attr(feature = "off", ignore)]\n'
+                            "#[test]\n"
+                            "fn v() {}\n"
+                        )
+                    },
+                ),
+                (
+                    "cfg_all_test_unix_on_fn",
+                    {
+                        "src/lib.rs": (
+                            "// requirement: REQ-AUTO-001\n"
+                            "#[cfg(all(test, unix))]\n"
+                            "#[test]\n"
+                            "fn v() {}\n"
+                        )
+                    },
+                ),
+                (
+                    "file_inner_cfg",
+                    {
+                        "src/lib.rs": '#![cfg(feature = "off")]\n// requirement: REQ-AUTO-001\n#[test]\nfn v() {}\n'
+                    },
+                ),
+                (
+                    "file_inner_cfg_attr",
+                    {
+                        "src/lib.rs": (
+                            "#![cfg_attr(test, allow(dead_code))]\n"
+                            "// requirement: REQ-AUTO-001\n#[test]\nfn v() {}\n"
+                        )
+                    },
+                ),
+                (
+                    "inline_mod_inner_cfg",
+                    {
+                        "src/lib.rs": (
+                            "mod tests {\n"
+                            '    #![cfg(feature = "off")]\n'
+                            "    // requirement: REQ-AUTO-001\n"
+                            "    #[test]\n"
+                            "    fn v() {}\n"
+                            "}\n"
+                        )
+                    },
+                ),
+                (
+                    "enclosing_inline_mod_cfg",
+                    {
+                        "src/lib.rs": (
+                            '#[cfg(feature = "off")]\n'
+                            "mod tests {\n"
+                            "    // requirement: REQ-AUTO-001\n"
+                            "    #[test]\n"
+                            "    fn v() {}\n"
+                            "}\n"
+                        )
+                    },
+                ),
+                (
+                    "nested_enclosing_inline_mod_cfg",
+                    {
+                        "src/lib.rs": (
+                            '#[cfg(feature = "off")]\n'
+                            "mod outer {\n"
+                            "    #[cfg(test)]\n"
+                            "    mod inner {\n"
+                            "        // requirement: REQ-AUTO-001\n"
+                            "        #[test]\n"
+                            "        fn v() {}\n"
+                            "    }\n"
+                            "}\n"
+                        )
+                    },
+                ),
+                (
+                    "out_of_line_mod_cfg",
+                    {
+                        "src/lib.rs": '#[cfg(feature = "off")]\npub mod sub;\n',
+                        "src/sub.rs": "// requirement: REQ-AUTO-001\n#[test]\nfn v() {}\n",
+                    },
+                ),
+                (
+                    "out_of_line_mod_cfg_attr",
+                    {
+                        "src/lib.rs": "#[cfg_attr(test, allow(unused))]\npub mod sub;\n",
+                        "src/sub.rs": "// requirement: REQ-AUTO-001\n#[test]\nfn v() {}\n",
+                    },
+                ),
+                (
+                    "out_of_line_mod_ancestor_cfg",
+                    {
+                        "src/lib.rs": '#[cfg(feature = "off")]\npub mod outer;\n',
+                        "src/outer/mod.rs": "pub mod leaf;\n",
+                        "src/outer/leaf.rs": "// requirement: REQ-AUTO-001\n#[test]\nfn v() {}\n",
+                    },
+                ),
+                (
+                    "out_of_line_mod_inside_cfg_inline_mod",
+                    {
+                        "src/lib.rs": '#[cfg(feature = "off")]\nmod outer { pub mod inner; }\n',
+                        "src/outer/inner.rs": "// requirement: REQ-AUTO-001\n#[test]\nfn v() {}\n",
+                    },
+                ),
+                (
+                    "parent_file_inner_cfg_reaches_child",
+                    {
+                        "src/lib.rs": '#![cfg(feature = "off")]\npub mod sub;\n',
+                        "src/sub.rs": "// requirement: REQ-AUTO-001\n#[test]\nfn v() {}\n",
+                    },
+                ),
+            ]
+            for name, files in bad_cases:
+                _write_crate(base / name, "crates/a", "a", files)
+                with self.assertRaisesRegex(MapperError, r"conditional attribute", msg=name):
+                    extract_claims(base / name)
+
+            # Exact #[cfg(test)] / #![cfg(test)] on inline mod, out-of-line mod, inner attr, and test fn still passes.
+            ok_repo = base / "exact_cfg_test_ok"
+            _write_crate(
+                ok_repo,
+                "crates/a",
+                "a",
+                {
+                    "src/lib.rs": (
+                        "#[cfg(unix)]\nmod unix_only { pub fn h() {} }\n"
+                        "#[cfg(unix)]\nmod plat_file;\n"
+                        "#[cfg(test)]\nmod sub;\n"
+                        "#[cfg(test)]\nmod tests {\n"
+                        "    #![cfg(test)]\n"
+                        "    // requirement: REQ-AUTO-001\n"
+                        "    #[cfg(test)]\n"
+                        "    #[test]\n"
+                        "    fn inline_ok() {}\n"
+                        "}\n"
+                    ),
+                    "src/plat_file.rs": "#![cfg(unix)]\npub fn only_unix() {}\n",
+                    "src/sub.rs": "#![cfg(test)]\n// requirement: REQ-AUTO-001\n#[test]\nfn sub_ok() {}\n",
+                },
+            )
+            claims = extract_claims(ok_repo)
+            self.assertEqual([c.fn_name for c in claims], ["inline_ok", "sub_ok"])
 
 
 if __name__ == "__main__":
