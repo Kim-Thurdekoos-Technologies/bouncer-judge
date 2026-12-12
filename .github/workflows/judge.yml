@@ -35,12 +35,12 @@ jobs:
           persist-credentials: false
       - name: The check files must be the judge's copies
         id: compare
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@e1c43262faac959eccc0505f00ef558c755ee532
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@61f847f053b91758bb76bf3bc9417f4163e4fb07
         with:
           log-file: ${{ runner.temp }}/diag-outer-gate/compare.log
       - name: Enforce static PR guards (mixed-PR and epic-completeness)
         id: pr-guards
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@fe28633a0a1648765d9b178e1b73593c99822fc4
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@61f847f053b91758bb76bf3bc9417f4163e4fb07
         with:
           mode: static
           event-name: ${{ github.event_name }}
@@ -66,7 +66,7 @@ jobs:
           printf 'candidate-tree=%s\n' "$tree" >> "$GITHUB_OUTPUT"
       - name: Collect outer-gate diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@e1c43262faac959eccc0505f00ef558c755ee532
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@61f847f053b91758bb76bf3bc9417f4163e4fb07
         with:
           mode: collect
           job: outer-gate
@@ -98,7 +98,7 @@ jobs:
           persist-credentials: false
       - name: Verify checkout matches outer-gate candidate tree (pre-execution)
         id: pre-verify
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@8fe47e4c6217d231aebba9b3b26055b735be4961
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@61f847f053b91758bb76bf3bc9417f4163e4fb07
         with:
           mode: verify-tree
           expected-tree: ${{ needs.outer-gate.outputs.candidate-tree }}
@@ -112,7 +112,7 @@ jobs:
         run: cargo fetch --locked
       - name: Run lint CI lane (fmt, typos, deny, issues)
         id: run-lane
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@8fe47e4c6217d231aebba9b3b26055b735be4961
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@61f847f053b91758bb76bf3bc9417f4163e4fb07
         with:
           mode: run-lane
           lane: lint
@@ -120,14 +120,14 @@ jobs:
           log-file: ${{ runner.temp }}/diag-checks-lint/lane.log
       - name: Verify checkout matches outer-gate candidate tree (post-execution)
         id: post-verify
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@8fe47e4c6217d231aebba9b3b26055b735be4961
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@61f847f053b91758bb76bf3bc9417f4163e4fb07
         with:
           mode: verify-tree
           expected-tree: ${{ needs.outer-gate.outputs.candidate-tree }}
           log-file: ${{ runner.temp }}/diag-checks-lint/post-verify.log
       - name: Collect checks-lint diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@e1c43262faac959eccc0505f00ef558c755ee532
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@61f847f053b91758bb76bf3bc9417f4163e4fb07
         with:
           mode: collect
           job: checks-lint
@@ -162,7 +162,7 @@ jobs:
           persist-credentials: false
       - name: Verify checkout matches outer-gate candidate tree (pre-execution)
         id: pre-verify
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@8fe47e4c6217d231aebba9b3b26055b735be4961
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@61f847f053b91758bb76bf3bc9417f4163e4fb07
         with:
           mode: verify-tree
           expected-tree: ${{ needs.outer-gate.outputs.candidate-tree }}
@@ -177,7 +177,7 @@ jobs:
         run: cargo fetch --locked
       - name: Enforce deleted/ignored test ledger guard
         id: test-ledger
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@fe28633a0a1648765d9b178e1b73593c99822fc4
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@61f847f053b91758bb76bf3bc9417f4163e4fb07
         with:
           mode: test-ledger
           event-name: ${{ github.event_name }}
@@ -188,7 +188,7 @@ jobs:
           log-file: ${{ runner.temp }}/diag-checks-rust/test-ledger.log
       - name: Run Rust CI lane (clippy, test, doctest)
         id: run-lane
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@8fe47e4c6217d231aebba9b3b26055b735be4961
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@61f847f053b91758bb76bf3bc9417f4163e4fb07
         with:
           mode: run-lane
           lane: rust
@@ -196,14 +196,14 @@ jobs:
           log-file: ${{ runner.temp }}/diag-checks-rust/lane.log
       - name: Verify checkout matches outer-gate candidate tree (post-execution)
         id: post-verify
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@8fe47e4c6217d231aebba9b3b26055b735be4961
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@61f847f053b91758bb76bf3bc9417f4163e4fb07
         with:
           mode: verify-tree
           expected-tree: ${{ needs.outer-gate.outputs.candidate-tree }}
           log-file: ${{ runner.temp }}/diag-checks-rust/post-verify.log
       - name: Collect checks-rust diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@e1c43262faac959eccc0505f00ef558c755ee532
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@61f847f053b91758bb76bf3bc9417f4163e4fb07
         with:
           mode: collect
           job: checks-rust
@@ -241,7 +241,7 @@ jobs:
           persist-credentials: false
       - name: Verify checkout matches outer-gate candidate tree (pre-execution)
         id: pre-verify
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@8fe47e4c6217d231aebba9b3b26055b735be4961
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@61f847f053b91758bb76bf3bc9417f4163e4fb07
         with:
           mode: verify-tree
           expected-tree: ${{ needs.outer-gate.outputs.candidate-tree }}
@@ -264,7 +264,7 @@ jobs:
           printf 'dir=%s\n' "$junit_dir" >> "$GITHUB_OUTPUT"
       - name: Run shell tooling CI lane
         id: run-lane
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@8fe47e4c6217d231aebba9b3b26055b735be4961
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@61f847f053b91758bb76bf3bc9417f4163e4fb07
         with:
           mode: run-lane
           lane: shell
@@ -273,7 +273,7 @@ jobs:
           log-file: ${{ runner.temp }}/diag-checks-shell/lane.log
       - name: Verify Bats JUnit execution against base and head test ledgers
         id: bats-junit-check
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@fe28633a0a1648765d9b178e1b73593c99822fc4
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@61f847f053b91758bb76bf3bc9417f4163e4fb07
         with:
           event-name: ${{ github.event_name }}
           repository: ${{ github.repository }}
@@ -285,14 +285,14 @@ jobs:
           log-file: ${{ runner.temp }}/diag-checks-shell/bats-junit.log
       - name: Verify checkout matches outer-gate candidate tree (post-execution)
         id: post-verify
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@8fe47e4c6217d231aebba9b3b26055b735be4961
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@61f847f053b91758bb76bf3bc9417f4163e4fb07
         with:
           mode: verify-tree
           expected-tree: ${{ needs.outer-gate.outputs.candidate-tree }}
           log-file: ${{ runner.temp }}/diag-checks-shell/post-verify.log
       - name: Collect checks-shell diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@e1c43262faac959eccc0505f00ef558c755ee532
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@61f847f053b91758bb76bf3bc9417f4163e4fb07
         with:
           mode: collect
           job: checks-shell
@@ -344,7 +344,7 @@ jobs:
           exit "$tee_rc"
       - name: Collect workflows diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@e1c43262faac959eccc0505f00ef558c755ee532
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@61f847f053b91758bb76bf3bc9417f4163e4fb07
         with:
           mode: collect
           job: workflows
@@ -439,7 +439,7 @@ jobs:
           path: ${{ runner.temp }}/slice-worker-in
       - name: Verify slice provenance, authorization, and strength
         id: verify
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-verdict@fe28633a0a1648765d9b178e1b73593c99822fc4
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-verdict@61f847f053b91758bb76bf3bc9417f4163e4fb07
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
@@ -464,7 +464,7 @@ jobs:
           if-no-files-found: ignore
       - name: Collect slice-verdict diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@e1c43262faac959eccc0505f00ef558c755ee532
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@61f847f053b91758bb76bf3bc9417f4163e4fb07
         with:
           mode: collect
           job: slice-verdict
@@ -495,7 +495,7 @@ jobs:
           path: ${{ runner.temp }}/diag-in
       - name: Publish deterministic diagnostic Step Summary
         id: publish-summary
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@e1c43262faac959eccc0505f00ef558c755ee532
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@61f847f053b91758bb76bf3bc9417f4163e4fb07
         with:
           mode: publish
           fragments-dir: ${{ runner.temp }}/diag-in
