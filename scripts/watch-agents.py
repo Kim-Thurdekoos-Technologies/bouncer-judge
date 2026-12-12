@@ -354,8 +354,94 @@ def read_key(fd: int) -> str:
     ch = raw.decode("utf-8", errors="ignore")
     return ch if ch else "OTHER"
 
+def check_ancestor_local(repo_or_wt: pathlib.Path, ancestor_sha: str, descendant_sha: str) -> bool | None:
+    if not isinstance(ancestor_sha, str) or not HEX40_RE.match(ancestor_sha) or not isinstance(descendant_sha, str) or not HEX40_RE.match(descendant_sha):
+        return False
+    if ancestor_sha == descendant_sha:
+        return True
+    rc, _, _ = run_cmd(["git", "-C", str(repo_or_wt), "merge-base", "--is-ancestor", ancestor_sha, descendant_sha], timeout=5.0)
+    return True if rc == 0 else (False if rc == 1 else None)
+
+def fetch_remote_behind(repo_root: pathlib.Path, local_sha: str, remote_sha: str) -> bool | None:
+    if not isinstance(local_sha, str) or not HEX40_RE.match(local_sha) or not isinstance(remote_sha, str) or not HEX40_RE.match(remote_sha):
+        return False
+    if local_sha == remote_sha:
+        return True
+    rc, out, err = run_cmd(
+        ["gh", "api", f"repos/{{owner}}/{{repo}}/compare/{local_sha}...{remote_sha}"],
+        cwd=repo_root, timeout=10.0,
+    )
+    if rc == 0:
+        with suppress(json.JSONDecodeError):
+            if isinstance(data := json.loads(out), dict):
+                st = str(data.get("status") or "").lower()
+                if st in ("ahead", "identical"):
+                    return True
+                if st in ("behind", "diverged"):
+                    return False
+        return None
+    http_st, json_msg = "", ""
+    if out.strip():
+        with suppress(json.JSONDecodeError):
+            if isinstance(data := json.loads(out), dict):
+                http_st = str(data.get("status") or "")
+                if isinstance(m := data.get("message"), str):
+                    json_msg = m.lower()
+    err_low = err.lower()
+    if (
+        http_st == "404"
+        or "http 404" in err_low
+        or "not found" in json_msg
+        or "no common ancestor" in json_msg
+        or "no common ancestor" in err_low
+    ):
+        return False
+    return None
+
+def _cache_put(cache: dict[tuple[str, str], bool], key: tuple[str, str], val: bool, max_size: int = 256) -> None:
+    if max_size <= 0:
+        return
+    while key not in cache and len(cache) >= max_size:
+        del cache[next(iter(cache))]
+    cache[key] = val
+
+def resolve_remote_behind_for_prs(
+    repo_root: pathlib.Path, prs: list[dict[str, Any]], cache: dict[tuple[str, str], bool]
+) -> dict[tuple[str, str], bool]:
+    valid_prs = [p for p in prs if isinstance(p, dict)]
+    prs_by_branch = {b: p for p in reversed(valid_prs) if isinstance(b := p.get("headRefName"), str)}
+    if not prs_by_branch or not (wt_root := safe_dir(repo_root, ".claude", "worktrees")):
+        return {}
+    resolved: dict[tuple[str, str], bool] = {}
+    for ch in sorted(wt_root.iterdir(), key=lambda p: p.name):
+        if ch.is_symlink() or not ch.is_dir() or (ch / ".git").is_symlink() or not (ch / ".git").exists():
+            continue
+        rc, st_out, _ = run_cmd(["git", "-C", str(ch), "status", "--porcelain=v2", "--branch"], timeout=5.0)
+        if rc != 0:
+            continue
+        head_sha, branch, dirty = "", "", 0
+        for ln in st_out.splitlines():
+            if ln.startswith("# branch.oid "):
+                head_sha = "" if (oid := ln[13:].strip()) == "(initial)" else oid
+            elif ln.startswith("# branch.head "):
+                branch = ln[14:].strip()
+            elif ln and not ln.startswith("# "):
+                dirty += 1
+        if dirty != 0 or not HEX40_RE.match(head_sha) or branch not in prs_by_branch:
+            continue
+        pr_oid = str(prs_by_branch[branch].get("headRefOid") or "")
+        key = (head_sha, pr_oid)
+        if not HEX40_RE.match(pr_oid) or pr_oid == head_sha or key in cache or key in resolved:
+            continue
+        anc = check_ancestor_local(ch, head_sha, pr_oid)
+        if anc is None:
+            anc = fetch_remote_behind(repo_root, head_sha, pr_oid)
+        if anc is not None:
+            resolved[key] = anc
+    return resolved
+
 def evaluate_pr_merge_green(
-    pr: dict[str, Any] | None, *, has_worktree: bool, dirty: int, head_sha: str, gh_status: str
+    pr: dict[str, Any] | None, *, has_worktree: bool, dirty: int, head_sha: str, gh_status: str, remote_ahead: bool = False
 ) -> tuple[str, str, str]:
     """Return (merge_green, ci_summary, reason)."""
     if gh_status in ("offline", "pending", "error"):
@@ -379,9 +465,20 @@ def evaluate_pr_merge_green(
             else:
                 failed += 1
         ci_summary = f"CI {passed}/{len(rollup)}"
+    ci_green = isinstance(rollup, list) and len(rollup) > 0 and failed == 0 and pending == 0 and has_required and passed == len(rollup)
     mergeable = str(pr.get("mergeable") or "").upper()
-    synced = (not has_worktree) or (dirty == 0 and bool(head_sha) and head_sha == str(pr.get("headRefOid") or ""))
-    fail_reason = next((r for cond, r in ((not synced, "unpushed"), (mergeable == "CONFLICTING", "CONFLICT"), (failed > 0, f"{ci_summary} FAIL"), (pending > 0, f"{ci_summary} run"), (not has_required, "no self-check"), (mergeable != "MERGEABLE", mergeable.lower() or "checking")) if cond), None)
+    raw_pr_oid = str(pr.get("headRefOid") or "")
+    synced = (not has_worktree) or (
+        dirty == 0 and bool(head_sha) and (
+            head_sha == raw_pr_oid
+            or (remote_ahead and bool(HEX40_RE.match(head_sha)) and bool(HEX40_RE.match(raw_pr_oid)))
+        )
+    )
+    conflict_reason = f"{ci_summary} CONFL" if ci_green else "CONFLICT"
+    fail_reason = next((r for cond, r in (
+        (not synced, "unpushed"), (mergeable == "CONFLICTING", conflict_reason), (failed > 0, f"{ci_summary} FAIL"),
+        (pending > 0, f"{ci_summary} run"), (not has_required, "no self-check"), (mergeable != "MERGEABLE", mergeable.lower() or "checking"),
+    ) if cond), None)
     return ("NO", ci_summary, fail_reason) if fail_reason is not None else (("YES", ci_summary, ci_summary) if passed == len(rollup) else ("NO", ci_summary, ci_summary))
 
 def inspect_worktree(
@@ -389,6 +486,8 @@ def inspect_worktree(
     gh_status: str, now_ts: float, base_sha: str | None = None,
     merged_by_branch_oid: dict[tuple[str, str], tuple[int, str, str]] | None = None,
     closed_by_branch_oid: dict[tuple[str, str], tuple[int, str, str]] | None = None,
+    remote_behind_cache: dict[tuple[str, str], bool] | None = None,
+    merged_by_branch: dict[str, list[tuple[int, str, str, str]]] | None = None,
 ) -> AgentRow | None:
     if wt_path.is_symlink() or not wt_path.is_dir():
         return None
@@ -433,6 +532,16 @@ def inspect_worktree(
     pr_num = raw_num if (pr and is_int_not_bool(raw_num := pr.get("number"))) else None
     valid_clean_head = pr_num is None and dirty == 0 and bool(head_sha) and bool(HEX40_RE.match(head_sha))
     m_entry = merged_by_branch_oid.get((branch, head_sha)) if (valid_clean_head and merged_by_branch_oid) else None
+    m_oid_matched = head_sha
+    if m_entry is None and valid_clean_head and merged_by_branch:
+        for cand_num, cand_oid, cand_base, cand_issue in merged_by_branch.get(branch, ()):
+            if not is_int_not_bool(cand_num) or cand_num <= 0 or not isinstance(cand_oid, str) or not HEX40_RE.match(cand_oid):
+                continue
+            cached_anc = (remote_behind_cache or {}).get((head_sha, cand_oid))
+            if cached_anc is True or (cached_anc is None and check_ancestor_local(wt_path, head_sha, cand_oid) is True):
+                m_entry = (cand_num, cand_base, cand_issue)
+                m_oid_matched = cand_oid
+                break
     is_merged_wt = m_entry is not None and is_int_not_bool(m_entry[0]) and m_entry[0] > 0
     c_entry = closed_by_branch_oid.get((branch, head_sha)) if (valid_clean_head and not is_merged_wt and closed_by_branch_oid) else None
     is_closed_wt = c_entry is not None and is_int_not_bool(c_entry[0]) and c_entry[0] > 0
@@ -464,9 +573,15 @@ def inspect_worktree(
         ("[*]" if (dirty > 0 or (commits_ahead == 0 and tmux_live is True)) else ("[x]" if (commits_ahead > 0 and dirty == 0) else "[ ]"))
     )
     raw_pr_oid = str(pr.get("headRefOid") or "") if pr_num is not None else ""
-    pr_state = "[ ]" if pr_num is None else ("[x]" if (dirty == 0 and head_sha and head_sha == raw_pr_oid) else "[!]")
-    merge_green, ci_summary, merge_reason = evaluate_pr_merge_green(pr if pr_num is not None else None, has_worktree=True, dirty=dirty, head_sha=head_sha, gh_status=gh_status)
-    detail = ci_summary if merge_green == "YES" else merge_reason
+    remote_ahead = False
+    if pr_num is not None and dirty == 0 and head_sha and HEX40_RE.match(head_sha) and HEX40_RE.match(raw_pr_oid) and head_sha != raw_pr_oid:
+        cached = (remote_behind_cache or {}).get((head_sha, raw_pr_oid))
+        remote_ahead = cached if cached is not None else (check_ancestor_local(wt_path, head_sha, raw_pr_oid) is True)
+    pr_state = "[ ]" if pr_num is None else ("[x]" if (dirty == 0 and head_sha and (head_sha == raw_pr_oid or remote_ahead)) else "[!]")
+    merge_green, ci_summary, merge_reason = evaluate_pr_merge_green(
+        pr if pr_num is not None else None, has_worktree=True, dirty=dirty, head_sha=head_sha, gh_status=gh_status, remote_ahead=remote_ahead
+    )
+    detail = (f"{ci_summary}, pull" if remote_ahead else ci_summary) if merge_green == "YES" else merge_reason
     issue_str = extract_issue(name, branch, pr)
     now_text = next(txt for cond, txt in (
         (pr_num is not None, f"PR #{pr_num} ({detail})" if detail else f"PR #{pr_num}"), (passed_state == "[x]", "Ready to open PR"),
@@ -479,7 +594,7 @@ def inspect_worktree(
     base_ref = str(pr.get("baseRefName") or "") if pr is not None and pr_num is not None else ""
     if is_merged_wt and m_entry is not None:
         m_num, m_base, m_issue = m_entry
-        pr_state, pr_num, merge_green, raw_pr_oid = "[x]", m_num, "DONE", head_sha
+        pr_state, pr_num, merge_green, raw_pr_oid = "[x]", m_num, "DONE", m_oid_matched
         base_ref = m_base if isinstance(m_base, str) else ""
         now_text, issue_str = f"MERGED #{m_num} (rm wt)", (issue_str or (m_issue if isinstance(m_issue, str) else ""))
     elif is_closed_wt and c_entry is not None:
@@ -497,12 +612,10 @@ def classify_closed_pr(pr: dict[str, Any]) -> str | None:
     if not isinstance(pr, dict):
         return None
     st = str(pr.get("state") or "").upper()
-    if st == "OPEN":
-        return None
-    if st == "MERGED" or (isinstance(merged_at := pr.get("mergedAt"), str) and bool(merged_at.strip())):
+    if st == "MERGED":
         return "MERGED"
     if st == "CLOSED":
-        return "CLOSED"
+        return "MERGED" if (isinstance(merged_at := pr.get("mergedAt"), str) and bool(merged_at.strip())) else "CLOSED"
     return None
 
 def fetch_open_prs(repo_root: pathlib.Path) -> tuple[str, list[dict[str, Any]], str]:
@@ -588,17 +701,33 @@ def _record_branch_oid(
     elif pr_num == prev[0]:
         mapping[key] = (pr_num, base_ref or prev[1], issue or prev[2])
 
+def _record_merged_branch(
+    mapping: dict[str, dict[int, tuple[str, str, str]]], branch: str, pr_num: Any, oid: str, base_ref: str, issue: str
+) -> None:
+    if not is_int_not_bool(pr_num) or pr_num <= 0 or not isinstance(branch, str) or not branch or not isinstance(oid, str) or not HEX40_RE.match(oid):
+        return
+    by_num = mapping.setdefault(branch, {})
+    prev = by_num.get(pr_num)
+    if prev is None:
+        by_num[pr_num] = (oid, base_ref, issue)
+    else:
+        by_num[pr_num] = (oid or prev[0], base_ref or prev[1], issue or prev[2])
+
 def collect_rows(
     repo_root: pathlib.Path, prs: list[dict[str, Any]], gh_status: str, tmux_sessions: set[str] | None,
     now_ts: float | None = None, session_merged: dict[int, tuple[str, str, str]] | None = None,
     closed_prs: list[dict[str, Any]] | None = None, session_closed: dict[int, tuple[str, str, str]] | None = None,
+    remote_behind_cache: dict[tuple[str, str], bool] | None = None,
 ) -> list[AgentRow]:
     now_ts, valid_prs = (time.time() if now_ts is None else now_ts), [p for p in prs if isinstance(p, dict)]
     prs_by_branch = {b: p for p in reversed(valid_prs) if isinstance(b := p.get("headRefName"), str)}
     merged_by_branch_oid: dict[tuple[str, str], tuple[int, str, str]] = {}
     closed_by_branch_oid: dict[tuple[str, str], tuple[int, str, str]] = {}
+    merged_branch_raw: dict[str, dict[int, tuple[str, str, str]]] = {}
     for m_n, (m_b, m_oid, m_iss) in sorted((session_merged or {}).items()):
-        _record_branch_oid(merged_by_branch_oid, m_b, m_oid, m_n, "", m_iss if isinstance(m_iss, str) else "")
+        iss_s = m_iss if isinstance(m_iss, str) else ""
+        _record_branch_oid(merged_by_branch_oid, m_b, m_oid, m_n, "", iss_s)
+        _record_merged_branch(merged_branch_raw, m_b, m_n, m_oid, "", iss_s)
     for c_n, (c_b, c_oid, c_iss) in sorted((session_closed or {}).items()):
         _record_branch_oid(closed_by_branch_oid, c_b, c_oid, c_n, "", c_iss if isinstance(c_iss, str) else "")
     if gh_status == "ok":
@@ -606,13 +735,20 @@ def collect_rows(
             if not isinstance(cpr, dict) or (cls := classify_closed_pr(cpr)) is None:
                 continue
             c_br, c_oid, c_base = str(cpr.get("headRefName") or ""), str(cpr.get("headRefOid") or ""), str(cpr.get("baseRefName") or "")
+            c_iss = extract_issue(c_br, c_br, cpr)
             target_map = merged_by_branch_oid if cls == "MERGED" else closed_by_branch_oid
-            _record_branch_oid(target_map, c_br, c_oid, cpr.get("number"), c_base, extract_issue(c_br, c_br, cpr))
+            _record_branch_oid(target_map, c_br, c_oid, cpr.get("number"), c_base, c_iss)
+            if cls == "MERGED":
+                _record_merged_branch(merged_branch_raw, c_br, cpr.get("number"), c_oid, c_base, c_iss)
+    merged_by_branch = {
+        br: [(num, oid, base, iss) for num, (oid, base, iss) in sorted(entries.items(), reverse=True)]
+        for br, entries in merged_branch_raw.items()
+    }
     rows, seen = [], set()
     if wt_root := safe_dir(repo_root, ".claude", "worktrees"):
         children = sorted(wt_root.iterdir(), key=lambda p: p.name)
         base_sha = next((o.strip() for ref in ("origin/main", "main") for rc, o, _ in [run_cmd(["git", "-C", str(repo_root), "rev-parse", "-q", "--verify", ref], timeout=5.0)] if rc == 0 and HEX40_RE.match(o.strip())), None)
-        inspect_one = lambda ch: inspect_worktree(ch, prs_by_branch, tmux_sessions, gh_status, now_ts, base_sha, merged_by_branch_oid, closed_by_branch_oid)  # noqa: E731
+        inspect_one = lambda ch: inspect_worktree(ch, prs_by_branch, tmux_sessions, gh_status, now_ts, base_sha, merged_by_branch_oid, closed_by_branch_oid, remote_behind_cache, merged_by_branch)  # noqa: E731
         with ThreadPoolExecutor(max_workers=min(8, max(len(children), 1))) as pool:
             inspected = list(pool.map(inspect_one, children)) if len(children) > 1 else [inspect_one(ch) for ch in children]
         rows = [row for row in inspected if row is not None]
@@ -625,7 +761,12 @@ def collect_rows(
             continue
         mg, ci, reason = evaluate_pr_merge_green(pr, has_worktree=False, dirty=0, head_sha="", gh_status=gh_status)
         detail, raw_oid = (ci if mg == "YES" else reason), str(pr.get("headRefOid") or "")
-        rows.append(AgentRow(branch, branch, extract_issue(branch, branch, pr), False, " - ", " - ", " - ", " - ", "[x]", None, mg, f"PR #{pr_num} ({detail}, no wt)" if detail else f"PR #{pr_num} (no wt)", pr_num, base_ref=str(pr.get("baseRefName") or ""), head_oid=raw_oid if HEX40_RE.match(raw_oid) else ""))
+        if detail:
+            cand_now = f"PR #{pr_num} ({detail}, no wt)"
+            pr_now = cand_now if len(cand_now) <= 23 else f"PR #{pr_num} ({detail})"
+        else:
+            pr_now = f"PR #{pr_num} (no wt)"
+        rows.append(AgentRow(branch, branch, extract_issue(branch, branch, pr), False, " - ", " - ", " - ", " - ", "[x]", None, mg, pr_now, pr_num, base_ref=str(pr.get("baseRefName") or ""), head_oid=raw_oid if HEX40_RE.match(raw_oid) else ""))
         open_branches.add(branch)
     merged_pr_branches: set[str] = set()
     for m_num, (m_branch, m_oid, m_issue) in sorted((session_merged or {}).items()):
@@ -646,6 +787,7 @@ def collect_rows(
         iss = c_issue if (isinstance(c_issue, str) and c_issue) else extract_issue(c_branch, c_branch, None)
         oid = c_oid if (isinstance(c_oid, str) and HEX40_RE.match(c_oid)) else ""
         rows.append(AgentRow(c_branch, c_branch, iss, False, " - ", " - ", " - ", " - ", "[!]", None, "CLSD", f"CLOSED #{c_num}", c_num, head_oid=oid))
+    rows.sort(key=lambda r: 0 if r.merge_green not in ("DONE", "CLSD") else (1 if r.merge_green == "DONE" else 2))
     return rows
 
 def fit_text(text: str, width: int) -> str:
@@ -670,10 +812,12 @@ def render_dashboard(
     inner, col = 114, (lambda s, c: f"\x1b[{c}m{s}\x1b[0m" if (use_color and c) else s)
     merging, merged = merging_prs or set(), merged_prs or set()
     eq, dash = "+" + "=" * inner + "+", "+" + "-" * inner + "+"
+    is_row_merged = lambda r: r.merge_green == "DONE" or (is_int_not_bool(r.pr_number) and r.pr_number in merged)  # noqa: E731
     total = len(rows)
-    pr_open = sum(r.pr_number is not None and r.merge_green not in ("DONE", "CLSD") for r in rows)
-    merge_yes, merged_done = sum(r.merge_green == "YES" for r in rows), sum(r.merge_green == "DONE" for r in rows)
-    active = sum(r.merge_green not in ("DONE", "CLSD") and any(t in ("[*]", "[!]") for t in (r.code, r.check, r.review)) for r in rows)
+    pr_open = sum(r.pr_number is not None and r.merge_green != "CLSD" and not is_row_merged(r) for r in rows)
+    merge_yes = sum(r.merge_green == "YES" and not is_row_merged(r) for r in rows)
+    merged_done = sum(is_row_merged(r) for r in rows)
+    active = sum(r.merge_green != "CLSD" and not is_row_merged(r) and any(t in ("[*]", "[!]") for t in (r.code, r.check, r.review)) for r in rows)
     tr_parts = [CTRL_RE.sub(" ", now_label), f"{pr_open}/{total} PR OPEN", f"{merge_yes}/{total} MERGE GREEN"]
     if merged_done:
         tr_parts.append(f"{merged_done} MERGED")
@@ -757,6 +901,7 @@ class LiveState:
         self.merging_prs, self.merged_prs, self.session_merged, self.toast = set(), set(), {}, ""
         self.seen_open_prs: dict[int, tuple[str, str, str]] = {}
         self.session_closed: dict[int, tuple[str, str, str]] = {}
+        self.remote_behind_cache: dict[tuple[str, str], bool] = {}
         self.merge_all_active, self.merge_all_cancel, self.merge_all_progress = False, threading.Event(), ""
 
     def start_fetch(self, kind: str, target: Any) -> None:
@@ -770,15 +915,24 @@ class LiveState:
                 list(self.prs), self.gh_status,
                 set(self.tmux_sessions) if self.tmux_sessions is not None else None,
                 dict(self.session_merged), list(self.closed_prs), dict(self.session_closed),
+                dict(self.remote_behind_cache),
             ) if kind == "local" else None
         def worker() -> None:
             try:
                 if kind == "local" and snap is not None:
-                    rows = collect_rows(target, snap[0], snap[1], snap[2], session_merged=snap[3], closed_prs=snap[4], session_closed=snap[5])
+                    rows = collect_rows(
+                        target, snap[0], snap[1], snap[2],
+                        session_merged=snap[3], closed_prs=snap[4], session_closed=snap[5], remote_behind_cache=snap[6],
+                    )
                     with self.lock:
                         self.rows = rows
                 else:
                     res = fetch_all_prs(target) if kind == "gh" else fetch_tmux_sessions(target)
+                    newly_behind: dict[tuple[str, str], bool] = {}
+                    if kind == "gh" and res[0] == "ok" and res[1]:
+                        with self.lock:
+                            cache_snap = dict(self.remote_behind_cache)
+                        newly_behind = resolve_remote_behind_for_prs(target, res[1], cache_snap)
                     with self.lock:
                         if kind == "gh":
                             self.gh_status, prs, closed_opt, self.gh_error = res
@@ -786,6 +940,8 @@ class LiveState:
                                 self.prs = prs
                                 if closed_opt is not None:
                                     self.closed_prs = closed_opt
+                                for k, v in newly_behind.items():
+                                    _cache_put(self.remote_behind_cache, k, v)
                                 open_nums: set[int] = set()
                                 for p in prs:
                                     author, pn, br = p.get("author"), p.get("number"), str(p.get("headRefName") or "")
@@ -945,7 +1101,23 @@ class LiveState:
                             skip_reason = "HEAD drifted"
                         else:
                             has_wt, wt_dirty, wt_head = check_local_branch_sync(repo_root, item.branch)
-                            mg, _, reason = evaluate_pr_merge_green(pr, has_worktree=has_wt, dirty=wt_dirty, head_sha=wt_head, gh_status="ok")
+                            remote_ahead = False
+                            if has_wt and wt_dirty == 0 and wt_head and wt_head != item.head_oid and HEX40_RE.match(wt_head):
+                                with self.lock:
+                                    cached_anc = self.remote_behind_cache.get((wt_head, item.head_oid))
+                                if cached_anc is not None:
+                                    remote_ahead = cached_anc
+                                else:
+                                    anc = check_ancestor_local(repo_root, wt_head, item.head_oid)
+                                    if anc is None:
+                                        anc = fetch_remote_behind(repo_root, wt_head, item.head_oid)
+                                    if anc is not None:
+                                        with self.lock:
+                                            _cache_put(self.remote_behind_cache, (wt_head, item.head_oid), anc)
+                                        remote_ahead = anc
+                            mg, _, reason = evaluate_pr_merge_green(
+                                pr, has_worktree=has_wt, dirty=wt_dirty, head_sha=wt_head, gh_status="ok", remote_ahead=remote_ahead
+                            )
                             if mg != "YES":
                                 skip_reason = reason or "not green"
                         if skip_reason:
@@ -1043,8 +1215,9 @@ def main(argv: list[str] | None = None) -> int:
     use_color = not args.no_color and not args.json and not os.environ.get("NO_COLOR") and sys.stdout.isatty()
     if args.once or args.json:
         gh_s, prs, closed_prs, gh_e = ("offline", [], [], "") if args.offline else fetch_all_prs(repo_root)
+        behind_cache = resolve_remote_behind_for_prs(repo_root, prs, {}) if (gh_s == "ok" and prs) else {}
         sbx_s, tmux = ("off", None) if (args.offline or args.no_sbx) else fetch_tmux_sessions(args.sandbox)[:2]
-        rows = collect_rows(repo_root, prs, gh_s, tmux, closed_prs=closed_prs or [])
+        rows = collect_rows(repo_root, prs, gh_s, tmux, closed_prs=closed_prs or [], remote_behind_cache=behind_cache)
         print(rows_to_json(rows, gh_s, gh_e) if args.json else render_dashboard(rows, now_label=datetime.datetime.now().astimezone().strftime("%H:%M %Z"), local_interval=args.interval, gh_interval=args.gh_interval, gh_age=0.0 if gh_s == "ok" else None, gh_status=gh_s, gh_error=gh_e, sbx_enabled=not args.no_sbx and not args.offline, sbx_status=sbx_s, sbx_sandbox=args.sandbox, tmux_sessions=tmux, use_color=use_color))
         return 0
 

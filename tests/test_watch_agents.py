@@ -1445,7 +1445,7 @@ class WatchAgentsTests(unittest.TestCase):
             )
             with st2.lock:
                 self.assertIn("1 merged, 2 skipped", st2.toast)
-                self.assertIn("#121 CONFLICT", st2.toast)
+                self.assertIn("#121 CI 1/1 CONFL", st2.toast)
                 self.assertIn("#130 parent", st2.toast)
 
             # 3. Cancel mid-batch stops cleanly after current PR
@@ -1854,7 +1854,7 @@ class WatchAgentsTests(unittest.TestCase):
             rows3 = sync_refresh(st)
             self.assertEqual((rows3["wt-merged"].has_worktree, rows3["wt-merged"].merge_green, rows3["wt-merged"].now), (False, "DONE", "MERGED #201"))
             self.assertEqual((rows3["pr-only-closed"].merge_green, rows3["pr-only-closed"].pr_number), ("YES", 205))
-            self.assertEqual(rows3["wt-open"].now, "PR #203 (CONFLICT)")
+            self.assertEqual(rows3["wt-open"].now, "PR #203 (CI 1/1 CONFL)")
             with st.lock:
                 self.assertNotIn(205, st.session_closed)
 
@@ -2150,6 +2150,375 @@ class WatchAgentsTests(unittest.TestCase):
         self.assertNotIn("gh", started)
         st.poll_due(115.5, self.repo, ns)
         self.assertIn("gh", started)
+
+    def test_remote_ahead_local_ancestor_stack_merge_and_fail_closed_negatives(self) -> None:
+        # Stacked pair: stack-parent -> main, stack-child -> stack-parent; both worktrees sit cleanly at an
+        # ancestor commit while remote PR heads point to descendant commits already present in local .git/objects.
+        wt_p = self._add_worktree("stack-parent")
+        p_local, _ = self._commit_file(wt_p, "p.txt", "p1\n", "p1")
+        p_remote, _ = self._commit_file(wt_p, "p.txt", "p2\n", "p2 remote")
+        git(wt_p, "branch", "refs-keep-p-remote", p_remote)
+        git(wt_p, "reset", "--hard", "-q", p_local)
+
+        wt_c = self.repo / ".claude" / "worktrees" / "stack-child"
+        git(self.repo, "worktree", "add", "-q", "-b", "stack-child", str(wt_c), p_remote)
+        c_local, _ = self._commit_file(wt_c, "c.txt", "c1\n", "c1")
+        c_remote, _ = self._commit_file(wt_c, "c.txt", "c2\n", "c2 remote")
+        git(wt_c, "branch", "refs-keep-c-remote", c_remote)
+        git(wt_c, "reset", "--hard", "-q", c_local)
+
+        # check_ancestor_local direct checks
+        self.assertIs(watch.check_ancestor_local(wt_p, p_local, p_remote), True)
+        self.assertIs(watch.check_ancestor_local(wt_p, p_local, p_local), True)
+        self.assertIs(watch.check_ancestor_local(wt_p, p_remote, p_local), False)
+        self.assertIsNone(watch.check_ancestor_local(wt_p, p_local, "f" * 40))
+        self.assertIs(watch.check_ancestor_local(wt_p, "bad", p_remote), False)
+        self.assertIs(watch.check_ancestor_local(wt_p, p_local, "bad"), False)
+
+        pr_p = make_pr(210, branch="stack-parent", head_oid=p_remote)
+        pr_c = make_pr(211, branch="stack-child", head_oid=c_remote) | {"baseRefName": "stack-parent"}
+        rows = watch.collect_rows(self.repo, [pr_p, pr_c], "ok", None)
+        by_b = {r.branch: r for r in rows}
+        self.assertEqual((by_b["stack-parent"].pr, by_b["stack-parent"].merge_green, by_b["stack-parent"].head_oid, by_b["stack-parent"].now), ("[x]", "YES", p_remote, "PR #210 (CI 1/1, pull)"))
+        self.assertEqual((by_b["stack-child"].pr, by_b["stack-child"].merge_green, by_b["stack-child"].head_oid, by_b["stack-child"].now), ("[x]", "YES", c_remote, "PR #211 (CI 1/1, pull)"))
+
+        plan = watch.plan_merge_order(rows, set(), set())
+        self.assertEqual([(r.pr_number, r.head_oid) for r in plan], [(210, p_remote), (211, c_remote)])
+
+        # start_merge_all merges both stacked PRs pinned strictly to remote SHAs
+        orig_single, orig_run, orig_open, orig_closed = watch.fetch_single_pr, watch.run_cmd, watch.fetch_open_prs, watch.fetch_closed_prs
+        try:
+            merged_cmds: list[list[str]] = []
+            def fake_single(_r, num):
+                if num == 210:
+                    return "ok", make_pr(210, branch="stack-parent", head_oid=p_remote), ""
+                if num == 211:
+                    return "ok", make_pr(211, branch="stack-child", head_oid=c_remote) | {"baseRefName": "main"}, ""
+                return "error", None, "unexpected"
+            def fake_run(cmd, cwd=None, timeout=10.0):
+                if cmd and cmd[0] == "git":
+                    return orig_run(cmd, cwd=cwd, timeout=timeout)
+                merged_cmds.append(list(cmd))
+                return 0, '{"merged": true}', ""
+            watch.fetch_single_pr = fake_single
+            watch.run_cmd = fake_run
+            watch.fetch_open_prs = lambda _r: ("ok", [], "")
+            watch.fetch_closed_prs = lambda _r: ("ok", [], "")
+
+            st = watch.LiveState(offline=False, sbx_enabled=False)
+            items = tuple(watch.PendingMerge(r.pr_number, r.branch, r.base_ref, r.head_oid) for r in plan if r.pr_number)
+            st.start_merge_all(items, self.repo, wait_timeout=0.5, poll_interval=0.01)
+            deadline = time.monotonic() + 5.0
+            while st.merge_all_active and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(
+                merged_cmds,
+                [
+                    ["gh", "api", "-X", "PUT", "repos/{owner}/{repo}/pulls/210/merge", "-f", "merge_method=merge", "-f", f"sha={p_remote}"],
+                    ["gh", "api", "-X", "PUT", "repos/{owner}/{repo}/pulls/211/merge", "-f", "merge_method=merge", "-f", f"sha={c_remote}"],
+                ],
+            )
+            with st.lock:
+                self.assertEqual(st.toast, "Merge All done: 2 merged")
+
+            # Fail-closed negatives: dirty worktree at ancestor, local ahead of remote, diverged, invalid SHAs
+            # 1) Dirty worktree at ancestor -> PR [!], MERGE NO, (unpushed), blocked in start_merge_all
+            (wt_p / "p.txt").write_text("dirty-edit\n", encoding="utf-8")
+            r_dirty = next(r for r in watch.collect_rows(self.repo, [pr_p], "ok", None) if r.branch == "stack-parent")
+            self.assertEqual((r_dirty.pr, r_dirty.merge_green, r_dirty.now), ("[!]", "NO", "PR #210 (unpushed)"))
+            self.assertEqual(
+                watch.evaluate_pr_merge_green(pr_p, has_worktree=True, dirty=1, head_sha=p_local, gh_status="ok", remote_ahead=True)[0::2],
+                ("NO", "unpushed"),
+            )
+            self.assertEqual(
+                watch.evaluate_pr_merge_green(pr_p, has_worktree=True, dirty=0, head_sha="short", gh_status="ok", remote_ahead=True)[0::2],
+                ("NO", "unpushed"),
+            )
+            merged_cmds.clear()
+            st_dirty = watch.LiveState(offline=True, sbx_enabled=False)
+            st_dirty.start_merge_all((watch.PendingMerge(210, "stack-parent", "main", p_remote),), self.repo, wait_timeout=0.1, poll_interval=0.01)
+            deadline = time.monotonic() + 5.0
+            while st_dirty.merge_all_active and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(merged_cmds, [])
+            with st_dirty.lock:
+                self.assertIn("#210 unpushed", st_dirty.toast)
+            git(wt_p, "checkout", "--", "p.txt")
+
+            # 2) Clean worktree strictly ahead of remote (unpushed local commit)
+            wt_ahead = self._add_worktree("wt-ahead")
+            a_remote, _ = self._commit_file(wt_ahead, "a.txt", "a1\n", "a1")
+            self._commit_file(wt_ahead, "a.txt", "a2\n", "a2 unpushed")
+            pr_ahead = make_pr(212, branch="wt-ahead", head_oid=a_remote)
+            r_ahead = next(r for r in watch.collect_rows(self.repo, [pr_ahead], "ok", None) if r.branch == "wt-ahead")
+            self.assertEqual((r_ahead.pr, r_ahead.merge_green, r_ahead.now), ("[!]", "NO", "PR #212 (unpushed)"))
+
+            # 3) Clean worktree diverged from remote
+            wt_div = self._add_worktree("wt-div")
+            d_base, _ = self._commit_file(wt_div, "d.txt", "d0\n", "d0")
+            d_remote, _ = self._commit_file(wt_div, "d.txt", "d-rem\n", "d remote")
+            git(wt_div, "branch", "refs-keep-d-remote", d_remote)
+            git(wt_div, "reset", "--hard", "-q", d_base)
+            self._commit_file(wt_div, "d.txt", "d-loc\n", "d local diverged")
+            pr_div = make_pr(213, branch="wt-div", head_oid=d_remote)
+            r_div = next(r for r in watch.collect_rows(self.repo, [pr_div], "ok", None) if r.branch == "wt-div")
+            self.assertEqual((r_div.pr, r_div.merge_green, r_div.now), ("[!]", "NO", "PR #213 (unpushed)"))
+
+            watch.fetch_single_pr = lambda _r, num: ("ok", pr_ahead if num == 212 else pr_div, "")
+            merged_cmds.clear()
+            st_bad = watch.LiveState(offline=True, sbx_enabled=False)
+            st_bad.start_merge_all(
+                (watch.PendingMerge(212, "wt-ahead", "main", a_remote), watch.PendingMerge(213, "wt-div", "main", d_remote)),
+                self.repo, wait_timeout=0.1, poll_interval=0.01,
+            )
+            deadline = time.monotonic() + 5.0
+            while st_bad.merge_all_active and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(merged_cmds, [])
+            with st_bad.lock:
+                self.assertIn("#212 unpushed", st_bad.toast)
+                self.assertIn("#213 unpushed", st_bad.toast)
+        finally:
+            watch.fetch_single_pr = orig_single
+            watch.run_cmd = orig_run
+            watch.fetch_open_prs = orig_open
+            watch.fetch_closed_prs = orig_closed
+
+    def test_fetch_remote_behind_cache_live_state_and_merge_all_remote_only(self) -> None:
+        # _cache_put FIFO eviction
+        c: dict[tuple[str, str], bool] = {}
+        watch._cache_put(c, ("a", "1"), True, max_size=2)
+        watch._cache_put(c, ("b", "2"), False, max_size=2)
+        watch._cache_put(c, ("c", "3"), True, max_size=2)
+        self.assertEqual(list(c.keys()), [("b", "2"), ("c", "3")])
+
+        sha_l, sha_r = "a" * 40, "b" * 40
+        self.assertIs(watch.fetch_remote_behind(self.repo, "bad", sha_r), False)
+        self.assertIs(watch.fetch_remote_behind(self.repo, sha_l, "bad"), False)
+        self.assertIs(watch.fetch_remote_behind(self.repo, sha_l, sha_l), True)
+
+        orig_run = watch.run_cmd
+        try:
+            cases = [
+                ((0, '{"status": "ahead"}', ""), True),
+                ((0, '{"status": "identical"}', ""), True),
+                ((0, '{"status": "behind"}', ""), False),
+                ((0, '{"status": "diverged"}', ""), False),
+                ((0, '{"status": "weird"}', ""), None),
+                ((0, "not-json", ""), None),
+                ((1, '{"message": "Not Found", "status": "404"}', "gh: Not Found (HTTP 404)"), False),
+                ((1, '{"message": "No common ancestor between a and b"}', "gh: HTTP 404"), False),
+                ((1, "", "gh: HTTP 404"), False),
+                ((1, '{"message": "Internal Server Error", "status": "500"}', "gh: HTTP 500"), None),
+                ((1, '{"message": "API rate limit exceeded"}', "gh: HTTP 403"), None),
+                ((127, "", "sh: gh: not found"), None),
+            ]
+            for resp, expected in cases:
+                watch.run_cmd = lambda _cmd, cwd=None, timeout=10.0, r=resp: r
+                self.assertIs(watch.fetch_remote_behind(self.repo, sha_l, sha_r), expected, repr(resp))
+        finally:
+            watch.run_cmd = orig_run
+
+        # LiveState gh worker resolves & caches remote-only SHA (missing from local .git/objects);
+        # start_local_fetch then shows MERGE: YES without invoking fetch_remote_behind!
+        wt = self._add_worktree("s134-remote-only")
+        local_sha, _ = self._commit_file(wt, "r.txt", "v1\n", "v1")
+        remote_only_sha = "d" * 40  # absent from local .git/objects -> check_ancestor_local returns None
+        self.assertIsNone(watch.check_ancestor_local(wt, local_sha, remote_only_sha))
+        pr_rem = make_pr(134, branch="s134-remote-only", head_oid=remote_only_sha)
+
+        orig_open, orig_closed, orig_fetch_rb, orig_single = watch.fetch_open_prs, watch.fetch_closed_prs, watch.fetch_remote_behind, watch.fetch_single_pr
+        try:
+            # 1) Transient error (None) must NOT poison cache and fails closed to MERGE: NO (unpushed)
+            rb_calls: list[tuple[str, str]] = []
+            def rb_transient(_root, l_sha, r_sha):
+                rb_calls.append((l_sha, r_sha))
+                return None
+            watch.fetch_open_prs = lambda _r: ("ok", [pr_rem], "")
+            watch.fetch_closed_prs = lambda _r: ("ok", [], "")
+            watch.fetch_remote_behind = rb_transient
+
+            st = watch.LiveState(offline=False, sbx_enabled=False)
+            st.start_fetch("gh", self.repo)
+            deadline = time.monotonic() + 5.0
+            while st.gh_fetching and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(rb_calls, [(local_sha, remote_only_sha)])
+            with st.lock:
+                self.assertEqual(st.remote_behind_cache, {})
+            st.start_local_fetch(self.repo)
+            while st.local_fetching and time.monotonic() < deadline:
+                time.sleep(0.01)
+            with st.lock:
+                r_fail = next(r for r in st.rows if r.branch == "s134-remote-only")
+                self.assertEqual((r_fail.pr, r_fail.merge_green, r_fail.now), ("[!]", "NO", "PR #134 (unpushed)"))
+
+            # 2) Subsequent gh refresh succeeds -> caches True -> local refresh uses cache with 0 fetch_remote_behind calls!
+            rb_calls.clear()
+            def rb_ok(_root, l_sha, r_sha):
+                rb_calls.append((l_sha, r_sha))
+                return True
+            watch.fetch_remote_behind = rb_ok
+            st.start_fetch("gh", self.repo)
+            while st.gh_fetching and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(rb_calls, [(local_sha, remote_only_sha)])
+            with st.lock:
+                self.assertEqual(st.remote_behind_cache.get((local_sha, remote_only_sha)), True)
+
+            # Assert local refresh NEVER calls fetch_remote_behind
+            watch.fetch_remote_behind = lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("local refresh must not call gh"))
+            st.start_local_fetch(self.repo)
+            while st.local_fetching and time.monotonic() < deadline:
+                time.sleep(0.01)
+            with st.lock:
+                r_ok = next(r for r in st.rows if r.branch == "s134-remote-only")
+                self.assertEqual((r_ok.pr, r_ok.merge_green, r_ok.head_oid, r_ok.now), ("[x]", "YES", remote_only_sha, "PR #134 (CI 1/1, pull)"))
+
+            # 3) start_merge_all with cold cache resolves remote-only SHA via fetch_remote_behind, caches it, and merges!
+            merged_cmds: list[list[str]] = []
+            watch.fetch_remote_behind = rb_ok
+            watch.fetch_single_pr = lambda _r, num: ("ok", pr_rem, "") if num == 134 else ("error", None, "bad")
+            def fake_run_merge(cmd, cwd=None, timeout=10.0):
+                if cmd and cmd[0] == "git":
+                    return orig_run(cmd, cwd=cwd, timeout=timeout)
+                merged_cmds.append(list(cmd))
+                return 0, '{"merged": true}', ""
+            watch.run_cmd = fake_run_merge
+            st2 = watch.LiveState(offline=True, sbx_enabled=False)
+            st2.start_merge_all((watch.PendingMerge(134, "s134-remote-only", "main", remote_only_sha),), self.repo, wait_timeout=0.1, poll_interval=0.01)
+            deadline = time.monotonic() + 5.0
+            while st2.merge_all_active and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(
+                merged_cmds,
+                [["gh", "api", "-X", "PUT", "repos/{owner}/{repo}/pulls/134/merge", "-f", "merge_method=merge", "-f", f"sha={remote_only_sha}"]],
+            )
+            with st2.lock:
+                self.assertEqual(st2.remote_behind_cache.get((local_sha, remote_only_sha)), True)
+                self.assertEqual(st2.toast, "Merge All done: 1 merged")
+        finally:
+            watch.fetch_open_prs = orig_open
+            watch.fetch_closed_prs = orig_closed
+            watch.fetch_remote_behind = orig_fetch_rb
+            watch.fetch_single_pr = orig_single
+            watch.run_cmd = orig_run
+
+    def test_post_merge_behind_remote_transition_and_closed_no_ancestor_fallback(self) -> None:
+        # 1) Local ancestor path: worktree at local_sha, merged PR headRefOid is local descendant_sha -> DONE!
+        wt_loc = self._add_worktree("s140-behind-local")
+        loc_sha, _ = self._commit_file(wt_loc, "a.txt", "v1\n", "v1")
+        desc_sha, _ = self._commit_file(wt_loc, "a.txt", "v2\n", "v2 remote")
+        git(wt_loc, "branch", "refs-keep-140-desc", desc_sha)
+        git(wt_loc, "reset", "--hard", "-q", loc_sha)
+
+        # 2) remote_behind_cache path: worktree at loc_sha2, merged PR has remote_only_sha not in local git objects
+        wt_rem = self._add_worktree("s141-behind-cached")
+        loc_sha2, _ = self._commit_file(wt_rem, "b.txt", "v1\n", "v1")
+        rem_only = "e" * 40
+
+        # 3) CLOSED (unmerged) PR MUST NOT ancestor-match (neither via local git nor remote_behind_cache)!
+        wt_clsd = self._add_worktree("s142-closed-no-anc")
+        loc_sha3, _ = self._commit_file(wt_clsd, "c.txt", "v1\n", "v1")
+        desc_sha3, _ = self._commit_file(wt_clsd, "c.txt", "v2\n", "v2")
+        git(wt_clsd, "branch", "refs-keep-142-desc", desc_sha3)
+        git(wt_clsd, "reset", "--hard", "-q", loc_sha3)
+
+        closed_prs = [
+            make_closed_pr(140, branch="s140-behind-local", title="Behind loc (#140)", head_oid=desc_sha, state="MERGED"),
+            make_closed_pr(141, branch="s141-behind-cached", title="Behind rem (#141)", head_oid=rem_only, state="MERGED"),
+            make_closed_pr(142, branch="s142-closed-no-anc", title="Closed (#142)", head_oid=desc_sha3, state="CLOSED", merged_at=None),
+        ]
+        cache = {(loc_sha2, rem_only): True, (loc_sha3, desc_sha3): True}
+        rows = watch.collect_rows(self.repo, [], "ok", None, closed_prs=closed_prs, remote_behind_cache=cache)
+        by_b = {r.branch: r for r in rows}
+
+        self.assertEqual((by_b["s140-behind-local"].code, by_b["s140-behind-local"].pr, by_b["s140-behind-local"].merge_green, by_b["s140-behind-local"].now), ("[x]", "[x]", "DONE", "MERGED #140 (rm wt)"))
+        self.assertEqual((by_b["s141-behind-cached"].code, by_b["s141-behind-cached"].pr, by_b["s141-behind-cached"].merge_green, by_b["s141-behind-cached"].now), ("[x]", "[x]", "DONE", "MERGED #141 (rm wt)"))
+        # CLOSED unmerged does NOT ancestor-match!
+        self.assertEqual((by_b["s142-closed-no-anc"].pr, by_b["s142-closed-no-anc"].pr_number, by_b["s142-closed-no-anc"].merge_green), ("[ ]", None, "NO"))
+
+        # Dirty edit or new commit on behind-remote merged worktrees clears DONE fail-closed
+        (wt_loc / "a.txt").write_text("dirty\n", encoding="utf-8")
+        self._commit_file(wt_rem, "b.txt", "new-local\n", "new local commit")
+        rows_after = {r.branch: r for r in watch.collect_rows(self.repo, [], "ok", None, closed_prs=closed_prs, remote_behind_cache=cache)}
+        self.assertEqual((rows_after["s140-behind-local"].pr_number, rows_after["s140-behind-local"].merge_green), (None, "NO"))
+        self.assertEqual((rows_after["s141-behind-cached"].pr_number, rows_after["s141-behind-cached"].merge_green), (None, "NO"))
+
+    def test_ci_conflict_labels_row_grouping_merged_header_and_classify_strict(self) -> None:
+        # Tightened classify_closed_pr: non-CLOSED/MERGED state with mergedAt returns None
+        self.assertIsNone(watch.classify_closed_pr({"state": "UNKNOWN", "mergedAt": "2026-12-11T20:00:00Z"}))
+        self.assertEqual(watch.classify_closed_pr({"state": "CLOSED", "mergedAt": "2026-12-11T20:00:00Z"}), "MERGED")
+        self.assertEqual(watch.classify_closed_pr({"state": "CLOSED", "mergedAt": None}), "CLOSED")
+
+        # Green-CI conflict vs non-green conflict
+        sha = "a" * 40
+        g_self = {"__typename": "CheckRun", "name": "self-check", "status": "COMPLETED", "conclusion": "SUCCESS"}
+        g_two = {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"}
+        g_three = {"__typename": "CheckRun", "name": "unit", "status": "COMPLETED", "conclusion": "NEUTRAL"}
+        pr_green_confl = make_pr(120, branch="pr-confl-green", head_oid=sha, mergeable="CONFLICTING", rollup=[g_self, g_two, g_three])
+        self.assertEqual(
+            watch.evaluate_pr_merge_green(pr_green_confl, has_worktree=False, dirty=0, head_sha="", gh_status="ok"),
+            ("NO", "CI 3/3", "CI 3/3 CONFL"),
+        )
+        for label, bad_rollup in (
+            ("failing", [g_self, {"__typename": "CheckRun", "name": "unit", "status": "COMPLETED", "conclusion": "FAILURE"}]),
+            ("pending", [g_self, {"__typename": "CheckRun", "name": "unit", "status": "IN_PROGRESS", "conclusion": ""}]),
+            ("empty", []),
+            ("no_self_check", [g_two, g_three]),
+        ):
+            pr_bad = make_pr(121, branch="pr-confl-bad", head_oid=sha, mergeable="CONFLICTING", rollup=bad_rollup)
+            self.assertEqual(
+                watch.evaluate_pr_merge_green(pr_bad, has_worktree=False, dirty=0, head_sha="", gh_status="ok")[2],
+                "CONFLICT",
+                label,
+            )
+
+        # Row grouping: active/open worktrees & PRs -> DONE -> CLSD (preserving relative order within each group)
+        wt_done = self._add_worktree("a-done-wt")
+        h_done, _ = self._commit_file(wt_done, "a.txt", "1\n", "1")
+        wt_clsd = self._add_worktree("b-clsd-wt")
+        h_clsd, _ = self._commit_file(wt_clsd, "b.txt", "1\n", "1")
+        wt_act = self._add_worktree("z-active-wt")
+        self._commit_file(wt_act, "z.txt", "1\n", "1")
+        closed_prs = [
+            make_closed_pr(10, branch="a-done-wt", head_oid=h_done, state="MERGED"),
+            make_closed_pr(11, branch="b-clsd-wt", head_oid=h_clsd, state="CLOSED", merged_at=None),
+        ]
+        pr_bad_confl = make_pr(121, branch="pr-confl-bad", head_oid=sha, mergeable="CONFLICTING", rollup=[g_two])
+        rows = watch.collect_rows(
+            self.repo, [pr_green_confl, pr_bad_confl], "ok", None,
+            closed_prs=closed_prs,
+            session_merged={12: ("m-pr-only", sha, "")},
+            session_closed={13: ("c-pr-only", sha, "")},
+        )
+        self.assertEqual(
+            [r.branch for r in rows],
+            ["z-active-wt", "pr-confl-green", "pr-confl-bad", "a-done-wt", "m-pr-only", "b-clsd-wt", "c-pr-only"],
+        )
+        by_b = {r.branch: r for r in rows}
+        self.assertEqual(by_b["pr-confl-green"].now, "PR #120 (CI 3/3 CONFL)")
+        self.assertEqual(by_b["pr-confl-bad"].now, "PR #121 (CONFLICT)")
+
+        # Header consistency when merged_prs contains an open row in the single tick before local refresh
+        single_tick_rows = [
+            watch.AgentRow("s1", "b1", "#1", True, "[x]", "[x]", "[x]", "[x]", "[x]", 1, "YES", "PR #120 (CI 3/3, pull)", 120, base_ref="main", head_oid=sha),
+            watch.AgentRow("s2", "b2", "#2", True, "[*]", "[x]", "[x]", "[x]", "[x]", 1, "YES", "PR #124 (CI 1/1)", 124, base_ref="main", head_oid=sha),
+            by_b["pr-confl-green"],
+            by_b["a-done-wt"],
+            by_b["b-clsd-wt"],
+        ]
+        out = watch.render_dashboard(
+            single_tick_rows, now_label="03:10:00 UTC", gh_status="ok", gh_age=1.0,
+            interactive=True, use_color=False, merged_prs={124},
+        )
+        self.assertEqual({len(ln) for ln in out.splitlines()}, {116}, out)
+        # 5 total: #120 (open+green), #124 (in merged_prs -> counted as MERGED, excluded from PR OPEN/MERGE GREEN/ACTIVE!),
+        # #120 confl (open, not green), #10 (DONE), #11 (CLSD) => 2/5 PR OPEN | 1/5 MERGE GREEN | 2 MERGED (no ACTIVE!)
+        self.assertIn("2/5 PR OPEN  |  1/5 MERGE GREEN  |  2 MERGED", out)
+        self.assertNotIn("ACTIVE", out)
+        self.assertIn("PR #120 (CI 3/3, pull)", out)
+        self.assertIn("PR #120 (CI 3/3 CONFL)", out)
 
 
 if __name__ == "__main__":
