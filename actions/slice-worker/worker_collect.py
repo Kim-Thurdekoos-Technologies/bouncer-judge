@@ -44,6 +44,80 @@ CUTOVER_SLICE_PATH = "issues/done-when-activation/04-pin-caller-workflow.md"
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 DEFAULT_MUTANTS_TIMEOUT_SECONDS = 300
+MUTANT_COUNT_KEYS = ("viable", "caught", "missed", "unviable", "timeout", "build_error")
+ALLOWED_MUTANT_OUTCOMES = frozenset({"CaughtMutant", "MissedMutant", "Unviable", "Timeout", "BuildError"})
+
+
+def _empty_mutant_counts(**overrides: int) -> dict[str, int]:
+    counts = {k: 0 for k in MUTANT_COUNT_KEYS}
+    counts.update(overrides)
+    return counts
+
+
+def _sanitize_mutant_counts(raw: dict[str, Any] | None) -> dict[str, int]:
+    counts = _empty_mutant_counts()
+    if raw is None:
+        return counts
+    if not isinstance(raw, dict):
+        raise WorkerError("mutant counts entry must be an object")
+    extra = set(raw.keys()) - set(MUTANT_COUNT_KEYS)
+    if extra:
+        raise WorkerError(f"mutant counts contains unsupported keys: {sorted(extra)}")
+    for key in MUTANT_COUNT_KEYS:
+        val = raw.get(key, 0)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise WorkerError(f"invalid mutant count for {key!r}: {val!r}")
+        counts[key] = val
+    return counts
+
+
+def _sanitize_mutant_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep strictly allowlisted scalar/selector fields so patch diffs never enter evidence."""
+    clean: list[dict[str, Any]] = []
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        outcome = str(rec.get("outcome", ""))
+        if outcome == "Failure" or outcome not in ALLOWED_MUTANT_OUTCOMES:
+            outcome = "BuildError"
+        failed_tests = [str(t) for t in rec.get("failed_tests", []) if str(t)]
+        clean.append(
+            {
+                "outcome": outcome,
+                "failed_tests": failed_tests,
+                "assertion_reached": bool(rec.get("assertion_reached", False)),
+            }
+        )
+    return clean
+
+
+def summarize_mutant_records(selector: str, mutant_records: list[dict[str, Any]]) -> dict[str, int]:
+    """Derive per-selector mutant counts from sanitized mutation records."""
+    counts = _empty_mutant_counts()
+    for rec in mutant_records:
+        if not isinstance(rec, dict):
+            continue
+        outcome = str(rec.get("outcome", ""))
+        if outcome == "Unviable":
+            counts["unviable"] += 1
+        elif outcome in ("BuildError", "Failure"):
+            counts["build_error"] += 1
+        elif outcome == "Timeout":
+            counts["timeout"] += 1
+            counts["viable"] += 1
+        elif outcome == "MissedMutant":
+            counts["missed"] += 1
+            counts["viable"] += 1
+        elif outcome == "CaughtMutant":
+            counts["viable"] += 1
+            failed_tests = [str(t) for t in rec.get("failed_tests", [])]
+            if selector in failed_tests and bool(rec.get("assertion_reached", False)):
+                counts["caught"] += 1
+            else:
+                counts["missed"] += 1
+        else:
+            counts["build_error"] += 1
+    return counts
 
 
 class WorkerError(ValueError):
@@ -185,41 +259,60 @@ def _test_failed_in_log(log_text: str, full_name: str) -> tuple[bool, bool]:
     return True, False
 
 
-def parse_cargo_mutants_outcomes(
+def parse_cargo_mutants_outcomes_with_counts(
     mutants_out_dir: Path,
     selectors_to_full_names: dict[str, str],
-) -> dict[str, list[dict[str, Any]]]:
-    """Parse cargo-mutants `outcomes.json` and mutant logs into per-selector mutation records."""
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, dict[str, int]]]:
+    """Parse cargo-mutants `outcomes.json` into per-selector records and counts without patch diffs."""
     outcomes_path = mutants_out_dir / "outcomes.json"
     if not outcomes_path.is_file():
-        return {}
+        return {}, {}
     try:
         data = json.loads(outcomes_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return {}
+        return {}, {}
 
     outcomes = data.get("outcomes")
     if not isinstance(outcomes, list):
-        return {}
+        return {}, {}
 
+    resolved_out = mutants_out_dir.resolve()
     caught_by_sel: dict[str, list[dict[str, Any]]] = {sel: [] for sel in selectors_to_full_names}
+    counts_by_sel: dict[str, dict[str, int]] = {
+        sel: _empty_mutant_counts() for sel in selectors_to_full_names
+    }
     non_caught: list[dict[str, Any]] = []
 
     for entry in outcomes:
         if not isinstance(entry, dict):
             continue
         scenario = entry.get("scenario")
+        summary = str(entry.get("summary", ""))
+        if scenario == "Baseline":
+            if summary and summary != "Success":
+                for sel in selectors_to_full_names:
+                    counts_by_sel[sel]["build_error"] += 1
+                non_caught.append(
+                    {"outcome": "BuildError", "failed_tests": [], "assertion_reached": False}
+                )
+            continue
         if not isinstance(scenario, dict) or "Mutant" not in scenario:
             continue
-        summary = str(entry.get("summary", ""))
         if summary == "CaughtMutant":
+            for sel in selectors_to_full_names:
+                counts_by_sel[sel]["viable"] += 1
             rel_log = str(entry.get("log_path", "")).strip()
-            log_path = mutants_out_dir / rel_log if rel_log else None
-            if log_path is None or not log_path.is_file():
-                continue
-            try:
-                log_text = log_path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
+            log_text: str | None = None
+            if rel_log:
+                candidate_log = (mutants_out_dir / rel_log).resolve()
+                if candidate_log.is_relative_to(resolved_out) and candidate_log.is_file():
+                    try:
+                        log_text = candidate_log.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        log_text = None
+            if log_text is None:
+                for sel in selectors_to_full_names:
+                    counts_by_sel[sel]["missed"] += 1
                 continue
             for sel, full_name in selectors_to_full_names.items():
                 failed, assertion_reached = _test_failed_in_log(log_text, full_name)
@@ -231,15 +324,26 @@ def parse_cargo_mutants_outcomes(
                             "assertion_reached": assertion_reached,
                         }
                     )
-        elif summary in ("MissedMutant", "Unviable", "Timeout", "Failure"):
-            mapped = "BuildError" if summary == "Failure" else summary
-            non_caught.append(
-                {
-                    "outcome": mapped,
-                    "failed_tests": [],
-                    "assertion_reached": False,
-                }
-            )
+                    if assertion_reached:
+                        counts_by_sel[sel]["caught"] += 1
+                    else:
+                        counts_by_sel[sel]["missed"] += 1
+                else:
+                    counts_by_sel[sel]["missed"] += 1
+        elif summary in ("MissedMutant", "Unviable", "Timeout"):
+            inc_keys = {
+                "MissedMutant": ("viable", "missed"),
+                "Unviable": ("unviable",),
+                "Timeout": ("viable", "timeout"),
+            }[summary]
+            for sel in selectors_to_full_names:
+                for k in inc_keys:
+                    counts_by_sel[sel][k] += 1
+            non_caught.append({"outcome": summary, "failed_tests": [], "assertion_reached": False})
+        else:
+            for sel in selectors_to_full_names:
+                counts_by_sel[sel]["build_error"] += 1
+            non_caught.append({"outcome": "BuildError", "failed_tests": [], "assertion_reached": False})
 
     results: dict[str, list[dict[str, Any]]] = {}
     for sel in selectors_to_full_names:
@@ -249,6 +353,15 @@ def parse_cargo_mutants_outcomes(
             results[sel] = non_caught[:5]
         else:
             results[sel] = []
+    return results, counts_by_sel
+
+
+def parse_cargo_mutants_outcomes(
+    mutants_out_dir: Path,
+    selectors_to_full_names: dict[str, str],
+) -> dict[str, list[dict[str, Any]]]:
+    """Parse cargo-mutants `outcomes.json` and mutant logs into per-selector mutation records."""
+    results, _ = parse_cargo_mutants_outcomes_with_counts(mutants_out_dir, selectors_to_full_names)
     return results
 
 
@@ -259,12 +372,12 @@ def _collect_rust_mutations(
     selectors_to_full_names: dict[str, str],
     env: dict[str, str],
     timeout_seconds: int = DEFAULT_MUTANTS_TIMEOUT_SECONDS,
-) -> dict[str, list[dict[str, Any]]]:
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, dict[str, int]]]:
     """Run cargo-mutants against changed Rust lines using nextest without fail-fast."""
     if not selectors_to_full_names:
-        return {}
+        return {}, {}
     if shutil.which("cargo-mutants", path=env.get("PATH")) is None:
-        return {}
+        return {}, {}
 
     with tempfile.TemporaryDirectory(prefix="slice-mutants-") as tmp_str:
         tmp = Path(tmp_str)
@@ -279,7 +392,10 @@ def _collect_rust_mutations(
                 text=True,
             )
             if diff_proc.returncode != 0 or not diff_proc.stdout.strip():
-                return {sel: [] for sel in selectors_to_full_names}
+                return (
+                    {sel: [] for sel in selectors_to_full_names},
+                    {sel: _empty_mutant_counts() for sel in selectors_to_full_names},
+                )
             diff_path = tmp / "pr.diff"
             diff_path.write_text(diff_proc.stdout, encoding="utf-8")
 
@@ -321,12 +437,27 @@ def _collect_rust_mutations(
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.communicate()
-            return {
-                sel: [{"outcome": "Timeout", "failed_tests": [], "assertion_reached": False}]
-                for sel in selectors_to_full_names
-            }
+            rec = [{"outcome": "Timeout", "failed_tests": [], "assertion_reached": False}]
+            return (
+                {sel: list(rec) for sel in selectors_to_full_names},
+                {sel: _empty_mutant_counts(viable=1, timeout=1) for sel in selectors_to_full_names},
+            )
 
-        return parse_cargo_mutants_outcomes(out_parent / "mutants.out", selectors_to_full_names)
+        results, counts = parse_cargo_mutants_outcomes_with_counts(
+            out_parent / "mutants.out", selectors_to_full_names
+        )
+        if not results and not counts:
+            if proc.returncode != 0:
+                rec = [{"outcome": "BuildError", "failed_tests": [], "assertion_reached": False}]
+                return (
+                    {sel: list(rec) for sel in selectors_to_full_names},
+                    {sel: _empty_mutant_counts(build_error=1) for sel in selectors_to_full_names},
+                )
+            return (
+                {sel: [] for sel in selectors_to_full_names},
+                {sel: _empty_mutant_counts() for sel in selectors_to_full_names},
+            )
+        return results, counts
 
 
 def collect_worker_evidence(
@@ -341,6 +472,7 @@ def collect_worker_evidence(
     selectors: list[str],
     selector_commands: dict[str, list[str]] | None = None,
     rust_mutations_by_selector: dict[str, list[dict[str, Any]]] | None = None,
+    rust_mutant_counts_by_selector: dict[str, dict[str, int]] | None = None,
     changed_paths: list[str] | None = None,
     deleted_paths: list[str] | None = None,
     commit_messages: list[str] | None = None,
@@ -438,16 +570,43 @@ def collect_worker_evidence(
         )
 
     if rust_mutations_by_selector is not None:
-        final_mutations = rust_mutations_by_selector
+        final_mutations = {
+            sel: _sanitize_mutant_records(list(recs))
+            for sel, recs in rust_mutations_by_selector.items()
+        }
+        if rust_mutant_counts_by_selector is not None:
+            final_mutant_counts = {
+                sel: _sanitize_mutant_counts(cnts)
+                for sel, cnts in rust_mutant_counts_by_selector.items()
+            }
+        else:
+            final_mutant_counts = {
+                sel: summarize_mutant_records(sel, recs)
+                for sel, recs in final_mutations.items()
+            }
     elif passed_rust_selectors:
-        final_mutations = _collect_rust_mutations(
+        raw_mutations, raw_counts = _collect_rust_mutations(
             candidate_dir=candidate_dir,
             base_sha=base_sha,
             selectors_to_full_names=passed_rust_selectors,
             env=env,
         )
+        final_mutations = {
+            sel: _sanitize_mutant_records(recs) for sel, recs in raw_mutations.items()
+        }
+        final_mutant_counts = {
+            sel: _sanitize_mutant_counts(cnts) for sel, cnts in raw_counts.items()
+        }
     else:
         final_mutations = {}
+        final_mutant_counts = (
+            {
+                sel: _sanitize_mutant_counts(cnts)
+                for sel, cnts in rust_mutant_counts_by_selector.items()
+            }
+            if rust_mutant_counts_by_selector is not None
+            else {}
+        )
 
     binding = compute_collector_binding(
         run_id=run_id,
@@ -470,6 +629,7 @@ def collect_worker_evidence(
         "commit_messages": list(commit_messages or []),
         "selectors": selector_results,
         "rust_mutations_by_selector": final_mutations,
+        "rust_mutant_counts_by_selector": final_mutant_counts,
         "trusted_collector_signature": binding,
     }
 
@@ -659,6 +819,12 @@ def main() -> int:
         print(
             f"slice-worker: item={it['item']} status={it['status']} "
             f"tests={tests} attempts={it['attempt_count']}"
+        )
+    for sel, counts in sorted(res["evidence"].get("rust_mutant_counts_by_selector", {}).items()):
+        print(
+            f"slice-worker: mutants selector={sel} "
+            f"viable={counts['viable']} caught={counts['caught']} missed={counts['missed']} "
+            f"unviable={counts['unviable']} timeout={counts['timeout']} build_error={counts['build_error']}"
         )
     return 0
 
