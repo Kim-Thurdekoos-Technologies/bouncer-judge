@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verifies Cargo.toml lint/safety policy, crate lint inheritance, shadow configs, and ci.yml parity."""
+"""Verifies Cargo.toml lint/safety policy, crate lint inheritance, shadow configs, workflow allowlist, and ci.yml parity."""
 
 from __future__ import annotations
 
@@ -286,7 +286,73 @@ def check_cargo_policy(judge_dir: Path) -> bool:
     return ok
 
 
+def check_workflows_dir(judge_dir: Path) -> bool:
+    workflows_dir = Path(".github/workflows")
+    if Path(".github").is_symlink() or workflows_dir.is_symlink():
+        # Already reported by check_shadow_configs(); never traverse a symlinked ancestor.
+        return False
+    if not workflows_dir.exists():
+        # Missing .github/workflows/ci.yml is reported by check_caller_workflow().
+        return False
+    if not workflows_dir.is_dir():
+        fail("UNKNOWN    .github/workflows  (expected a directory)")
+        return False
+
+    allowed_workflows: set[str] = {".github/workflows/ci.yml"}
+    judge_workflows_dir = judge_dir / "files" / ".github" / "workflows"
+    if judge_workflows_dir.is_dir() and not judge_workflows_dir.is_symlink():
+        for root, dirs, files in os.walk(judge_workflows_dir, topdown=True, followlinks=False):
+            dirs.sort()
+            root_path = Path(root)
+            for name in sorted(files):
+                candidate = root_path / name
+                if candidate.is_symlink() or not candidate.is_file():
+                    continue
+                rel = candidate.relative_to(judge_dir / "files").as_posix()
+                allowed_workflows.add(rel)
+
+    ok = True
+    for root, dirs, files in os.walk(workflows_dir, topdown=True, followlinks=False):
+        root_path = Path(root)
+        next_dirs: list[str] = []
+        for name in sorted(dirs):
+            entry = root_path / name
+            rel = entry.as_posix()
+            if entry.is_symlink():
+                fail(f"SYMLINK    {rel}  (symbolic link inside .github/workflows is not allowed)")
+                ok = False
+            else:
+                next_dirs.append(name)
+        dirs[:] = next_dirs
+
+        if root_path != workflows_dir and not next_dirs and not files:
+            fail(f"UNKNOWN    {root_path.as_posix()}  (unexpected subdirectory inside .github/workflows is not allowed)")
+            ok = False
+
+        for name in sorted(files):
+            entry = root_path / name
+            rel = entry.as_posix()
+            if entry.is_symlink():
+                fail(f"SYMLINK    {rel}  (symbolic link inside .github/workflows is not allowed)")
+                ok = False
+            elif not entry.is_file():
+                fail(f"UNKNOWN    {rel}  (non-regular file inside .github/workflows is not allowed)")
+                ok = False
+            elif rel not in allowed_workflows:
+                fail(
+                    f"UNKNOWN    {rel}  (unknown workflow file; only ci.yml and judge-copied workflows are allowed)"
+                )
+                ok = False
+
+    if ok:
+        print("judge: same       .github/workflows allowlist (no unknown or symlinked workflows)")
+    return ok
+
+
 def check_caller_workflow(judge_dir: Path) -> bool:
+    if Path(".github").is_symlink() or Path(".github/workflows").is_symlink():
+        return False
+
     template_path = judge_dir / "templates" / "ci.yml.template"
     template = template_path.read_text(encoding="utf-8")
     marker = "__JUDGE_SHA__"
@@ -295,11 +361,18 @@ def check_caller_workflow(judge_dir: Path) -> bool:
         return False
 
     caller = Path(".github/workflows/ci.yml")
-    if caller.is_symlink() or not caller.is_file():
-        fail("MISSING    .github/workflows/ci.yml  (missing or symbolic link)")
+    if caller.is_symlink():
+        fail("SYMLINK    .github/workflows/ci.yml  (symbolic link is not allowed)")
+        return False
+    if not caller.is_file():
+        fail("MISSING    .github/workflows/ci.yml  (missing caller workflow)")
         return False
 
-    actual = caller.read_text(encoding="utf-8")
+    try:
+        actual = caller.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        fail(f"DIFFERENT  .github/workflows/ci.yml  (invalid UTF-8: {exc})")
+        return False
     prefix, suffix = template.split(marker, 1)
     pattern = re.compile(rf"\A{re.escape(prefix)}([0-9a-f]{{40}}){re.escape(suffix)}\Z")
     match = pattern.match(actual)
@@ -324,8 +397,9 @@ def main() -> int:
     judge_dir = Path(sys.argv[1])
     shadow_ok = check_shadow_configs()
     cargo_ok = check_cargo_policy(judge_dir)
+    workflows_ok = check_workflows_dir(judge_dir)
     caller_ok = check_caller_workflow(judge_dir)
-    return 0 if (shadow_ok and cargo_ok and caller_ok) else 1
+    return 0 if (shadow_ok and cargo_ok and workflows_ok and caller_ok) else 1
 
 
 if __name__ == "__main__":
