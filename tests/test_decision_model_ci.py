@@ -81,7 +81,7 @@ SAMPLE_DIFF = {
 SAMPLE_MUTANT = {
     "mutant_id": "m-001",
     "file_path": "crates/core/src/retry.rs",
-    "mutant_diff": "- 100 << attempt.min(2)\n+ 100 << attempt.min(2)",
+    "mutant_diff": "- 100 << attempt.min(2)\n+ 100 << attempt.min(3)",
     "enclosing_function": "pub fn backoff_ms(attempt: u32) -> u64 { 100 << attempt.min(2) }",
     "relevant_tests": ["#[test] fn retries_on_503() { assert_eq!(backoff_ms(0), 100); }"],
 }

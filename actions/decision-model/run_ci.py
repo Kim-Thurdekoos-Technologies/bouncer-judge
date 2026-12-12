@@ -108,9 +108,16 @@ def _mutant_triage_consensus_details(
         notice = RETENTION_HARD_STOP_NOTICE
     elif mutant_res is not None and mutant_res.short_circuited:
         mode = "short_circuit"
-        notice = "zero surviving mutants; deterministic short-circuit"
+        notice = (
+            "zero surviving mutants; deterministic short-circuit"
+            if not mutant_res.mutants
+            else "deterministic pre-filter short-circuit"
+        )
     elif mutant_res is not None and mutant_res.mutants:
-        mutants = mutant_res.mutants
+        mutants = [
+            m for m in mutant_res.mutants
+            if getattr(m, "decision_source", "glide_choice") != "deterministic_prefilter"
+        ]
         mode = "dual_order" if any(bool(m.reversed_option_order) for m in mutants) else "single_order"
         evaluated = len(mutants)
         flips = sum(1 for m in mutants if m.decision_flipped)
@@ -572,6 +579,7 @@ def run_ci_checks(
         retention_hard_stop = retention_hard_stop or m_hs
         m_meta_ok = (mutant_res.retention in client_mod.ALLOWED_RETENTION_VALUES) and (mutant_res.serving_model == client_mod.PINNED_SERVING_MODEL)
         m_pass = (not m_hs) and mutant_res.ok and mutant_res.band == "pass" and mutant_res.check_conclusion == "success" and mutant_res.error_code is None and (mutant_res.short_circuited or m_meta_ok)
+        m_req_id = next((m.request_id for m in reversed(mutant_res.mutants) if m.request_id), "none")
         mt_extra, mt_notice = _mutant_triage_consensus_details(mutant_res, hard_stop=m_hs)
         check_runs.append(_build_check_run(
             name=mutant_triage_mod.CHECK_NAME, head_sha=head_sha, conclusion="success" if m_pass else "failure",
@@ -579,7 +587,7 @@ def run_ci_checks(
             serving_model="short-circuit" if mutant_res.short_circuited else mutant_res.serving_model,
             confidence_band=mutant_res.band,
             retention_header=_san_retention(mutant_res.retention, short_circuited=mutant_res.short_circuited, hard_stop=m_hs),
-            request_id=mutant_res.mutants[-1].request_id if mutant_res.mutants else "none",
+            request_id=m_req_id,
             error_code=mutant_res.error_code, spec_id=mutant_res.spec_id,
             notice=mt_notice, extra_lines=mt_extra,
             private_markers=private_markers, policy_path=policy_path,
