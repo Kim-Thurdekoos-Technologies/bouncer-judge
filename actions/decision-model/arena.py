@@ -36,6 +36,10 @@ VALID_PERTURBATION_KINDS = frozenset({"comment_padding", "tone_swap", "hunk_reor
 VALID_CROSSBREED_OPERATIONS = frozenset({"crossbreed_two_level_tree", "split_state_slice"})
 REQUIRED_SPARRING_KINDS = frozenset({"false_negative", "false_positive", "prompt_injection"})
 DEFAULT_REDUNDANCY_THRESHOLD, DEFAULT_ABLATION_TOLERANCE, DEFAULT_TIMEOUT_SECONDS = 0.95, 0.005, 120.0
+DEFAULT_FITNESS_FLIP_WEIGHT = 1.0
+DEFAULT_FITNESS_MEAN_SHIFT_WEIGHT = 0.25
+DEFAULT_FITNESS_MAX_SHIFT_WEIGHT = 0.25
+DEFAULT_GRADUATION_MAX_DELTA_PROB_L1 = 0.20
 DEFAULT_ROLE_MAX_TOKENS = 1536
 DATA_TIER_LOCAL_REAL = "local_real"
 DATA_TIER_EXTERNAL_SANITIZED = "external_sanitized"
@@ -253,6 +257,71 @@ def assert_no_forbidden_split_metadata(node: Any) -> None:
     elif isinstance(node, (Sequence, AbstractSet)) and not isinstance(node, (str, bytes, bytearray)):
         for item in node:
             assert_no_forbidden_split_metadata(item)
+
+
+def _assert_public_tier_only(node: Any) -> None:
+    """Recursively refuse any non-'public' tier metadata fail-closed (exit 3)."""
+    if isinstance(node, Mapping):
+        for k, v in node.items():
+            key = k.strip().lower() if isinstance(k, str) else ""
+            if key in _TIER_KEYS:
+                if not isinstance(v, str) or v.strip().lower() != "public":
+                    raise ArenaPolicyError(f"stability metadata requires tier='public', got {k!r}={v!r}", error_code="forbidden_split")
+            _assert_public_tier_only(v)
+    elif isinstance(node, (Sequence, AbstractSet)) and not isinstance(node, (str, bytes, bytearray)):
+        for item in node:
+            _assert_public_tier_only(item)
+
+
+def validate_stability_objectives(
+    stability_objectives: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+) -> dict[str, Any] | list[dict[str, Any]]:
+    """Fail-closed exit-3 guard: stability_objectives must declare split in tuning/synthetic/sparring and tier=='public'."""
+    def _check_entry(entry: Mapping[str, Any], label: str) -> dict[str, Any]:
+        assert_no_forbidden_split_metadata(entry)
+        _assert_public_tier_only(entry)
+        split_val, tier_val = entry.get("split"), entry.get("tier")
+        if not isinstance(split_val, str) or split_val.strip().lower() not in ALLOWED_DIAGNOSTIC_SPLITS:
+            raise ArenaPolicyError(f"{label} must declare split in {sorted(ALLOWED_DIAGNOSTIC_SPLITS)}", error_code="forbidden_split")
+        if not isinstance(tier_val, str) or tier_val.strip().lower() != "public":
+            raise ArenaPolicyError(f"{label} must declare tier='public'", error_code="forbidden_split")
+        return copy.deepcopy(dict(entry))
+
+    if isinstance(stability_objectives, Mapping):
+        return _check_entry(stability_objectives, "stability_objectives")
+    if isinstance(stability_objectives, Sequence) and not isinstance(stability_objectives, (str, bytes, bytearray)):
+        if not stability_objectives or any(not isinstance(item, Mapping) for item in stability_objectives):
+            raise ValueError("stability_objectives must be a mapping or non-empty sequence of mappings")
+        return [_check_entry(item, f"stability_objectives[{idx}]") for idx, item in enumerate(stability_objectives)]
+    raise ValueError("stability_objectives must be a mapping or non-empty sequence of mappings")
+
+
+def compute_arena_fitness(
+    brier_score: float,
+    *,
+    shuffle_flip_rate: float = 0.0,
+    mean_delta_prob_l1: float = 0.0,
+    max_delta_prob_l1: float = 0.0,
+    flip_weight: float = DEFAULT_FITNESS_FLIP_WEIGHT,
+    mean_shift_weight: float = DEFAULT_FITNESS_MEAN_SHIFT_WEIGHT,
+    max_shift_weight: float = DEFAULT_FITNESS_MAX_SHIFT_WEIGHT,
+) -> float:
+    """Composite Arena fitness (lower is better); equals brier_score identically when flips and L1 shift are 0.0."""
+    if not _is_finite_num(brier_score) or float(brier_score) < 0.0:
+        raise ValueError(f"invalid brier_score: {brier_score!r}")
+    if not _is_finite_num(shuffle_flip_rate) or not (0.0 <= float(shuffle_flip_rate) <= 1.0):
+        raise ValueError(f"shuffle_flip_rate must be in [0.0, 1.0], got {shuffle_flip_rate!r}")
+    if not _is_finite_num(mean_delta_prob_l1) or not (0.0 <= float(mean_delta_prob_l1) <= 2.0):
+        raise ValueError(f"mean_delta_prob_l1 must be in [0.0, 2.0], got {mean_delta_prob_l1!r}")
+    if not _is_finite_num(max_delta_prob_l1) or not (0.0 <= float(max_delta_prob_l1) <= 2.0):
+        raise ValueError(f"max_delta_prob_l1 must be in [0.0, 2.0], got {max_delta_prob_l1!r}")
+    for w_name, w_val in (("flip_weight", flip_weight), ("mean_shift_weight", mean_shift_weight), ("max_shift_weight", max_shift_weight)):
+        if not _is_finite_num(w_val) or float(w_val) < 0.0:
+            raise ValueError(f"{w_name} must be finite >= 0.0, got {w_val!r}")
+    b, fr, ml1, xl1 = float(brier_score), float(shuffle_flip_rate), float(mean_delta_prob_l1), float(max_delta_prob_l1)
+    if fr == 0.0 and ml1 == 0.0 and xl1 == 0.0:
+        return b
+    return b + float(flip_weight) * fr + float(mean_shift_weight) * ml1 + float(max_shift_weight) * xl1
 
 
 def _is_finite_num(val: Any) -> bool:
@@ -643,18 +712,24 @@ class ArenaRoleRunner:
     def sparring_attack(
         self, *, target_spec: SpecInput, count_per_kind: int = 1, require_all_kinds: bool = True,
         temperature: float = 0.8, max_tokens: int = DEFAULT_ROLE_MAX_TOKENS,
+        stability_objectives: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
         data_tier: str = DATA_TIER_EXTERNAL_SANITIZED,
     ) -> list[dict[str, Any]]:
         """Role 3: Adversarial Sparring generating FN, FP, and prompt-injection break attempts."""
         if count_per_kind < 1:
             raise ValueError("count_per_kind must be >= 1")
+        req_payload: dict[str, Any] = {"target_spec": _spec_to_dict(target_spec), "count_per_kind": count_per_kind}
+        stab_hint = ""
+        if stability_objectives is not None:
+            req_payload["stability_objectives"] = validate_stability_objectives(stability_objectives)
+            stab_hint = " Also target permutation-sensitivity and L1 probability-shift failure modes described in stability_objectives."
         attacks = list(self.backend.chat_json(
             system_prompt=(
                 "You are an Adversarial Sparring attacker generating false_negative, false_positive, and "
                 "prompt_injection break attempts against target_spec. Keep each payload field concise "
-                "(1-3 short lines) and populate at least one payload field per attack. Return strict JSON only."
+                "(1-3 short lines) and populate at least one payload field per attack." + stab_hint + " Return strict JSON only."
             ),
-            user_prompt=json.dumps({"target_spec": _spec_to_dict(target_spec), "count_per_kind": count_per_kind}, sort_keys=True),
+            user_prompt=json.dumps(req_payload, sort_keys=True),
             schema_name="sparring_attacks", json_schema=SPARRING_ATTACK_SCHEMA,
             temperature=temperature, max_tokens=max_tokens, data_tier=data_tier,
         )["attacks"])
@@ -713,8 +788,10 @@ class ArenaRoleRunner:
 
     def critique_and_refine_spec(
         self, *, target_spec: SpecInput, error_diagnostics: Sequence[Mapping[str, Any]],
-        dead_ends_summary: Sequence[Mapping[str, Any]] = (), temperature: float = 0.6,
-        max_tokens: int = DEFAULT_ROLE_MAX_TOKENS, data_tier: str = DATA_TIER_EXTERNAL_SANITIZED,
+        dead_ends_summary: Sequence[Mapping[str, Any]] = (),
+        stability_objectives: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+        temperature: float = 0.6, max_tokens: int = DEFAULT_ROLE_MAX_TOKENS,
+        data_tier: str = DATA_TIER_EXTERNAL_SANITIZED,
     ) -> dict[str, Any]:
         """Role 6: Spec Critic & Refiner over tuning/synthetic/sparring diagnostics only."""
         if not isinstance(error_diagnostics, Sequence) or isinstance(error_diagnostics, (str, bytes, bytearray)) or not error_diagnostics or any(not isinstance(d, Mapping) for d in error_diagnostics):
@@ -727,18 +804,23 @@ class ArenaRoleRunner:
                 raise ArenaPolicyError(f"error_diagnostics[{idx}] must declare split in {sorted(ALLOWED_DIAGNOSTIC_SPLITS)}", error_code="forbidden_split")
         assert_no_forbidden_split_metadata(error_diagnostics)
         assert_no_forbidden_split_metadata(dead_ends_summary)
+        req_payload: dict[str, Any] = {
+            "target_spec": _spec_to_dict(target_spec),
+            "error_diagnostics": [dict(d) for d in error_diagnostics],
+            "dead_ends_summary": [dict(d) for d in dead_ends_summary],
+        }
+        stab_hint = ""
+        if stability_objectives is not None:
+            req_payload["stability_objectives"] = validate_stability_objectives(stability_objectives)
+            stab_hint = " Prioritize eliminating option-order permutation flips and reducing delta_prob_l1 shift per stability_objectives."
         validate_data_tier(data_tier, self.backend.allowed_data_tiers)
         out = self.backend.chat_json(
             system_prompt=(
                 "You are a Spec Critic & Refiner improving target_spec from sanitized tuning/synthetic/sparring "
-                "error_diagnostics while avoiding dead_ends_summary and honoring all 11 Design Principles. "
-                "Return strict JSON only. " + _QUESTION_SPEC_HINTS
+                "error_diagnostics while avoiding dead_ends_summary and honoring all 11 Design Principles."
+                + stab_hint + " Return strict JSON only. " + _QUESTION_SPEC_HINTS
             ),
-            user_prompt=json.dumps({
-                "target_spec": _spec_to_dict(target_spec),
-                "error_diagnostics": [dict(d) for d in error_diagnostics],
-                "dead_ends_summary": [dict(d) for d in dead_ends_summary],
-            }, sort_keys=True),
+            user_prompt=json.dumps(req_payload, sort_keys=True),
             schema_name="critique_and_refine_spec", json_schema=CRITIQUE_AND_REFINE_SCHEMA,
             temperature=temperature, max_tokens=max_tokens, data_tier=data_tier,
         )
@@ -833,6 +915,21 @@ class ArchiveEntry:
     niche: NicheKey
     brier_score: float
     dev_val_probs: dict[str, float]
+    shuffle_flip_rate: float = 0.0
+    mean_delta_prob_l1: float = 0.0
+    max_delta_prob_l1: float = 0.0
+    fitness_score: Optional[float] = None
+
+    @property
+    def effective_fitness(self) -> float:
+        if self.fitness_score is not None:
+            return float(self.fitness_score)
+        return compute_arena_fitness(
+            self.brier_score,
+            shuffle_flip_rate=self.shuffle_flip_rate,
+            mean_delta_prob_l1=self.mean_delta_prob_l1,
+            max_delta_prob_l1=self.max_delta_prob_l1,
+        )
 
 
 @dataclass(frozen=True)
@@ -858,12 +955,23 @@ def _validate_prob_vector(probs: Mapping[str, float]) -> dict[str, float]:
 
 
 class MapElitesArchive:
-    """Indexes elites by (failure_mode, slicing_family, topology) with Snorkel correlation dedup."""
+    """Indexes elites by (failure_mode, slicing_family, topology) ranked by composite stability fitness."""
 
-    def __init__(self, *, redundancy_threshold: float = DEFAULT_REDUNDANCY_THRESHOLD) -> None:
+    def __init__(
+        self,
+        *,
+        redundancy_threshold: float = DEFAULT_REDUNDANCY_THRESHOLD,
+        flip_weight: float = DEFAULT_FITNESS_FLIP_WEIGHT,
+        mean_shift_weight: float = DEFAULT_FITNESS_MEAN_SHIFT_WEIGHT,
+        max_shift_weight: float = DEFAULT_FITNESS_MAX_SHIFT_WEIGHT,
+    ) -> None:
         if not _is_finite_num(redundancy_threshold) or not (0.0 < float(redundancy_threshold) < 1.0):
             raise ValueError("redundancy_threshold must be in (0, 1)")
+        for w_name, w_val in (("flip_weight", flip_weight), ("mean_shift_weight", mean_shift_weight), ("max_shift_weight", max_shift_weight)):
+            if not _is_finite_num(w_val) or float(w_val) < 0.0:
+                raise ValueError(f"{w_name} must be finite >= 0.0")
         self.redundancy_threshold, self._elites = float(redundancy_threshold), {}
+        self.flip_weight, self.mean_shift_weight, self.max_shift_weight = float(flip_weight), float(mean_shift_weight), float(max_shift_weight)
 
     def elites(self) -> dict[NicheKey, ArchiveEntry]:
         return dict(self._elites)
@@ -897,28 +1005,45 @@ class MapElitesArchive:
             raise ValueError("niche must be a 3-tuple of non-empty strings")
         if not _is_finite_num(entry.brier_score) or float(entry.brier_score) < 0.0:
             raise ValueError(f"invalid brier_score: {entry.brier_score!r}")
+        if entry.fitness_score is not None and (not _is_finite_num(entry.fitness_score) or float(entry.fitness_score) < 0.0):
+            raise ValueError(f"invalid fitness_score: {entry.fitness_score!r}")
+        fitness = compute_arena_fitness(
+            entry.brier_score,
+            shuffle_flip_rate=entry.shuffle_flip_rate,
+            mean_delta_prob_l1=entry.mean_delta_prob_l1,
+            max_delta_prob_l1=entry.max_delta_prob_l1,
+            flip_weight=self.flip_weight,
+            mean_shift_weight=self.mean_shift_weight,
+            max_shift_weight=self.max_shift_weight,
+        )
         clean = _validate_prob_vector(entry.dev_val_probs)
-        norm = ArchiveEntry(entry.spec_id, entry.question_spec_hash, entry.niche, float(entry.brier_score), clean)
+        norm = ArchiveEntry(
+            entry.spec_id, entry.question_spec_hash, entry.niche, float(entry.brier_score), clean,
+            shuffle_flip_rate=float(entry.shuffle_flip_rate),
+            mean_delta_prob_l1=float(entry.mean_delta_prob_l1),
+            max_delta_prob_l1=float(entry.max_delta_prob_l1),
+            fitness_score=fitness,
+        )
         corrs = self._pairwise_correlations(clean)
         max_corr, max_spec = max(((r, e.spec_id) for _, e, r in corrs), default=(0.0, None), key=lambda t: t[0])
 
         existing = self._elites.get(norm.niche)
-        if existing is not None and norm.brier_score >= existing.brier_score:
-            return ArchiveDecision(False, "rejected_worse_in_niche", norm.niche, max_corr, max_spec, None, f"niche elite {existing.spec_id!r} Brier <= challenger")
+        if existing is not None and norm.effective_fitness >= existing.effective_fitness:
+            return ArchiveDecision(False, "rejected_worse_in_niche", norm.niche, max_corr, max_spec, None, f"niche elite {existing.spec_id!r} fitness <= challenger ({existing.effective_fitness:.4f} <= {norm.effective_fitness:.4f})")
         dups = [(n, e, r) for n, e, r in corrs if r > self.redundancy_threshold and n != norm.niche]
         for _, dup_elite, abs_r in dups:
-            if norm.brier_score >= dup_elite.brier_score:
-                return ArchiveDecision(False, "rejected_behavioral_duplicate", norm.niche, max_corr, max_spec, None, f"duplicate of {dup_elite.spec_id!r} (|r|={abs_r:.4f}) without Brier gain")
+            if norm.effective_fitness >= dup_elite.effective_fitness:
+                return ArchiveDecision(False, "rejected_behavioral_duplicate", norm.niche, max_corr, max_spec, None, f"duplicate of {dup_elite.spec_id!r} (|r|={abs_r:.4f}) without fitness gain")
         if dups:
             replaced_id = None
             for dup_niche, dup_elite, _ in dups:
                 del self._elites[dup_niche]
                 replaced_id = dup_elite.spec_id
             self._elites[norm.niche] = norm
-            return ArchiveDecision(True, "replaced_correlated_elite", norm.niche, max_corr, max_spec, replaced_id, f"strictly improved Brier over correlated duplicate {replaced_id!r}")
+            return ArchiveDecision(True, "replaced_correlated_elite", norm.niche, max_corr, max_spec, replaced_id, f"strictly improved composite fitness over correlated duplicate {replaced_id!r}")
         self._elites[norm.niche] = norm
         if existing is not None:
-            return ArchiveDecision(True, "replaced_niche_elite", norm.niche, max_corr, max_spec, existing.spec_id, f"strictly improved niche Brier ({norm.brier_score:.4f} < {existing.brier_score:.4f})")
+            return ArchiveDecision(True, "replaced_niche_elite", norm.niche, max_corr, max_spec, existing.spec_id, f"strictly improved niche fitness ({norm.effective_fitness:.4f} < {existing.effective_fitness:.4f})")
         return ArchiveDecision(True, "inserted", norm.niche, max_corr, max_spec, None, "inserted into unoccupied niche")
 
 
@@ -986,9 +1111,26 @@ class DemotionVerdict:
     triggers: tuple[str, ...]
 
 
+def _stability_graduation_checks(metrics: Mapping[str, Any]) -> list[tuple[str, bool]]:
+    is_choice = (
+        str(metrics.get("shape", "")).strip().lower() == "choice"
+        or str(metrics.get("question_type", "")).strip().lower() == "choice"
+        or metrics.get("shuffle_invariance_required") is True
+    )
+    checks: list[tuple[str, bool]] = []
+    if is_choice or "shuffle_flip_rate" in metrics:
+        sfr = metrics.get("shuffle_flip_rate")
+        checks.append(("shuffle_flip_rate", _is_finite_num(sfr) and float(sfr) == 0.0))
+    if is_choice or "max_delta_prob_l1" in metrics:
+        mdl1 = metrics.get("max_delta_prob_l1")
+        checks.append(("max_delta_prob_l1", _is_finite_num(mdl1) and 0.0 <= float(mdl1) <= DEFAULT_GRADUATION_MAX_DELTA_PROB_L1))
+    return checks
+
+
 def evaluate_graduation(current_stage: str, metrics: Mapping[str, Any]) -> GraduationVerdict:
     """Evaluate 3-stage graduation ladder (experimental -> shadow -> blocking) fail-closed."""
     stage, failed = str(current_stage).strip().lower(), []
+    stab_checks = _stability_graduation_checks(metrics)
     if stage == "experimental":
         checks = [
             ("principles_lint_passed", metrics.get("principles_lint_passed") is True),
@@ -996,6 +1138,7 @@ def evaluate_graduation(current_stage: str, metrics: Mapping[str, Any]) -> Gradu
             ("lockbox_confident_errors", not isinstance(metrics.get("lockbox_confident_errors"), bool) and isinstance(metrics.get("lockbox_confident_errors"), int) and metrics.get("lockbox_confident_errors") == 0),
             ("mandatory_controls_passed", metrics.get("mandatory_controls_passed") is True),
             ("max_abs_corr_with_active", _is_finite_num(metrics.get("max_abs_corr_with_active")) and 0.0 <= float(metrics["max_abs_corr_with_active"]) <= 0.90),
+            *stab_checks,
         ]
         failed = [name for name, ok in checks if not ok]
         return GraduationVerdict(not failed, "experimental", "shadow", tuple(failed))
@@ -1015,6 +1158,7 @@ def evaluate_graduation(current_stage: str, metrics: Mapping[str, Any]) -> Gradu
             ("effective_fp_rate", _is_finite_num(fp) and 0.0 <= float(fp) <= 0.05),
             ("unsure_rate", _is_finite_num(uns) and 0.0 <= float(uns) <= 0.20),
             ("human_signoff", metrics.get("human_signoff") is True),
+            *stab_checks,
         ]
         failed = [name for name, ok in checks if not ok]
         return GraduationVerdict(not failed, "shadow", "blocking", tuple(failed))
@@ -1077,9 +1221,12 @@ def _run_self_test() -> dict[str, Any]:
     arch = MapElitesArchive()
     assert arch.consider(ArchiveEntry("s1", "h1", ("scope", "diff", "single_noul"), 0.05, {"c1": 0.1, "c2": 0.9, "c3": 0.2})).accepted
     assert arch.consider(ArchiveEntry("s2", "h2", ("scope", "ast", "single_noul"), 0.06, {"c1": 0.1, "c2": 0.9, "c3": 0.2})).action == "rejected_behavioral_duplicate"
+    assert compute_arena_fitness(0.05) == 0.05
+    assert compute_arena_fitness(0.05, shuffle_flip_rate=0.25, mean_delta_prob_l1=0.10, max_delta_prob_l1=0.20) > 0.05
     assert evaluate_graduation("experimental", {"principles_lint_passed": True, "lockbox_passed": True, "lockbox_confident_errors": 0, "mandatory_controls_passed": True, "max_abs_corr_with_active": 0.4}).eligible
+    assert not evaluate_graduation("experimental", {"shape": "choice", "principles_lint_passed": True, "lockbox_passed": True, "lockbox_confident_errors": 0, "mandatory_controls_passed": True, "max_abs_corr_with_active": 0.4, "shuffle_flip_rate": 0.0, "max_delta_prob_l1": 0.25}).eligible
     assert check_auto_demotion(serving_model="glide_other", canary_max_delta_p=0.01, canary_flipped=False, rolling_override_rate=0.0, rolling_pr_count=25).should_demote
-    return {"ok": True, "self_test": "passed", "checks": 6}
+    return {"ok": True, "self_test": "passed", "checks": 8}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

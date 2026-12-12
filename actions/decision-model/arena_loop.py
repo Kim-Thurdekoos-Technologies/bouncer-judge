@@ -20,14 +20,23 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, Sequence, Union
 
 try:
-    from . import arena as arena_mod, arena_backends as backends_mod, arena_scorer as scorer_mod, calibration as calibration_mod, client as client_mod, packet as packet_mod, privacy as privacy_mod, spec as spec_mod, telemetry as telemetry_mod
+    from . import arena as arena_mod, arena_backends as backends_mod, arena_scorer as scorer_mod, calibration as calibration_mod, client as client_mod, mutant_triage as triage_mod, packet as packet_mod, privacy as privacy_mod, spec as spec_mod, telemetry as telemetry_mod
 except ImportError:  # pragma: no cover - direct sys.path / CLI invocation
-    import arena as arena_mod, arena_backends as backends_mod, arena_scorer as scorer_mod, calibration as calibration_mod, client as client_mod, packet as packet_mod, privacy as privacy_mod, spec as spec_mod, telemetry as telemetry_mod  # type: ignore[no-redef]
+    import arena as arena_mod, arena_backends as backends_mod, arena_scorer as scorer_mod, calibration as calibration_mod, client as client_mod, mutant_triage as triage_mod, packet as packet_mod, privacy as privacy_mod, spec as spec_mod, telemetry as telemetry_mod  # type: ignore[no-redef]
 
 VALID_ROLES = frozenset({"generate", "critique", "sparring", "crossbreed"})
 LOCAL_PACKET_EXTENSIONS = frozenset({".json", ".xml", ".txt"})
 FORBIDDEN_LEDGER_KEYS = frozenset({"raw_diff", "diff_text", "api_key", "fastino_api_key", "secret", "prompt_text", "patch"})
 TUNING_BRIER_REJECT_THRESHOLD, DEFAULT_MAX_INGEST_BYTES = 0.50, 16_000
+DEFAULT_MAX_TUNING_FLIP_RATE = 0.0
+DEFAULT_MAX_TUNING_L1_SHIFT = arena_mod.DEFAULT_GRADUATION_MAX_DELTA_PROB_L1
+VALID_OFFLINE_SHUFFLE_MODES = frozenset({"auto", "reversed", "cyclic"})
+_DEFAULT_MUTANT_VERDICT_MAP: Mapping[str, str] = {
+    "real_test_gap": "block",
+    "equivalent_mutant": "pass",
+    "unreachable_code": "pass",
+    "uncertain": "unsure",
+}
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SPARRING_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _SPARRING_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -188,10 +197,85 @@ def assert_diagnostic_cases_allowed(diagnostics: Sequence[Mapping[str, Any]]) ->
         if not isinstance(raw, Mapping): raise arena_mod.ArenaPolicyError(f"diagnostic[{idx}] must be a mapping", error_code="forbidden_split")
         arena_mod.assert_no_forbidden_split_metadata(raw)
         split, tier = str(raw.get("split", "")).strip().lower(), str(raw.get("tier", "public")).strip().lower()
-        if split not in arena_mod.ALLOWED_DIAGNOSTIC_SPLITS or tier in arena_mod.FORBIDDEN_ARENA_SPLITS:
+        tier_ok = tier == "public" or (split == "sparring" and tier == "synthetic")
+        if split not in arena_mod.ALLOWED_DIAGNOSTIC_SPLITS or tier in arena_mod.FORBIDDEN_ARENA_SPLITS or not tier_ok:
             raise arena_mod.ArenaPolicyError(f"diagnostic[{idx}] disallowed split={split!r} tier={tier!r}", error_code="forbidden_split")
         clean.append(dict(raw))
     return clean
+
+
+def _assert_radar_diagnostics_allowed(
+    diagnostics: Sequence[Mapping[str, Any]], *, policy_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Fail-closed exit-3 guard: radar diagnostics MUST declare split in tuning/synthetic/sparring and tier=='public'."""
+    if isinstance(diagnostics, (str, bytes, bytearray)) or not isinstance(diagnostics, Sequence):
+        raise arena_mod.ArenaPolicyError("radar_diagnostics must be a sequence of mappings", error_code="forbidden_split")
+    clean: list[dict[str, Any]] = []
+    for idx, raw in enumerate(diagnostics):
+        if not isinstance(raw, Mapping):
+            raise arena_mod.ArenaPolicyError(f"radar_diagnostics[{idx}] must be a mapping", error_code="forbidden_split")
+        arena_mod.assert_no_forbidden_split_metadata(raw)
+        arena_mod._assert_public_tier_only(raw)
+        _check_forbidden_ledger_keys(raw)
+        split_val, tier_val = raw.get("split"), raw.get("tier")
+        if not isinstance(split_val, str) or split_val.strip().lower() not in arena_mod.ALLOWED_DIAGNOSTIC_SPLITS:
+            raise arena_mod.ArenaPolicyError(f"radar_diagnostics[{idx}] disallowed split={split_val!r}", error_code="forbidden_split")
+        if not isinstance(tier_val, str) or tier_val.strip().lower() != "public":
+            raise arena_mod.ArenaPolicyError(f"radar_diagnostics[{idx}] requires tier='public', got {tier_val!r}", error_code="forbidden_split")
+        entry = dict(raw)
+        raw_bytes = json.dumps(entry, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        privacy_mod.scan_outbound_bytes(raw_bytes, policy_path=policy_path)
+        clean.append(entry)
+    return clean
+
+
+def load_radar_diagnostics(path: PathLike, *, policy_path: Path | None = None) -> list[dict[str, Any]]:
+    """Load and 3-tier-validate a tuning-only radar diagnostics JSON bundle fail-closed (exit 3 on firewall/symlink)."""
+    p = Path(path)
+    cur = Path(os.path.abspath(p)).parent
+    while cur != cur.parent:
+        try:
+            ast = os.lstat(cur)
+        except OSError as exc:
+            raise ValueError(f"radar diagnostics ancestor unreadable: {cur}") from exc
+        if stat.S_ISLNK(ast.st_mode) and str(cur) not in ("/var", "/tmp", "/etc"):
+            raise arena_mod.ArenaPolicyError(f"radar diagnostics ancestor symlink refused: {cur}", error_code="symlink_refused")
+        cur = cur.parent
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError as exc:
+        raise ValueError(f"radar diagnostics file not found: {p}") from exc
+    except OSError as exc:
+        raise ValueError(f"radar diagnostics file unreadable: {p}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise arena_mod.ArenaPolicyError(f"radar diagnostics must be regular non-symlink file: {p}", error_code="symlink_refused")
+    text = _read_regular_nofollow(p)
+    try:
+        data = json.loads(text, parse_constant=arena_mod._reject_non_finite_json)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(f"invalid radar diagnostics JSON in {p}: {exc}") from exc
+    arena_mod.assert_no_forbidden_split_metadata(data)
+    _check_forbidden_ledger_keys(data)
+    if isinstance(data, Mapping):
+        if str(data.get("artifact_kind", "")).strip().lower() == "golden_bank_nomination_pack":
+            raise arena_mod.ArenaPolicyError("golden_bank_nomination_pack is refused as --radar-diagnostics", error_code="forbidden_split")
+        raw_priv = data.get("private_count")
+        if raw_priv is not None and (isinstance(raw_priv, bool) or not isinstance(raw_priv, int) or raw_priv > 0):
+            raise arena_mod.ArenaPolicyError("private_lockbox records present in radar diagnostics input", error_code="forbidden_split")
+        arena_mod._assert_public_tier_only(data)
+        if "diagnostics" in data:
+            raw_entries = data["diagnostics"]
+        elif "tuning_sensitivity_radar" in data:
+            raw_entries = data["tuning_sensitivity_radar"]
+        else:
+            raise ValueError(f"radar diagnostics object in {p} missing 'diagnostics' or 'tuning_sensitivity_radar'")
+    elif isinstance(data, list):
+        raw_entries = data
+    else:
+        raise ValueError(f"radar diagnostics JSON in {p} must be an object or array")
+    if not isinstance(raw_entries, list):
+        raise ValueError(f"radar diagnostics entries in {p} must be a JSON array")
+    return _assert_radar_diagnostics_allowed(raw_entries, policy_path=policy_path)
 
 def split_control_cases(cases: Sequence[calibration_mod.ControlCase]) -> tuple[list[calibration_mod.ControlCase], list[calibration_mod.ControlCase]]:
     return ([c for c in cases if c.split == "tuning" and c.tier == "public"], [c for c in cases if not (c.split == "tuning" and c.tier == "public")])
@@ -300,10 +384,22 @@ class DeadEndsLedger:
         return [{k: e.get(k) for k in ("spec_id", "question_spec_hash", "stage", "reason_code", "duplicate_of_spec_id")} | {"lint_codes": list(e.get("lint_codes", ())), "tuning_error_signatures": list(e.get("tuning_error_signatures", ()))[:3]} for e in self.load_entries()[-max(1, limit) :]]
 
 
+def _has_stability_signal(ev: SpecEvalResult) -> bool:
+    return ev.shuffle_tested_count > 0 or ev.shuffle_flip_rate > 0.0 or ev.mean_delta_prob_l1 > 0.0 or ev.max_delta_prob_l1 > 0.0
+
+
+def _entry_from_eval(spec_obj: spec_mod.QuestionSpec, niche: tuple[str, str, str], ev: SpecEvalResult) -> arena_mod.ArchiveEntry:
+    return arena_mod.ArchiveEntry(
+        spec_obj.spec_id, spec_obj.question_spec_hash, niche, ev.brier_score, ev.case_probs,
+        shuffle_flip_rate=ev.shuffle_flip_rate, mean_delta_prob_l1=ev.mean_delta_prob_l1,
+        max_delta_prob_l1=ev.max_delta_prob_l1, fitness_score=ev.effective_fitness,
+    )
+
+
 def _check_dominated_duplicate(archive: arena_mod.MapElitesArchive, peers: Sequence[_CandidateState], entry: arena_mod.ArchiveEntry, threshold: float) -> str | None:
     if len(entry.dev_val_probs) < 2: return None
-    probe = arena_mod.MapElitesArchive(redundancy_threshold=threshold)
-    for e in list(archive.elites().values()) + [arena_mod.ArchiveEntry(p.spec.spec_id, p.spec.question_spec_hash, p.niche, p.eval_result.brier_score, p.eval_result.case_probs) for p in peers if len(p.eval_result.case_probs) >= 2]:
+    probe = arena_mod.MapElitesArchive(redundancy_threshold=threshold, flip_weight=archive.flip_weight, mean_shift_weight=archive.mean_shift_weight, max_shift_weight=archive.max_shift_weight)
+    for e in list(archive.elites().values()) + [_entry_from_eval(p.spec, p.niche, p.eval_result) for p in peers if len(p.eval_result.case_probs) >= 2]:
         probe.consider(e)
     dec = probe.consider(entry)
     return dec.most_correlated_spec_id if (not dec.accepted and (dec.action == "rejected_behavioral_duplicate" or (dec.action == "rejected_worse_in_niche" and dec.max_abs_corr > threshold))) else None
@@ -377,25 +473,155 @@ def load_env_file(path: PathLike, *, repo_roots: Sequence[PathLike] | None = Non
     return parsed
 
 
-def default_offline_glide_scorer(spec_obj: spec_mod.QuestionSpec, cases: Sequence[calibration_mod.ControlCase]) -> SpecEvalResult:
-    """Deterministic offline GLiDE replay scorer over ControlCase.replay answers."""
-    if not cases: return SpecEvalResult(spec_obj.spec_id, spec_obj.question_spec_hash, 0.0, {}, 0, 0, 0, 0, (), "empty")
-    probs, ys, ps, diags, conf_n, conf_ok, conf_err, unsure_n = {}, [], [], [], 0, 0, 0, 0
+def _extract_choice_answer(ans_map: Any, qid: str = "") -> Mapping[str, Any] | None:
+    if not isinstance(ans_map, Mapping):
+        return None
+    if qid and isinstance(ans_map.get(qid), Mapping) and ans_map[qid].get("type") in (None, "choice"):
+        return ans_map[qid]
+    for v in ans_map.values():
+        if isinstance(v, Mapping) and v.get("type") == "choice":
+            return v
+    return None
+
+
+def default_offline_glide_scorer(
+    spec_obj: spec_mod.QuestionSpec,
+    cases: Sequence[calibration_mod.ControlCase],
+    *,
+    shuffle_mode: str = "auto",
+) -> SpecEvalResult:
+    """Deterministic offline GLiDE replay scorer for noul and choice (reversed/cyclic) ControlCases."""
+    if shuffle_mode not in VALID_OFFLINE_SHUFFLE_MODES:
+        raise ValueError(f"unsupported shuffle_mode {shuffle_mode!r}; expected one of {sorted(VALID_OFFLINE_SHUFFLE_MODES)}")
+    if not cases:
+        return SpecEvalResult(spec_obj.spec_id, spec_obj.question_spec_hash, 0.0, {}, 0, 0, 0, 0, (), "empty")
+
+    choice_qid, spec_opts, spec_vmap, spec_bands = "", [], {}, scorer_mod._DEFAULT_BANDS
+    if spec_obj.questions and isinstance(spec_obj.questions[0], Mapping) and spec_obj.questions[0].get("type") == "choice":
+        q0 = spec_obj.questions[0]
+        choice_qid = str(q0.get("id", ""))
+        spec_opts = [k for k, _ in triage_mod.extract_choice_options(q0)]
+        raw_vm = q0.get("verdict_map") if q0.get("verdict_map") is not None else spec_obj.policy.get("verdict_map")
+        if isinstance(raw_vm, Mapping):
+            spec_vmap = {str(k): str(v) for k, v in raw_vm.items()}
+        spec_bands = scorer_mod._resolve_thresholds(q0, spec_obj)
+
+    probs, ys, ps, diags = {}, [], [], []
+    choice_prob_dicts: list[Mapping[str, float]] = []
+    choice_labels: list[str] = []
+    shuffle_l1s: list[float] = []
+    conf_n = conf_ok = conf_err = unsure_n = shuffle_flips = 0
+
     for c in cases:
         ans = c.replay.get("answers", {}) if isinstance(c.replay, Mapping) else {}
+        orig_choice_ans = _extract_choice_answer(ans, choice_qid)
+        if c.question_type == "choice" or (spec_obj.shape == "choice" and orig_choice_ans is not None):
+            if orig_choice_ans is not None:
+                raw_p = orig_choice_ans.get("probabilities")
+                allowed_opts = list(spec_opts) if spec_opts else (
+                    sorted(str(k) for k in raw_p.keys()) if isinstance(raw_p, Mapping) and raw_p else list(triage_mod.REQUIRED_MUTANT_OPTIONS)
+                )
+                vmap = spec_vmap if (spec_vmap and set(allowed_opts).issubset(spec_vmap.keys())) else (
+                    dict(_DEFAULT_MUTANT_VERDICT_MAP) if set(allowed_opts) == set(triage_mod.REQUIRED_MUTANT_OPTIONS) else spec_vmap
+                )
+                orig_choice, _top_p, orig_probs, orig_band, _concl, orig_err, orig_diag = triage_mod.classify_choice_answer(
+                    orig_choice_ans, allowed_options=allowed_opts, verdict_map=vmap, thresholds=spec_bands,
+                )
+                pass_prob = 0.5 if orig_err is not None else scorer_mod._choice_pass_prob(orig_probs, vmap)
+                raw_list = c.replay.get("shuffled_answers_list") if isinstance(c.replay, Mapping) else None
+                raw_single = c.replay.get("shuffled_answers") if isinstance(c.replay, Mapping) else None
+                valid_list = isinstance(raw_list, list) and bool(raw_list) and all(isinstance(x, Mapping) and bool(x) for x in raw_list)
+                valid_single = isinstance(raw_single, Mapping) and bool(raw_single)
+                if shuffle_mode == "cyclic":
+                    perm_maps: list[Mapping[str, Any]] | None = list(raw_list) if valid_list else None
+                elif shuffle_mode == "reversed":
+                    perm_maps = [raw_single] if valid_single else None
+                else:
+                    perm_maps = list(raw_list) if valid_list else ([raw_single] if valid_single else None)
+
+                case_flipped, case_l1, perms_tested, flipped_perms = False, 0.0, 0, 0
+                worst_choice, worst_band, shuf_err = orig_choice, orig_band, None
+                if perm_maps is None:
+                    case_flipped, case_l1, perms_tested, flipped_perms = True, 2.0, 1, 1
+                    worst_choice, worst_band, shuf_err = None, "unsure", "missing_shuffled_answers"
+                else:
+                    worst_rank: tuple[int, float] | None = None
+                    perms_tested = len(perm_maps)
+                    for smap in perm_maps:
+                        s_choice, _st, s_probs, s_band, _sc, s_err, _sd = triage_mod.classify_choice_answer(
+                            _extract_choice_answer(smap, choice_qid), allowed_options=allowed_opts, verdict_map=vmap, thresholds=spec_bands,
+                        )
+                        dl1 = calibration_mod.compute_l1_distance(orig_probs, s_probs) if (orig_err is None and s_err is None) else 2.0
+                        p_flip = (orig_choice != s_choice) or (orig_band != s_band) or (orig_err is not None) or (s_err is not None)
+                        if p_flip:
+                            flipped_perms += 1
+                        rank = (1 if p_flip else 0, dl1)
+                        if worst_rank is None or rank > worst_rank:
+                            worst_rank, case_l1, worst_choice, worst_band = rank, dl1, s_choice, s_band
+                            if s_err is not None:
+                                shuf_err = s_err
+                    case_flipped = flipped_perms > 0
+
+                shuffle_l1s.append(case_l1)
+                if case_flipped:
+                    shuffle_flips += 1
+                probs[c.case_id] = pass_prob
+                ps.append(pass_prob)
+                ys.append(c.expected_outcome if c.expected_outcome in (0, 1) else (1 if c.expected_band == "pass" else 0))
+                if c.expected_choice is not None:
+                    choice_prob_dicts.append(orig_probs if orig_err is None else {})
+                    choice_labels.append(c.expected_choice)
+                correct = (orig_band == c.expected_band) and (c.expected_choice is None or orig_choice == c.expected_choice)
+                if orig_band == "unsure":
+                    unsure_n += 1
+                else:
+                    conf_n += 1
+                    conf_ok, conf_err = (conf_ok + 1, conf_err) if correct else (conf_ok, conf_err + 1)
+                if (not correct) or case_flipped or case_l1 >= calibration_mod.DEFAULT_L1_HIGH_MIN or orig_err is not None or shuf_err is not None:
+                    note = (
+                        f"choice mismatch/stability: expected={c.expected_band}/{c.expected_choice}, "
+                        f"got={orig_band}/{orig_choice}, shuffled={worst_band}/{worst_choice}, "
+                        f"flipped={case_flipped}, delta_l1={case_l1:.3f}"
+                    )
+                    if orig_err or shuf_err:
+                        note += f" ({orig_err or shuf_err}: {orig_diag})"
+                    diags.append({
+                        "case_id": c.case_id, "split": c.split, "tier": c.tier, "kind": c.kind,
+                        "expected_band": c.expected_band, "predicted_band": orig_band,
+                        "expected_choice": c.expected_choice, "predicted_choice": orig_choice,
+                        "shuffled_band": worst_band, "shuffled_choice": worst_choice,
+                        "decision_flipped": case_flipped, "delta_prob_l1": round(case_l1, 6),
+                        "permutations_tested": perms_tested, "flipped_permutations": flipped_perms,
+                        "note": note,
+                    })
+                continue
+
         vals = [float(v["noul"]) for v in ans.values() if isinstance(v, Mapping) and v.get("type") == "noul" and isinstance(v.get("noul"), (int, float))]
         prob = max(0.0, min(1.0, min(vals) if vals else (0.92 if c.expected_band == "pass" else 0.08 if c.expected_band == "block" else 0.50)))
         probs[c.case_id], pred = prob, ("pass" if prob >= 0.85 else "block" if prob <= 0.15 else "unsure")
         ys.append(c.expected_outcome if c.expected_outcome in (0, 1) else (1 if c.expected_band == "pass" else 0))
         ps.append(prob)
         unsure_n, conf_n, conf_ok, conf_err = (unsure_n + 1, conf_n, conf_ok, conf_err) if pred == "unsure" else (unsure_n, conf_n + 1, conf_ok + int(pred == c.expected_band), conf_err + int(pred != c.expected_band))
-        if pred != c.expected_band: diags.append({"case_id": c.case_id, "split": c.split, "tier": c.tier, "kind": c.kind, "expected_band": c.expected_band, "predicted_band": pred, "note": f"expected {c.expected_band}, got {pred} (p={prob:.3f})"})
+        if pred != c.expected_band:
+            diags.append({"case_id": c.case_id, "split": c.split, "tier": c.tier, "kind": c.kind, "expected_band": c.expected_band, "predicted_band": pred, "note": f"expected {c.expected_band}, got {pred} (p={prob:.3f})"})
+
+    brier = calibration_mod.compute_brier_multiclass(choice_prob_dicts, choice_labels) if choice_prob_dicts else calibration_mod.compute_brier_binary(ps, ys)
+    shuf_tested = len(shuffle_l1s)
+    shuf_rate = (shuffle_flips / shuf_tested) if shuf_tested > 0 else 0.0
+    mean_l1 = (sum(shuffle_l1s) / shuf_tested) if shuf_tested > 0 else 0.0
+    max_l1 = max(shuffle_l1s, default=0.0)
+    p50_l1 = calibration_mod.compute_percentile(shuffle_l1s, 0.50) if shuffle_l1s else 0.0
+    p95_l1 = calibration_mod.compute_percentile(shuffle_l1s, 0.95) if shuffle_l1s else 0.0
+    fitness = arena_mod.compute_arena_fitness(brier, shuffle_flip_rate=shuf_rate, mean_delta_prob_l1=mean_l1, max_delta_prob_l1=max_l1)
     split_label = (
         "sparring"
         if all(c.split == "sparring" and c.tier == "synthetic" for c in cases)
         else ("held_out" if any(c.split != "tuning" or c.tier != "public" for c in cases) else "tuning")
     )
-    return SpecEvalResult(spec_obj.spec_id, spec_obj.question_spec_hash, calibration_mod.compute_brier_binary(ps, ys), probs, conf_n, conf_ok, conf_err, unsure_n, tuple(diags), split_label)
+    return SpecEvalResult(
+        spec_obj.spec_id, spec_obj.question_spec_hash, brier, probs, conf_n, conf_ok, conf_err, unsure_n,
+        tuple(diags), split_label, shuf_tested, shuffle_flips, shuf_rate, mean_l1, max_l1, p50_l1, p95_l1, fitness,
+    )
 
 
 def _bounded_sanitized_text(text: str, *, max_chars: int) -> str:
@@ -500,18 +726,26 @@ def run_arena_loop(
     role_routes: Mapping[str, Sequence[str]] | None = None, local_contexts: Sequence[IngestedContext] = (),
     backend_contexts: Mapping[str, IngestedContext] | None = None, tuning_cases: Sequence[calibration_mod.ControlCase] = (),
     held_out_cases: Sequence[calibration_mod.ControlCase] = (), extra_critique_diagnostics: Sequence[Mapping[str, Any]] = (),
+    radar_diagnostics: Sequence[Mapping[str, Any]] = (),
     dead_ends_ledger: DeadEndsLedger | None = None, telemetry: telemetry_mod.TelemetryWriter | None = None,
     glide_scorer: GlideScorerFn | None = None, max_rounds: int = 1, max_frontier_calls: int = 8, max_glide_calls: int = 32,
     candidates_per_backend: int = 2, sparring_count_per_kind: int = 1,
     ablation_tolerance: float = arena_mod.DEFAULT_ABLATION_TOLERANCE, redundancy_threshold: float = arena_mod.DEFAULT_REDUNDANCY_THRESHOLD,
+    max_tuning_flip_rate: float | None = DEFAULT_MAX_TUNING_FLIP_RATE,
+    max_tuning_l1_shift: float | None = DEFAULT_MAX_TUNING_L1_SHIFT,
 ) -> dict[str, Any]:
     """Run the 5-stage stateless cross-family Arena loop with strict firewall & budget enforcement."""
     if not backends: raise arena_mod.ArenaPolicyError("at least one backend is required", error_code="no_backends")
+    if max_tuning_flip_rate is not None and (not arena_mod._is_finite_num(max_tuning_flip_rate) or not (0.0 <= float(max_tuning_flip_rate) <= 1.0)):
+        raise ValueError(f"max_tuning_flip_rate must be in [0.0, 1.0], got {max_tuning_flip_rate!r}")
+    if max_tuning_l1_shift is not None and (not arena_mod._is_finite_num(max_tuning_l1_shift) or not (0.0 <= float(max_tuning_l1_shift) <= 2.0)):
+        raise ValueError(f"max_tuning_l1_shift must be in [0.0, 2.0], got {max_tuning_l1_shift!r}")
     budget = BudgetTracker(max_rounds=max_rounds, max_frontier_calls=max_frontier_calls, max_glide_calls=max_glide_calls)
     for c in tuning_cases:
         if str(c.split).strip().lower() not in arena_mod.ALLOWED_DIAGNOSTIC_SPLITS or str(c.tier).strip().lower() in arena_mod.FORBIDDEN_ARENA_SPLITS:
             raise arena_mod.ArenaPolicyError(f"case {c.case_id!r} forbidden in tuning/LLM loop", error_code="forbidden_split")
     safe_extra = assert_diagnostic_cases_allowed(extra_critique_diagnostics) if extra_critique_diagnostics else []
+    safe_radar = _assert_radar_diagnostics_allowed(radar_diagnostics) if radar_diagnostics else []
     scorer, by_id = glide_scorer or default_offline_glide_scorer, {b.backend_id: b for b in backends}
     use_per_call_budget = isinstance(scorer, scorer_mod.LiveGlideScorer)
     if use_per_call_budget:
@@ -568,7 +802,19 @@ def run_arena_loop(
             return None
         if ev.error_diagnostics: assert_diagnostic_cases_allowed(ev.error_diagnostics)
         niche = _spec_niche(scr.spec, failure_mode)
-        dup_id = _check_dominated_duplicate(archive, peers, arena_mod.ArchiveEntry(scr.spec.spec_id, scr.spec.question_spec_hash, niche, ev.brier_score, ev.case_probs), redundancy_threshold)
+        if _has_stability_signal(ev):
+            flip_fail = max_tuning_flip_rate is not None and ev.shuffle_flip_rate > float(max_tuning_flip_rate)
+            l1_fail = max_tuning_l1_shift is not None and ev.max_delta_prob_l1 > float(max_tuning_l1_shift)
+            if flip_fail or l1_fail:
+                stab_sigs = list(ev.error_diagnostics[:5]) or [{
+                    "case_id": f"stability:{scr.spec.spec_id}", "split": "tuning", "tier": "public",
+                    "shuffle_flip_rate": round(ev.shuffle_flip_rate, 6), "mean_delta_prob_l1": round(ev.mean_delta_prob_l1, 6),
+                    "max_delta_prob_l1": round(ev.max_delta_prob_l1, 6),
+                    "note": f"shuffle_stability_failure: flip_rate={ev.shuffle_flip_rate:.4f}, max_l1={ev.max_delta_prob_l1:.4f}",
+                }]
+                _log_dead(spec_id=scr.spec.spec_id, question_spec_hash=scr.spec.question_spec_hash, generator_model=binding.backend.model_id, stage=f"{stage_prefix}_stability", reason_code="shuffle_stability_failure", tuning_error_signatures=stab_sigs)
+                return None
+        dup_id = _check_dominated_duplicate(archive, peers, _entry_from_eval(scr.spec, niche, ev), redundancy_threshold)
         if dup_id is not None:
             _log_dead(spec_id=scr.spec.spec_id, question_spec_hash=scr.spec.question_spec_hash, generator_model=binding.backend.model_id, stage=f"{stage_prefix}_dedup", reason_code="behavioral_duplicate", duplicate_of_spec_id=dup_id)
             return None
@@ -606,8 +852,21 @@ def run_arena_loop(
         cur_dead = dead_ends_ledger.compact_summary(limit=10) if dead_ends_ledger is not None else []
         for idx, surv in enumerate(s2_surv):
             spar_diags: list[dict[str, Any]] = []
+            stab_obj: dict[str, Any] | None = None
+            if safe_radar or _has_stability_signal(surv.eval_result) or surv.spec.shape == "choice":
+                stab_obj = {
+                    "split": "tuning", "tier": "public",
+                    "target_max_flip_rate": 0.0 if max_tuning_flip_rate is None else float(max_tuning_flip_rate),
+                    "target_max_delta_prob_l1": arena_mod.DEFAULT_GRADUATION_MAX_DELTA_PROB_L1 if max_tuning_l1_shift is None else float(max_tuning_l1_shift),
+                    "observed_shuffle_tested_count": surv.eval_result.shuffle_tested_count,
+                    "observed_shuffle_flip_rate": round(surv.eval_result.shuffle_flip_rate, 6),
+                    "observed_mean_delta_prob_l1": round(surv.eval_result.mean_delta_prob_l1, 6),
+                    "observed_max_delta_prob_l1": round(surv.eval_result.max_delta_prob_l1, 6),
+                    "radar_hard_cases": list(safe_radar[:10]),
+                }
+                arena_mod.validate_stability_objectives(stab_obj)
             for sp_b in (b for b in spar_pool if b.backend_id not in skipped and _xfam(b, surv.binding)):
-                attacks = _invoke(sp_b, "stage3_sparring", round_idx, skipped, lambda sp_b=sp_b, surv=surv: sp_b.runner.sparring_attack(target_spec=surv.spec, count_per_kind=sparring_count_per_kind, data_tier=arena_mod.DATA_TIER_EXTERNAL_SANITIZED))
+                attacks = _invoke(sp_b, "stage3_sparring", round_idx, skipped, lambda sp_b=sp_b, surv=surv, stab_obj=stab_obj: sp_b.runner.sparring_attack(target_spec=surv.spec, count_per_kind=sparring_count_per_kind, stability_objectives=stab_obj, data_tier=arena_mod.DATA_TIER_EXTERNAL_SANITIZED))
                 if isinstance(attacks, list):
                     converted = [(a, sparring_attack_to_control_case(a, target_spec=surv.spec, fallback_category=failure_mode)) for a in attacks if isinstance(a, Mapping)]
                     round_sparring_stats["proposed"] += len(converted)
@@ -643,19 +902,19 @@ def run_arena_loop(
                         else:
                             round_sparring_stats["resisted"] += 1
                     break
-            combined_diags = list(surv.eval_result.error_diagnostics) + spar_diags + list(safe_extra)
+            combined_diags = list(surv.eval_result.error_diagnostics) + spar_diags + list(safe_radar) + list(safe_extra)
             if not combined_diags:
                 continue
             diags = assert_diagnostic_cases_allowed(combined_diags)
             for cr_b in (b for b in crit_pool if b.backend_id not in skipped and _xfam(b, surv.binding)):
-                crit = _invoke(cr_b, "stage3_critique", round_idx, skipped, lambda cr_b=cr_b, surv=surv, diags=diags: cr_b.runner.critique_and_refine_spec(target_spec=surv.spec, error_diagnostics=diags, dead_ends_summary=cur_dead, data_tier=arena_mod.DATA_TIER_EXTERNAL_SANITIZED))
+                crit = _invoke(cr_b, "stage3_critique", round_idx, skipped, lambda cr_b=cr_b, surv=surv, diags=diags, stab_obj=stab_obj: cr_b.runner.critique_and_refine_spec(target_spec=surv.spec, error_diagnostics=diags, dead_ends_summary=cur_dead, stability_objectives=stab_obj, data_tier=arena_mod.DATA_TIER_EXTERNAL_SANITIZED))
                 if isinstance(crit, Mapping) and isinstance(crit.get("refined_spec"), Mapping):
                     ref_st = _screen_and_grade(crit["refined_spec"], binding=cr_b, parent_hashes=[surv.spec.question_spec_hash], operator="cross_family_critique", stage_prefix="stage3", round_idx=round_idx, idx=idx, peers=s2_surv + s3_surv)
                     if ref_st is not None: s3_surv.append(ref_st)
                     break
-        # Stage 4: Cross-Family Crossbreed + Budget-Guarded Ablation
+        # Stage 4: Cross-Family Crossbreed + Budget-Guarded Stability-Fitness Ablation
         s4_surv: list[_CandidateState] = []
-        pool_all = sorted(s2_surv + s3_surv, key=lambda c: c.eval_result.brier_score)
+        pool_all = sorted(s2_surv + s3_surv, key=lambda c: c.eval_result.effective_fitness)
         pa = pool_all[0] if len(pool_all) >= 2 else None
         pb = next((c for c in pool_all[1:] if pa and c.spec.question_spec_hash != pa.spec.question_spec_hash and _xfam(c.binding, pa.binding)), None) if pa else None
         if pa is not None and pb is not None:
@@ -664,14 +923,21 @@ def run_arena_loop(
                 if not (isinstance(cb_out, Mapping) and isinstance(cb_out.get("candidate_spec"), Mapping)): continue
                 cb_st = _screen_and_grade(cb_out["candidate_spec"], binding=cb_b, parent_hashes=[pa.spec.question_spec_hash, pb.spec.question_spec_hash], operator="crossbreed_two_level_tree", stage_prefix="stage4", round_idx=round_idx, idx=0, peers=s2_surv + s3_surv)
                 if cb_st is not None:
-                    best_sp, best_ev, base_h = cb_st.spec, cb_st.eval_result, cb_st.spec.question_spec_hash
+                    best_sp, best_ev, base_h, base_fit = cb_st.spec, cb_st.eval_result, cb_st.spec.question_spec_hash, cb_st.eval_result.effective_fitness
                     def _ablate_score(sp: spec_mod.QuestionSpec) -> float:
                         nonlocal best_sp, best_ev
-                        if sp.question_spec_hash == base_h: return best_ev.brier_score
+                        if sp.question_spec_hash == base_h: return base_fit
                         ev_a = _score_cases(sp, tuning_cases)
                         if ev_a.error_diagnostics: assert_diagnostic_cases_allowed(ev_a.error_diagnostics)
-                        if ev_a.brier_score <= cb_st.eval_result.brier_score + ablation_tolerance: best_sp, best_ev = sp, ev_a
-                        return ev_a.brier_score
+                        cand_fit = ev_a.effective_fitness
+                        stab_breach = _has_stability_signal(ev_a) and (
+                            (max_tuning_flip_rate is not None and ev_a.shuffle_flip_rate > float(max_tuning_flip_rate))
+                            or (max_tuning_l1_shift is not None and ev_a.max_delta_prob_l1 > float(max_tuning_l1_shift))
+                        )
+                        if stab_breach:
+                            return max(cand_fit, base_fit + ablation_tolerance + 1.0)
+                        if cand_fit <= base_fit + ablation_tolerance: best_sp, best_ev = sp, ev_a
+                        return cand_fit
                     try: arena_mod.ablate_policy_clauses(cb_st.spec, _ablate_score, tolerance=ablation_tolerance)
                     except _GlideBudgetStop: pass
                     s4_surv.append(_CandidateState(best_sp, cb_st.binding, cb_st.parent_spec_hashes, cb_st.mutation_operator, _spec_niche(best_sp, failure_mode), best_ev))
@@ -679,7 +945,7 @@ def run_arena_loop(
         # Stage 5 (per-round archive update)
         for cand in s2_surv + s3_surv + s4_surv:
             if len(cand.eval_result.case_probs) < 2: continue
-            dec = archive.consider(arena_mod.ArchiveEntry(cand.spec.spec_id, cand.spec.question_spec_hash, cand.niche, cand.eval_result.brier_score, cand.eval_result.case_probs))
+            dec = archive.consider(_entry_from_eval(cand.spec, cand.niche, cand.eval_result))
             if dec.accepted: elite_meta[cand.spec.spec_id] = cand
             elif dec.action == "rejected_behavioral_duplicate":
                 _log_dead(spec_id=cand.spec.spec_id, question_spec_hash=cand.spec.question_spec_hash, generator_model=cand.binding.backend.model_id, stage="stage5_archive", reason_code="behavioral_duplicate", duplicate_of_spec_id=dec.most_correlated_spec_id)
@@ -694,14 +960,30 @@ def run_arena_loop(
     held_out_report, archive_elites, priv_cnt = {}, [], sum(1 for c in held_out_cases if c.tier in ("private", "private_lockbox"))
     for niche, elite in sorted(archive.elites().items()):
         meta = elite_meta.get(elite.spec_id)
-        archive_elites.append({"spec_id": elite.spec_id, "question_spec_hash": elite.question_spec_hash, "niche": list(niche), "tuning_brier_score": elite.brier_score, "generator_model": meta.binding.backend.model_id if meta else "", "parent_spec_hashes": list(meta.parent_spec_hashes) if meta else [], "lifecycle": "experimental"})
+        archive_elites.append({
+            "spec_id": elite.spec_id, "question_spec_hash": elite.question_spec_hash, "niche": list(niche),
+            "tuning_brier_score": elite.brier_score, "tuning_fitness_score": elite.effective_fitness,
+            "tuning_shuffle_flip_rate": elite.shuffle_flip_rate,
+            "tuning_mean_delta_prob_l1": elite.mean_delta_prob_l1, "tuning_max_delta_prob_l1": elite.max_delta_prob_l1,
+            "generator_model": meta.binding.backend.model_id if meta else "",
+            "parent_spec_hashes": list(meta.parent_spec_hashes) if meta else [], "lifecycle": "experimental",
+        })
         if held_out_cases and meta is not None and not budget.glide_budget_exhausted:
             try:
                 ref = _score_cases(meta.spec, held_out_cases)
             except _GlideBudgetStop:
                 pass
             else:
-                held_out_report[elite.spec_id] = {"brier_score": ref.brier_score, "confident_count": ref.confident_count, "confident_correct": ref.confident_correct, "confident_errors": ref.confident_errors, "unsure_count": ref.unsure_count, "case_count": len(held_out_cases), "private_case_count": priv_cnt}
+                held_out_report[elite.spec_id] = {
+                    "brier_score": ref.brier_score, "fitness_score": ref.effective_fitness,
+                    "confident_count": ref.confident_count, "confident_correct": ref.confident_correct,
+                    "confident_errors": ref.confident_errors, "unsure_count": ref.unsure_count,
+                    "case_count": len(held_out_cases), "private_case_count": priv_cnt,
+                    "shuffle_tested_count": ref.shuffle_tested_count, "shuffle_flip_count": ref.shuffle_flip_count,
+                    "shuffle_flip_rate": ref.shuffle_flip_rate, "mean_delta_prob_l1": ref.mean_delta_prob_l1,
+                    "max_delta_prob_l1": ref.max_delta_prob_l1, "p50_delta_prob_l1": ref.p50_delta_prob_l1,
+                    "p95_delta_prob_l1": ref.p95_delta_prob_l1,
+                }
     return {"ok": True, "auto_promoted": False, "rounds_completed": budget.rounds_completed, "budget": budget.snapshot(), "backends": [{"backend_id": b.backend_id, "provider_kind": b.backend.provider_kind, "model_id": b.backend.model_id, "family": b.family, "is_local": b.is_local} for b in backends], "archive_elites": archive_elites, "held_out_report": held_out_report, "backend_errors": backend_errors, "rounds": round_summaries, "sparring_stats": total_sparring_stats, "dead_ends_count": len(dead_ends_ledger.load_entries()) if dead_ends_ledger is not None else 0}
 
 
@@ -742,8 +1024,8 @@ def _run_self_test() -> dict[str, Any]:
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="5-stage cross-family Arena loop CLI (#98, #117).")
     for flag in ("--backend", "--role-backend"): p.add_argument(flag, action="append", default=[])
-    for flag in ("--gen-backend", "--critique-backend", "--sparring-backend", "--crossbreed-backend", "--local-repo", "--local-packets", "--controls-dir", "--private-dir", "--dead-ends", "--telemetry-dir", "--env-file"): p.add_argument(flag, default=None)
-    for flag, kw in (("--git-ref", {"default": "HEAD"}), ("--failure-mode", {"default": "scope-discipline"}), ("--context-summary", {"default": "Evaluate PR diff alignment against declared slice objective."}), ("--max-rounds", {"type": int, "default": 1}), ("--max-frontier-calls", {"type": int, "default": 8}), ("--max-glide-calls", {"type": int, "default": 32}), ("--glide-workers", {"type": int, "default": scorer_mod.DEFAULT_WORKERS}), ("--live-glide", {"action": "store_true"}), ("--offline-replay", {"action": "store_true"}), ("--self-test", {"action": "store_true"})): p.add_argument(flag, **kw)
+    for flag in ("--gen-backend", "--critique-backend", "--sparring-backend", "--crossbreed-backend", "--local-repo", "--local-packets", "--controls-dir", "--private-dir", "--radar-diagnostics", "--dead-ends", "--telemetry-dir", "--env-file"): p.add_argument(flag, default=None)
+    for flag, kw in (("--git-ref", {"default": "HEAD"}), ("--failure-mode", {"default": "scope-discipline"}), ("--context-summary", {"default": "Evaluate PR diff alignment against declared slice objective."}), ("--max-rounds", {"type": int, "default": 1}), ("--max-frontier-calls", {"type": int, "default": 8}), ("--max-glide-calls", {"type": int, "default": 32}), ("--glide-workers", {"type": int, "default": scorer_mod.DEFAULT_WORKERS}), ("--max-tuning-flip-rate", {"type": float, "default": DEFAULT_MAX_TUNING_FLIP_RATE}), ("--max-tuning-l1-shift", {"type": float, "default": DEFAULT_MAX_TUNING_L1_SHIFT}), ("--shuffle-mode", {"default": "auto"}), ("--live-glide", {"action": "store_true"}), ("--offline-replay", {"action": "store_true"}), ("--self-test", {"action": "store_true"})): p.add_argument(flag, **kw)
     args = p.parse_args(argv)
     try:
         if args.self_test:
@@ -753,9 +1035,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("--live-glide and --offline-replay are mutually exclusive")
         if args.glide_workers < 1 or args.glide_workers > scorer_mod.MAX_WORKERS:
             raise ValueError(f"--glide-workers must be in 1..{scorer_mod.MAX_WORKERS}, got {args.glide_workers}")
+        if args.shuffle_mode not in VALID_OFFLINE_SHUFFLE_MODES:
+            raise ValueError(f"--shuffle-mode must be one of {sorted(VALID_OFFLINE_SHUFFLE_MODES)}, got {args.shuffle_mode!r}")
         if (args.controls_dir or args.private_dir) and not (args.live_glide or args.offline_replay):
             raise ValueError("--controls-dir/--private-dir requires explicit --live-glide or --offline-replay")
         loaded_env = load_env_file(args.env_file) if args.env_file else None
+        radar_diags = load_radar_diagnostics(args.radar_diagnostics) if args.radar_diagnostics else []
         specs, role_routes = list(args.backend) or ["qwen4"], {}
         for item in args.role_backend:
             if "=" not in item: raise arena_mod.ArenaPolicyError(f"invalid --role-backend {item!r}", error_code="invalid_role_route")
@@ -784,8 +1069,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 glide_client._read_api_key()
             glide_scorer: GlideScorerFn = scorer_mod.LiveGlideScorer(glide_client, workers=args.glide_workers)
         else:
-            glide_scorer = default_offline_glide_scorer
-        report = run_arena_loop(backends=bindings, failure_mode=args.failure_mode, context_summary=args.context_summary, role_routes=role_routes or None, local_contexts=local_ctxs, tuning_cases=tuning_cases, held_out_cases=held_out_cases, dead_ends_ledger=DeadEndsLedger(args.dead_ends) if args.dead_ends else None, telemetry=telemetry_mod.TelemetryWriter(args.telemetry_dir) if args.telemetry_dir else None, glide_scorer=glide_scorer, max_rounds=args.max_rounds, max_frontier_calls=args.max_frontier_calls, max_glide_calls=args.max_glide_calls)
+            glide_scorer = (
+                default_offline_glide_scorer
+                if args.shuffle_mode == "auto"
+                else (lambda sp, cs, _m=args.shuffle_mode: default_offline_glide_scorer(sp, cs, shuffle_mode=_m))
+            )
+        report = run_arena_loop(backends=bindings, failure_mode=args.failure_mode, context_summary=args.context_summary, role_routes=role_routes or None, local_contexts=local_ctxs, tuning_cases=tuning_cases, held_out_cases=held_out_cases, radar_diagnostics=radar_diags, dead_ends_ledger=DeadEndsLedger(args.dead_ends) if args.dead_ends else None, telemetry=telemetry_mod.TelemetryWriter(args.telemetry_dir) if args.telemetry_dir else None, glide_scorer=glide_scorer, max_rounds=args.max_rounds, max_frontier_calls=args.max_frontier_calls, max_glide_calls=args.max_glide_calls, max_tuning_flip_rate=args.max_tuning_flip_rate, max_tuning_l1_shift=args.max_tuning_l1_shift)
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0
     except client_mod.RetentionHardStopError as exc:
