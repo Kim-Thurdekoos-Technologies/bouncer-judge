@@ -16,6 +16,16 @@ ALWAYS_FORBIDDEN_MARKERS = (
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "expected_failed_assertion",
+    "changed by cargo-mutants",
+    "mutants.out/diff/",
+    "diff_path",
+)
+
+FORBIDDEN_PATCH_PATTERNS = (
+    re.compile(r"(?m)^diff --git "),
+    re.compile(r"(?m)^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@"),
+    re.compile(r"(?m)^--- \S+.*\n\+\+\+ "),
+    re.compile(r"(?i)\breplace\s+\S+(?:\s*->\s*\S+)?\s+with\s+"),
 )
 
 ALLOWED_STATUSES = frozenset({"PASS", "FAIL", "INCOMPLETE"})
@@ -100,6 +110,10 @@ def assert_public_payload_isolated(
     for marker in markers:
         if marker in payload:
             raise PublicLogError(f"public output leaked forbidden internal detail ({marker!r})")
+
+    for pat in FORBIDDEN_PATCH_PATTERNS:
+        if pat.search(payload):
+            raise PublicLogError("public output leaked mutation patch diff or replacement content")
 
     if re.search(r"gh[pousr]_[A-Za-z0-9_]{10,}", payload):
         raise PublicLogError("public output leaked a GitHub token pattern")
