@@ -201,46 +201,46 @@ runs:
         case "$DIAG_MODE" in
           collect)
             exec python3 -I "$script" collect \
-              --job "$DIAG_JOB" \
-              --output-file "$DIAG_OUTPUT_FILE" \
-              --compare-log "$DIAG_COMPARE_LOG" \
-              --compare-outcome "$DIAG_COMPARE_OUTCOME" \
-              --pr-guards-log "$DIAG_PR_GUARDS_LOG" \
-              --pr-guards-outcome "$DIAG_PR_GUARDS_OUTCOME" \
-              --candidate-tree-outcome "$DIAG_CANDIDATE_TREE_OUTCOME" \
-              --verify-tree-outcome "$DIAG_VERIFY_TREE_OUTCOME" \
-              --test-ledger-log "$DIAG_TEST_LEDGER_LOG" \
-              --test-ledger-outcome "$DIAG_TEST_LEDGER_OUTCOME" \
-              --ci-log "$DIAG_CI_LOG" \
-              --ci-outcome "$DIAG_CI_OUTCOME" \
-              --ci-exit-code "$DIAG_CI_EXIT_CODE" \
-              --ci-dir "$DIAG_CI_DIR" \
-              --bats-junit-log "$DIAG_BATS_JUNIT_LOG" \
-              --bats-junit-outcome "$DIAG_BATS_JUNIT_OUTCOME" \
-              --zizmor-log "$DIAG_ZIZMOR_LOG" \
-              --zizmor-outcome "$DIAG_ZIZMOR_OUTCOME" \
-              --slice-verdict-log "$DIAG_SLICE_VERDICT_LOG" \
-              --slice-verdict-outcome "$DIAG_SLICE_VERDICT_OUTCOME"
+              --job="$DIAG_JOB" \
+              --output-file="$DIAG_OUTPUT_FILE" \
+              --compare-log="$DIAG_COMPARE_LOG" \
+              --compare-outcome="$DIAG_COMPARE_OUTCOME" \
+              --pr-guards-log="$DIAG_PR_GUARDS_LOG" \
+              --pr-guards-outcome="$DIAG_PR_GUARDS_OUTCOME" \
+              --candidate-tree-outcome="$DIAG_CANDIDATE_TREE_OUTCOME" \
+              --verify-tree-outcome="$DIAG_VERIFY_TREE_OUTCOME" \
+              --test-ledger-log="$DIAG_TEST_LEDGER_LOG" \
+              --test-ledger-outcome="$DIAG_TEST_LEDGER_OUTCOME" \
+              --ci-log="$DIAG_CI_LOG" \
+              --ci-outcome="$DIAG_CI_OUTCOME" \
+              --ci-exit-code="$DIAG_CI_EXIT_CODE" \
+              --ci-dir="$DIAG_CI_DIR" \
+              --bats-junit-log="$DIAG_BATS_JUNIT_LOG" \
+              --bats-junit-outcome="$DIAG_BATS_JUNIT_OUTCOME" \
+              --zizmor-log="$DIAG_ZIZMOR_LOG" \
+              --zizmor-outcome="$DIAG_ZIZMOR_OUTCOME" \
+              --slice-verdict-log="$DIAG_SLICE_VERDICT_LOG" \
+              --slice-verdict-outcome="$DIAG_SLICE_VERDICT_OUTCOME"
             ;;
           publish)
             exec python3 -I "$script" publish \
-              --fragments-dir "$DIAG_FRAGMENTS_DIR" \
-              --repository "$DIAG_REPOSITORY" \
-              --event-name "$DIAG_EVENT_NAME" \
-              --head-sha "$DIAG_HEAD_SHA" \
-              --candidate-tree "$DIAG_CANDIDATE_TREE" \
-              --run-id "$DIAG_RUN_ID" \
-              --run-attempt "$DIAG_RUN_ATTEMPT" \
-              --outer-gate-result "$DIAG_OUTER_GATE_RESULT" \
-              --checks-result "$DIAG_CHECKS_RESULT" \
-              --workflows-result "$DIAG_WORKFLOWS_RESULT" \
-              --slice-worker-result "$DIAG_SLICE_WORKER_RESULT" \
-              --slice-verdict-result "$DIAG_SLICE_VERDICT_RESULT" \
-              --pr-number "$DIAG_PR_NUMBER" \
-              --pr-author "$DIAG_PR_AUTHOR" \
-              --pr-title "$DIAG_PR_TITLE" \
-              --base-ref "$DIAG_BASE_REF" \
-              --head-ref "$DIAG_HEAD_REF"
+              --fragments-dir="$DIAG_FRAGMENTS_DIR" \
+              --repository="$DIAG_REPOSITORY" \
+              --event-name="$DIAG_EVENT_NAME" \
+              --head-sha="$DIAG_HEAD_SHA" \
+              --candidate-tree="$DIAG_CANDIDATE_TREE" \
+              --run-id="$DIAG_RUN_ID" \
+              --run-attempt="$DIAG_RUN_ATTEMPT" \
+              --outer-gate-result="$DIAG_OUTER_GATE_RESULT" \
+              --checks-result="$DIAG_CHECKS_RESULT" \
+              --workflows-result="$DIAG_WORKFLOWS_RESULT" \
+              --slice-worker-result="$DIAG_SLICE_WORKER_RESULT" \
+              --slice-verdict-result="$DIAG_SLICE_VERDICT_RESULT" \
+              --pr-number="$DIAG_PR_NUMBER" \
+              --pr-author="$DIAG_PR_AUTHOR" \
+              --pr-title="$DIAG_PR_TITLE" \
+              --base-ref="$DIAG_BASE_REF" \
+              --head-ref="$DIAG_HEAD_REF"
             ;;
           *)
             echo "judge: FAIL  unknown diagnostic-summary mode: $DIAG_MODE" >&2

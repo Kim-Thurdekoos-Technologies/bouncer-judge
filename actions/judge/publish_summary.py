@@ -92,7 +92,10 @@ def _read_regular_bytes(path: Path, *, root: Path | None = None, max_bytes: int 
 
 
 def _read_log_if_present(path: Path | None, *, root: Path | None = None) -> str:
-    if path is None or not path.exists():
+    if path is None:
+        return ""
+    _reject_symlink_chain(path, root=root)
+    if not path.exists():
         return ""
     return _read_regular_bytes(path, root=root).decode("utf-8", errors="replace")
 
@@ -144,8 +147,8 @@ def _add_pruned_excerpt(
 ) -> None:
     if raw_text:
         summary.assert_redaction_clean(raw_text, private_markers=private_markers)
-    candidate = display_text if (display_text and display_text.strip()) else raw_text
-    if not candidate.strip():
+    candidate = display_text if (display_text and summary._strip_ansi_and_control(display_text).strip()) else raw_text
+    if not summary._strip_ansi_and_control(candidate).strip():
         return
     pruned = summary.prune_excerpt(candidate, private_markers=private_markers)
     item: dict[str, Any] = {"step": step, "status": status, **pruned}
@@ -687,6 +690,7 @@ def _load_fragment(fragments_dir: Path | None, job: str) -> dict[str, Any] | Non
     if fragments_dir is None:
         return None
     frag_path = fragments_dir / f"diag-{job}" / "fragment.json"
+    _reject_symlink_chain(frag_path, root=fragments_dir)
     if not frag_path.exists():
         return None
     raw = _read_regular_bytes(frag_path, root=fragments_dir, max_bytes=summary.MAX_PACKET_JSON_BYTES * 2)

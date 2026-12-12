@@ -610,6 +610,69 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
                     },
                 )
 
+            # Broken symlink fragment fails closed (even though Path.exists() is False).
+            (frags / "diag-checks" / "fragment.json").symlink_to(root / "nonexistent-target.json")
+            with self.assertRaises(summary.SchemaValidationError):
+                publish_summary.publish_step_summary(
+                    fragments_dir=frags,
+                    summary_file=root / "broken-sym.md",
+                    repository=REPO,
+                    event_name="pull_request",
+                    head_sha=HEAD_SHA,
+                    job_results={
+                        "outer-gate": "success",
+                        "checks": "failure",
+                        "workflows": "success",
+                        "slice-worker": "success",
+                        "slice-verdict": "skipped",
+                    },
+                )
+
+            # ANSI-only failing log emits structured finding without crashing prune_excerpt.
+            ansi_log = root / "ansi.log"
+            ansi_log.write_text("\x1b[31m   \x1b[0m\n", encoding="utf-8")
+            ansi_frag = publish_summary.collect_job_fragment(
+                job="workflows",
+                output_file=root / "ansi-frag.json",
+                outcomes={"zizmor": "failure"},
+                logs={"zizmor": ansi_log},
+            )
+            self.assertEqual(ansi_frag["excerpts"], [])
+            self.assertEqual(ansi_frag["findings"][0]["rule_id"], "workflows.zizmor")
+
+            # Leading-dash untrusted PR metadata (e.g. --help / -WIP) parses cleanly with --flag=value syntax.
+            (frags / "diag-checks" / "fragment.json").unlink()
+            _stage_pass_fragments(frags)
+            dash_summary = root / "dash-summary.md"
+            dash_res = _run_cli(
+                [
+                    "publish",
+                    f"--fragments-dir={frags}",
+                    f"--repository={REPO}",
+                    "--event-name=pull_request",
+                    f"--head-sha={HEAD_SHA}",
+                    f"--candidate-tree={TREE_SHA}",
+                    "--outer-gate-result=success",
+                    "--checks-result=success",
+                    "--workflows-result=success",
+                    "--slice-worker-result=success",
+                    "--slice-verdict-result=success",
+                    "--pr-number=88",
+                    "--pr-author=-bot",
+                    "--pr-title=--help -WIP fix",
+                    "--base-ref=main",
+                    "--head-ref=-feature",
+                ],
+                env_extra={"GITHUB_STEP_SUMMARY": str(dash_summary)},
+            )
+            self.assertEqual(dash_res.returncode, 0, dash_res.stderr)
+            dash_md = dash_summary.read_text(encoding="utf-8")
+            self.assertIn("pr_title: --help -WIP fix", dash_md)
+            self.assertIn("head_ref: -feature", dash_md)
+            action_yml = (REPO_ROOT / "actions" / "diagnostic-summary" / "action.yml").read_text(encoding="utf-8")
+            for flag in ("--pr-title=", "--pr-author=", "--base-ref=", "--head-ref="):
+                self.assertIn(flag, action_yml)
+
     def test_judge_workflow_diagnostic_summary_wiring_and_sha_pins(self) -> None:
         wf_text = (REPO_ROOT / ".github" / "workflows" / "judge.yml").read_text(encoding="utf-8")
 
