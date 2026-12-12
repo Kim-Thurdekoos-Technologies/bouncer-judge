@@ -35,7 +35,7 @@ jobs:
           persist-credentials: false
       - name: The check files must be the judge's copies
         id: compare
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@fe28633a0a1648765d9b178e1b73593c99822fc4
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@e1c43262faac959eccc0505f00ef558c755ee532
         with:
           log-file: ${{ runner.temp }}/diag-outer-gate/compare.log
       - name: Enforce static PR guards (mixed-PR and epic-completeness)
@@ -66,7 +66,7 @@ jobs:
           printf 'candidate-tree=%s\n' "$tree" >> "$GITHUB_OUTPUT"
       - name: Collect outer-gate diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@fe28633a0a1648765d9b178e1b73593c99822fc4
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@e1c43262faac959eccc0505f00ef558c755ee532
         with:
           mode: collect
           job: outer-gate
@@ -183,7 +183,7 @@ jobs:
         run: scripts/status.sh || true
       - name: Collect checks diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@fe28633a0a1648765d9b178e1b73593c99822fc4
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@e1c43262faac959eccc0505f00ef558c755ee532
         with:
           mode: collect
           job: checks
@@ -235,7 +235,7 @@ jobs:
           exit "$tee_rc"
       - name: Collect workflows diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@fe28633a0a1648765d9b178e1b73593c99822fc4
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@e1c43262faac959eccc0505f00ef558c755ee532
         with:
           mode: collect
           job: workflows
@@ -355,7 +355,7 @@ jobs:
           if-no-files-found: ignore
       - name: Collect slice-verdict diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@fe28633a0a1648765d9b178e1b73593c99822fc4
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@e1c43262faac959eccc0505f00ef558c755ee532
         with:
           mode: collect
           job: slice-verdict
@@ -386,7 +386,7 @@ jobs:
           path: ${{ runner.temp }}/diag-in
       - name: Publish deterministic diagnostic Step Summary
         id: publish-summary
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@fe28633a0a1648765d9b178e1b73593c99822fc4
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@e1c43262faac959eccc0505f00ef558c755ee532
         with:
           mode: publish
           fragments-dir: ${{ runner.temp }}/diag-in
