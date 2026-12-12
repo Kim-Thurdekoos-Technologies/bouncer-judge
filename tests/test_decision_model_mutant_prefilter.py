@@ -243,9 +243,14 @@ class EquivalencePrefilterRulesTests(unittest.TestCase):
             ("pkg/a.py", "-     s = 'a b'\n+     s = 'a  b'", "def f() -> str:\n    s = 'a b'\n    return s"),
             # Rust token split changes syntax/meaning
             ("src/a.rs", "- let y = x >> 1;\n+ let y = x > > 1;", "pub fn f(x: i32) -> i32 { let y = x >> 1; y }"),
-            # Python indentation change alters control flow!
+            # Python indentation changes alter control flow (including 1-space vs 0-space!)
             ("pkg/a.py", "-     return x\n+         return x", "def f(x: int) -> int:\n    return x"),
-            # Python blank line when triple-quoted string exists -> conservative None
+            ("pkg/a.py", "- x = 1\n+x = 1", "def f(cond: bool) -> int:\n x = 0\n if cond:\n  x = 1\n return x"),
+            # Multi-line string literals (Rust & Python): whitespace or comment-like text inside strings is observable!
+            ("src/a.rs", "-     line 2\n+       line 2", 'pub fn msg() -> &\'static str {\n    "line 1\n    line 2\nline 3"\n}'),
+            ("src/a.rs", "- // old\n+ // new", 'pub fn msg() -> &\'static str {\n    "line 1\n// old\nline 3"\n}'),
+            ("pkg/a.py", "-     line 2\n+     line  2", 'def msg() -> str:\n    return """line 1\n    line 2\nline 3"""'),
+            ("pkg/a.py", "-     x = 1  # old\n+     x = 1  # new", 'def msg() -> str:\n    return """\n    x = 1  # old\n    """'),
             ("pkg/a.py", "+ ", 'def f() -> str:\n    return """a\nb"""'),
             # Unknown extension -> never guess comment syntax
             ("scripts/run.sh", "- x=1 # old\n+ x=1 # new", "f() { x=1; }"),
@@ -463,7 +468,12 @@ class EquivalencePrefilterRulesTests(unittest.TestCase):
                 "py_decorated", "pkg/f.py", "- if x <= 0:\n+ if x < 0:",
                 "@custom_wrapper\ndef clamp(x: int) -> int:\n    if x <= 0:\n        return 0\n    return x\n",
             ),
-            # Wrong operator swap & unrecognized syntax
+            # Python boundary swap that also alters indentation MUST NOT pass
+            (
+                "py_boundary_swap_indent_change", "pkg/f.py", "-     if x <= 0:\n+ if x < 0:",
+                "def clamp(x: int) -> int:\n    if x <= 0:\n        return 0\n    return x\n",
+            ),
+            # Python syntax error
             (
                 "rust_wrong_op_swap", "src/f.rs", "- if x <= 0 {\n+ if x >= 0 {",
                 "pub fn clamp(x: i32) -> i32 {\n    if x <= 0 { return 0; }\n    x\n}",

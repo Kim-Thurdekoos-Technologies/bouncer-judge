@@ -102,8 +102,14 @@ def _parse_single_hunk_diff(diff_text: str) -> tuple[list[str], list[str]] | Non
     return (removed, added) if (removed or added) else None
 
 
-def _strip_diff_pad(lines: Sequence[str]) -> list[str]:
-    return [ln[1:] if ln.startswith(" ") else "" for ln in lines] if lines and all(ln == "" or ln.startswith(" ") for ln in lines) else list(lines)
+def _strip_diff_pad_pair(removed: Sequence[str], added: Sequence[str]) -> tuple[list[str], list[str]]:
+    both = [ln for ln in (*removed, *added) if ln != ""]
+    if both and all(ln.startswith(" ") for ln in both):
+        return (
+            [ln[1:] if ln.startswith(" ") else "" for ln in removed],
+            [ln[1:] if ln.startswith(" ") else "" for ln in added],
+        )
+    return list(removed), list(added)
 
 
 def _tokenize_rust(text: str) -> list[tuple[str, str]] | None:
@@ -142,24 +148,46 @@ def _tokenize_python(text: str) -> tuple[list[tuple[int, str]], list[str]] | Non
     return toks, indents
 
 
+def _py_has_multiline_or_bad_tokens(fn_text: str) -> bool:
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(textwrap.dedent(fn_text)).readline):
+            if tok.type == tokenize.STRING and tok.start[0] != tok.end[0]:
+                return True
+    except (tokenize.TokenError, IndentationError):
+        return True
+    return False
+
+
 def _is_noop_diff(file_path: str, removed: Sequence[str], added: Sequence[str], fn_text: str) -> bool:
-    low, old_txt, new_txt = file_path.strip().lower(), "\n".join(_strip_diff_pad(removed)), "\n".join(_strip_diff_pad(added))
+    low = file_path.strip().lower()
+    rem_lines, add_lines = _strip_diff_pad_pair(removed, added)
+    old_txt, new_txt = "\n".join(rem_lines), "\n".join(add_lines)
     if low.endswith(".rs"):
+        fn_toks = _tokenize_rust(fn_text)
+        if fn_toks is None or any(k == "STR" and "\n" in v for k, v in fn_toks):
+            return False
         t_o, t_n = _tokenize_rust(old_txt), _tokenize_rust(new_txt)
         return t_o is not None and t_o == t_n
     if low.endswith(".py"):
+        if _py_has_multiline_or_bad_tokens(fn_text):
+            return False
         p_o, p_n = _tokenize_python(old_txt), _tokenize_python(new_txt)
-        return p_o is not None and p_o == p_n and (bool(p_o[0]) or ('"""' not in fn_text and "'''" not in fn_text))
+        return p_o is not None and p_o == p_n
     return False
 
 
 def _extract_boundary_swap(file_path: str, removed: Sequence[str], added: Sequence[str]) -> tuple[str, str] | None:
     if len(removed) != 1 or len(added) != 1:
         return None
-    old_ln, new_ln, low = _strip_diff_pad(removed)[0], _strip_diff_pad(added)[0], file_path.strip().lower()
+    rem_lines, add_lines = _strip_diff_pad_pair(removed, added)
+    old_ln, new_ln, low = rem_lines[0], add_lines[0], file_path.strip().lower()
     if low.endswith(".rs"):
         t_o, t_n, op_k = _tokenize_rust(old_ln), _tokenize_rust(new_ln), "OP"
     elif low.endswith(".py"):
+        old_indent = old_ln[: len(old_ln) - len(old_ln.lstrip(" \t"))]
+        new_indent = new_ln[: len(new_ln) - len(new_ln.lstrip(" \t"))]
+        if old_indent != new_indent:
+            return None
         po, pn = _tokenize_python(old_ln.lstrip()), _tokenize_python(new_ln.lstrip())
         t_o, t_n, op_k = (po[0] if po else None), (pn[0] if pn else None), tokenize.OP
     else:
@@ -236,6 +264,8 @@ def _py_parse_stmts(fn_text: str) -> list[Stmt] | None:
         return None
     mutated: set[str] = set()
     match_as = getattr(ast, "MatchAs", ())
+    match_star = getattr(ast, "MatchStar", ())
+    match_map = getattr(ast, "MatchMapping", ())
     for node in ast.walk(fn):
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
             mutated.add(node.id)
@@ -245,8 +275,16 @@ def _py_parse_stmts(fn_text: str) -> list[Stmt] | None:
             mutated.add(node.name)
         elif isinstance(node, ast.alias):
             mutated.add(node.asname or node.name.split(".")[0])
+        elif isinstance(node, ast.ClassDef):
+            mutated.add(node.name)
         elif match_as and isinstance(node, match_as) and node.name:
             mutated.add(node.name)
+        elif match_star and isinstance(node, match_star) and node.name:
+            mutated.add(node.name)
+        elif match_map and isinstance(node, match_map) and node.rest:
+            mutated.add(node.rest)
+        elif isinstance(node, ast.Lambda):
+            mutated.update(a.arg for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node is not fn:
             mutated.update([node.name] + [a.arg for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs])
     int_params = frozenset(a.arg for a in fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs if isinstance(a.annotation, ast.Name) and a.annotation.id == "int" and a.arg not in mutated)
