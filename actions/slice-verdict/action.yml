@@ -34,6 +34,10 @@ inputs:
   public-output:
     description: Path to write isolated public verdict summary JSON
     required: true
+  log-file:
+    description: Optional path outside the checkout to capture combined stdout/stderr for diagnostic summaries.
+    required: false
+    default: ""
 runs:
   using: composite
   steps:
@@ -49,16 +53,32 @@ runs:
         VERDICT_RUN_ID: ${{ inputs.run-id }}
         VERDICT_RUN_ATTEMPT: ${{ inputs.run-attempt }}
         VERDICT_PUBLIC_OUTPUT: ${{ inputs.public-output }}
+        VERDICT_LOG_FILE: ${{ inputs.log-file }}
       run: |
         set -euo pipefail
-        python3 "$GITHUB_ACTION_PATH/verify.py" \
-          --evidence-file "$VERDICT_EVIDENCE_FILE" \
-          --expected-evidence-sha256 "$VERDICT_EXPECTED_SHA256" \
-          --event-name "$VERDICT_EVENT_NAME" \
-          --repository "$VERDICT_REPOSITORY" \
-          --head-sha "$VERDICT_HEAD_SHA" \
-          --base-sha "$VERDICT_BASE_SHA" \
-          --pr-number "$VERDICT_PR_NUMBER" \
-          --run-id "$VERDICT_RUN_ID" \
-          --run-attempt "$VERDICT_RUN_ATTEMPT" \
+        cmd=(
+          python3 "$GITHUB_ACTION_PATH/verify.py"
+          --evidence-file "$VERDICT_EVIDENCE_FILE"
+          --expected-evidence-sha256 "$VERDICT_EXPECTED_SHA256"
+          --event-name "$VERDICT_EVENT_NAME"
+          --repository "$VERDICT_REPOSITORY"
+          --head-sha "$VERDICT_HEAD_SHA"
+          --base-sha "$VERDICT_BASE_SHA"
+          --pr-number "$VERDICT_PR_NUMBER"
+          --run-id "$VERDICT_RUN_ID"
+          --run-attempt "$VERDICT_RUN_ATTEMPT"
           --public-output "$VERDICT_PUBLIC_OUTPUT"
+        )
+        if [ -n "${VERDICT_LOG_FILE:-}" ]; then
+          mkdir -p "$(dirname "$VERDICT_LOG_FILE")"
+          set +e
+          "${cmd[@]}" 2>&1 | tee "$VERDICT_LOG_FILE"
+          pipe_rc=("${PIPESTATUS[@]}")
+          rc=${pipe_rc[0]}
+          tee_rc=${pipe_rc[1]}
+          set -e
+          [ "$rc" -eq 0 ] || exit "$rc"
+          exit "$tee_rc"
+        else
+          "${cmd[@]}"
+        fi

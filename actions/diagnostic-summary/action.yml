@@ -1,0 +1,267 @@
+name: Bouncer Judge Diagnostic Summary
+description: Collects pruned per-job diagnostic fragments and publishes one deterministic GitHub Step Summary.
+inputs:
+  mode:
+    description: "'collect' to stage one job's pruned fragment JSON, or 'publish' to render and write $GITHUB_STEP_SUMMARY."
+    required: true
+  job:
+    description: Job name for collect mode (outer-gate, checks-lint, checks-rust, checks-shell, workflows, slice-verdict)
+    required: false
+    default: ""
+  output-file:
+    description: Output JSON fragment path for collect mode
+    required: false
+    default: ""
+  compare-log:
+    description: Path to compare.sh log
+    required: false
+    default: ""
+  compare-outcome:
+    description: Outcome of compare step
+    required: false
+    default: ""
+  pr-guards-log:
+    description: Path to static pr-guards log
+    required: false
+    default: ""
+  pr-guards-outcome:
+    description: Outcome of static pr-guards step
+    required: false
+    default: ""
+  candidate-tree-outcome:
+    description: Outcome of candidate-tree step
+    required: false
+    default: ""
+  pre-verify-log:
+    description: Path to pre-execution ci-lane verify-tree log
+    required: false
+    default: ""
+  pre-verify-outcome:
+    description: Outcome of pre-execution ci-lane verify-tree step
+    required: false
+    default: ""
+  post-verify-log:
+    description: Path to post-execution ci-lane verify-tree log
+    required: false
+    default: ""
+  post-verify-outcome:
+    description: Outcome of post-execution ci-lane verify-tree step
+    required: false
+    default: ""
+  lane-log:
+    description: Path to ci-lane run-lane combined output log
+    required: false
+    default: ""
+  lane-outcome:
+    description: Outcome of ci-lane run-lane step
+    required: false
+    default: ""
+  test-ledger-log:
+    description: Path to test-ledger log
+    required: false
+    default: ""
+  test-ledger-outcome:
+    description: Outcome of test-ledger step
+    required: false
+    default: ""
+  bats-junit-log:
+    description: Path to bats-junit verification log
+    required: false
+    default: ""
+  bats-junit-outcome:
+    description: Outcome of bats-junit verification step
+    required: false
+    default: ""
+  zizmor-log:
+    description: Path to zizmor log
+    required: false
+    default: ""
+  zizmor-outcome:
+    description: Outcome of zizmor step
+    required: false
+    default: ""
+  slice-verdict-log:
+    description: Path to slice-verdict log
+    required: false
+    default: ""
+  slice-verdict-outcome:
+    description: Outcome of slice-verdict step
+    required: false
+    default: ""
+  fragments-dir:
+    description: Directory containing downloaded diag-* artifacts for publish mode
+    required: false
+    default: ""
+  repository:
+    description: GitHub repository owner/name
+    required: false
+    default: ""
+  event-name:
+    description: GitHub Actions event name
+    required: false
+    default: ""
+  head-sha:
+    description: Authoritative commit SHA under test
+    required: false
+    default: ""
+  candidate-tree:
+    description: Authoritative verified candidate git tree hash
+    required: false
+    default: ""
+  run-id:
+    description: GitHub Actions run ID
+    required: false
+    default: ""
+  run-attempt:
+    description: GitHub Actions run attempt
+    required: false
+    default: ""
+  outer-gate-result:
+    description: Authoritative needs.outer-gate.result
+    required: false
+    default: ""
+  checks-lint-result:
+    description: Authoritative needs.checks-lint.result
+    required: false
+    default: ""
+  checks-rust-result:
+    description: Authoritative needs.checks-rust.result
+    required: false
+    default: ""
+  checks-shell-result:
+    description: Authoritative needs.checks-shell.result
+    required: false
+    default: ""
+  workflows-result:
+    description: Authoritative needs.workflows.result
+    required: false
+    default: ""
+  slice-worker-result:
+    description: Authoritative needs.slice-worker.result
+    required: false
+    default: ""
+  slice-verdict-result:
+    description: Authoritative needs.slice-verdict.result
+    required: false
+    default: ""
+  pr-number:
+    description: Pull request number when available
+    required: false
+    default: ""
+  pr-author:
+    description: Untrusted pull request author login
+    required: false
+    default: ""
+  pr-title:
+    description: Untrusted pull request title
+    required: false
+    default: ""
+  base-ref:
+    description: Untrusted pull request base ref
+    required: false
+    default: ""
+  head-ref:
+    description: Untrusted pull request head ref
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        DIAG_MODE: ${{ inputs.mode }}
+        DIAG_JOB: ${{ inputs.job }}
+        DIAG_OUTPUT_FILE: ${{ inputs.output-file }}
+        DIAG_COMPARE_LOG: ${{ inputs.compare-log }}
+        DIAG_COMPARE_OUTCOME: ${{ inputs.compare-outcome }}
+        DIAG_PR_GUARDS_LOG: ${{ inputs.pr-guards-log }}
+        DIAG_PR_GUARDS_OUTCOME: ${{ inputs.pr-guards-outcome }}
+        DIAG_CANDIDATE_TREE_OUTCOME: ${{ inputs.candidate-tree-outcome }}
+        DIAG_PRE_VERIFY_LOG: ${{ inputs.pre-verify-log }}
+        DIAG_PRE_VERIFY_OUTCOME: ${{ inputs.pre-verify-outcome }}
+        DIAG_POST_VERIFY_LOG: ${{ inputs.post-verify-log }}
+        DIAG_POST_VERIFY_OUTCOME: ${{ inputs.post-verify-outcome }}
+        DIAG_LANE_LOG: ${{ inputs.lane-log }}
+        DIAG_LANE_OUTCOME: ${{ inputs.lane-outcome }}
+        DIAG_TEST_LEDGER_LOG: ${{ inputs.test-ledger-log }}
+        DIAG_TEST_LEDGER_OUTCOME: ${{ inputs.test-ledger-outcome }}
+        DIAG_BATS_JUNIT_LOG: ${{ inputs.bats-junit-log }}
+        DIAG_BATS_JUNIT_OUTCOME: ${{ inputs.bats-junit-outcome }}
+        DIAG_ZIZMOR_LOG: ${{ inputs.zizmor-log }}
+        DIAG_ZIZMOR_OUTCOME: ${{ inputs.zizmor-outcome }}
+        DIAG_SLICE_VERDICT_LOG: ${{ inputs.slice-verdict-log }}
+        DIAG_SLICE_VERDICT_OUTCOME: ${{ inputs.slice-verdict-outcome }}
+        DIAG_FRAGMENTS_DIR: ${{ inputs.fragments-dir }}
+        DIAG_REPOSITORY: ${{ inputs.repository }}
+        DIAG_EVENT_NAME: ${{ inputs.event-name }}
+        DIAG_HEAD_SHA: ${{ inputs.head-sha }}
+        DIAG_CANDIDATE_TREE: ${{ inputs.candidate-tree }}
+        DIAG_RUN_ID: ${{ inputs.run-id }}
+        DIAG_RUN_ATTEMPT: ${{ inputs.run-attempt }}
+        DIAG_OUTER_GATE_RESULT: ${{ inputs.outer-gate-result }}
+        DIAG_CHECKS_LINT_RESULT: ${{ inputs.checks-lint-result }}
+        DIAG_CHECKS_RUST_RESULT: ${{ inputs.checks-rust-result }}
+        DIAG_CHECKS_SHELL_RESULT: ${{ inputs.checks-shell-result }}
+        DIAG_WORKFLOWS_RESULT: ${{ inputs.workflows-result }}
+        DIAG_SLICE_WORKER_RESULT: ${{ inputs.slice-worker-result }}
+        DIAG_SLICE_VERDICT_RESULT: ${{ inputs.slice-verdict-result }}
+        DIAG_PR_NUMBER: ${{ inputs.pr-number }}
+        DIAG_PR_AUTHOR: ${{ inputs.pr-author }}
+        DIAG_PR_TITLE: ${{ inputs.pr-title }}
+        DIAG_BASE_REF: ${{ inputs.base-ref }}
+        DIAG_HEAD_REF: ${{ inputs.head-ref }}
+      run: |
+        set -euo pipefail
+        script="$GITHUB_ACTION_PATH/../judge/publish_summary.py"
+        case "$DIAG_MODE" in
+          collect)
+            exec python3 -I "$script" collect \
+              --job="$DIAG_JOB" \
+              --output-file="$DIAG_OUTPUT_FILE" \
+              --compare-log="$DIAG_COMPARE_LOG" \
+              --compare-outcome="$DIAG_COMPARE_OUTCOME" \
+              --pr-guards-log="$DIAG_PR_GUARDS_LOG" \
+              --pr-guards-outcome="$DIAG_PR_GUARDS_OUTCOME" \
+              --candidate-tree-outcome="$DIAG_CANDIDATE_TREE_OUTCOME" \
+              --pre-verify-log="$DIAG_PRE_VERIFY_LOG" \
+              --pre-verify-outcome="$DIAG_PRE_VERIFY_OUTCOME" \
+              --post-verify-log="$DIAG_POST_VERIFY_LOG" \
+              --post-verify-outcome="$DIAG_POST_VERIFY_OUTCOME" \
+              --lane-log="$DIAG_LANE_LOG" \
+              --lane-outcome="$DIAG_LANE_OUTCOME" \
+              --test-ledger-log="$DIAG_TEST_LEDGER_LOG" \
+              --test-ledger-outcome="$DIAG_TEST_LEDGER_OUTCOME" \
+              --bats-junit-log="$DIAG_BATS_JUNIT_LOG" \
+              --bats-junit-outcome="$DIAG_BATS_JUNIT_OUTCOME" \
+              --zizmor-log="$DIAG_ZIZMOR_LOG" \
+              --zizmor-outcome="$DIAG_ZIZMOR_OUTCOME" \
+              --slice-verdict-log="$DIAG_SLICE_VERDICT_LOG" \
+              --slice-verdict-outcome="$DIAG_SLICE_VERDICT_OUTCOME"
+            ;;
+          publish)
+            exec python3 -I "$script" publish \
+              --fragments-dir="$DIAG_FRAGMENTS_DIR" \
+              --repository="$DIAG_REPOSITORY" \
+              --event-name="$DIAG_EVENT_NAME" \
+              --head-sha="$DIAG_HEAD_SHA" \
+              --candidate-tree="$DIAG_CANDIDATE_TREE" \
+              --run-id="$DIAG_RUN_ID" \
+              --run-attempt="$DIAG_RUN_ATTEMPT" \
+              --outer-gate-result="$DIAG_OUTER_GATE_RESULT" \
+              --checks-lint-result="$DIAG_CHECKS_LINT_RESULT" \
+              --checks-rust-result="$DIAG_CHECKS_RUST_RESULT" \
+              --checks-shell-result="$DIAG_CHECKS_SHELL_RESULT" \
+              --workflows-result="$DIAG_WORKFLOWS_RESULT" \
+              --slice-worker-result="$DIAG_SLICE_WORKER_RESULT" \
+              --slice-verdict-result="$DIAG_SLICE_VERDICT_RESULT" \
+              --pr-number="$DIAG_PR_NUMBER" \
+              --pr-author="$DIAG_PR_AUTHOR" \
+              --pr-title="$DIAG_PR_TITLE" \
+              --base-ref="$DIAG_BASE_REF" \
+              --head-ref="$DIAG_HEAD_REF"
+            ;;
+          *)
+            echo "judge: FAIL  unknown diagnostic-summary mode: $DIAG_MODE" >&2
+            exit 2
+            ;;
+        esac
