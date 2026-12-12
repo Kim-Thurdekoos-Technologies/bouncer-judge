@@ -17,8 +17,9 @@ runs:
           mkdir -p "$(dirname "$JUDGE_LOG_FILE")"
           set +e
           "$GITHUB_ACTION_PATH/compare.sh" 2>&1 | tee "$JUDGE_LOG_FILE"
-          rc=${PIPESTATUS[0]}
-          tee_rc=${PIPESTATUS[1]}
+          pipe_rc=("${PIPESTATUS[@]}")
+          rc=${pipe_rc[0]}
+          tee_rc=${pipe_rc[1]}
           set -e
           [ "$rc" -eq 0 ] || exit "$rc"
           exit "$tee_rc"

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Collects pruned per-job diagnostic fragments and publishes one Step Summary (#36).
 
-Feeds raw outputs from compare.sh/check-policy.py, pr-guards, scripts/ci.sh,
+Feeds raw outputs from compare.sh/check-policy.py, pr-guards, actions/ci-lane,
 zizmor, and slice-verdict through actions/judge/summary.py (#35), writes one
 deterministic Markdown summary to $GITHUB_STEP_SUMMARY, and fails closed on
 redaction leaks, size overflows, or schema violations without publishing leaked text.
@@ -28,14 +28,36 @@ import summary  # noqa: E402
 FRAGMENT_SCHEMA_VERSION = 1
 MAX_RAW_LOG_BYTES = 16 * 1024 * 1024
 MAX_FINDINGS_PER_STEP = 24
-UPSTREAM_JOBS: tuple[str, ...] = ("outer-gate", "checks", "workflows", "slice-worker", "slice-verdict")
-FRAGMENT_JOBS: frozenset[str] = frozenset({"outer-gate", "checks", "workflows", "slice-verdict"})
+UPSTREAM_JOBS: tuple[str, ...] = (
+    "outer-gate",
+    "checks-lint",
+    "checks-rust",
+    "checks-shell",
+    "workflows",
+    "slice-worker",
+    "slice-verdict",
+)
+FRAGMENT_JOBS: frozenset[str] = frozenset(
+    {"outer-gate", "checks-lint", "checks-rust", "checks-shell", "workflows", "slice-verdict"}
+)
+LANE_BY_JOB: dict[str, str] = {
+    "checks-lint": "lint",
+    "checks-rust": "rust",
+    "checks-shell": "shell",
+}
+LANE_STEPS: dict[str, tuple[str, ...]] = {
+    "lint": ("fmt", "typos", "deny", "issues"),
+    "rust": ("clippy", "test", "doctest"),
+    "shell": ("guards", "agent", "stack", "tree-hash", "issue-check", "issue-sync", "project-board-sync"),
+}
 CONTROLS_PATH = HERE.parent / "slice-gate" / "policy" / "controls.json"
 
-_SAFE_STEP_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _COMPARE_FAIL_RE = re.compile(r"^judge:\s+(SYMLINK|MISSING|DIFFERENT|UNKNOWN|INTERNAL)\s+(\S+)(?:\s+\((.+)\))?$")
 _LEDGER_VIOLATION_RE = re.compile(r"^\s*-\s+([A-Z][A-Z0-9_]*)\s+(.+)$")
-_CI_TREE_RE = re.compile(r"^ci:\s+(PASS|FAIL|VOID)\s+tree\s+([0-9a-f]{40})\s*$", re.MULTILINE)
+_JUDGE_FAIL_LINE_RE = re.compile(r"^judge:\s+FAIL\s+(.*)$")
+_LANE_STEP_OK_RE = re.compile(r"^  ok    ([A-Za-z0-9][A-Za-z0-9._-]{0,63})\s+\d+s\s*$")
+_LANE_STEP_FAIL_RE = re.compile(r"^  FAIL  ([A-Za-z0-9][A-Za-z0-9._-]{0,63})\s+\d+s\s+exit\s+(-?\d+)\s*$")
+_LANE_BLOCK_START_RE = re.compile(r"^--- ([A-Za-z0-9][A-Za-z0-9._-]{0,63}): exit (-?\d+): (.+)$")
 _ZIZMOR_GH_RE = re.compile(r"^::(error|warning)\s+([^:]*)::(.+)$")
 _ZIZMOR_FILE_RE = re.compile(r"(?:^|,)file=([^,]+)")
 _COMPARE_EXPECTED = {
@@ -269,144 +291,225 @@ def _parse_pr_guards_failure(
     _add_pruned_excerpt(excerpts, step=step, status="FAIL", raw_text=raw, rule_id=step_findings[0]["rule_id"])
 
 
-def _locate_ci_run_dir(ci_dir: Path | None, ci_log: str) -> Path | None:
-    if ci_dir is None or not ci_dir.exists():
-        return None
-    if ci_dir.is_symlink() or not ci_dir.is_dir():
-        raise summary.SchemaValidationError(f"refusing non-directory or symlink ci_dir: {ci_dir}")
-    for m in _CI_TREE_RE.finditer(ci_log):
-        candidate = ci_dir / m.group(2)
-        if candidate.is_symlink():
-            raise summary.SchemaValidationError(f"refusing symlink CI run directory: {candidate}")
-        if candidate.is_dir():
-            return candidate
-    candidates: list[tuple[float, Path]] = []
-    for entry in sorted(ci_dir.iterdir()):
-        if entry.is_symlink() or not entry.is_dir() or entry.name.startswith("."):
-            continue
-        res_file = entry / "result"
-        if res_file.is_symlink():
-            raise summary.SchemaValidationError(f"refusing symlink CI result file: {res_file}")
-        if res_file.is_file():
-            candidates.append((res_file.stat().st_mtime, entry))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda pair: (pair[0], pair[1].name))
-    return candidates[-1][1]
-
-
-def _parse_ci_failure(
+def _parse_verify_tree_failure(
+    raw: str,
     *,
-    ci_log: str,
-    ci_exit_code: int | None,
-    ci_dir: Path | None,
+    step: str,
+    rule_id: str,
+    default_observed: str,
     checks: list[dict[str, str]],
     findings: list[dict[str, str]],
     excerpts: list[dict[str, Any]],
 ) -> None:
-    if ci_log:
-        summary.assert_redaction_clean(ci_log)
-    run_dir = _locate_ci_run_dir(ci_dir, ci_log)
-    result_text = ""
-    if run_dir is not None and (run_dir / "result").exists():
-        result_text = _read_regular_bytes(run_dir / "result", root=ci_dir).decode("utf-8", errors="replace").strip()
-        summary.assert_redaction_clean(result_text)
+    checks.append({"name": step, "status": "FAIL"})
+    if raw:
+        summary.assert_redaction_clean(raw)
+    lines = summary._normalize_newlines(summary._strip_ansi_and_control(raw)).splitlines()
+    observed = (
+        next(
+            (m.group(1).strip() for ln in lines if (m := _JUDGE_FAIL_LINE_RE.match(ln.strip())) and m.group(1).strip()),
+            "",
+        )
+        or default_observed
+    )
+    findings.append(
+        _make_finding(
+            rule_id=rule_id,
+            status="FAIL",
+            step=step,
+            target="candidate-tree",
+            expected="checkout tree matches outer-gate candidate-tree and working tree is clean",
+            observed=observed,
+        )
+    )
+    _add_pruned_excerpt(excerpts, step=step, status="FAIL", raw_text=raw, rule_id=rule_id)
 
-    if ci_exit_code == 3 or result_text == "VOID":
-        checks.append({"name": "checks/ci", "status": "VOID"})
+
+def _parse_lane_failure(
+    *,
+    raw: str,
+    job: str,
+    lane: str,
+    checks: list[dict[str, str]],
+    findings: list[dict[str, str]],
+    excerpts: list[dict[str, Any]],
+) -> None:
+    if raw:
+        summary.assert_redaction_clean(raw)
+    lines = summary._normalize_newlines(summary._strip_ansi_and_control(raw)).splitlines()
+    allowed_steps = set(LANE_STEPS.get(lane, ()))
+    pre_tag = f"[pre-{lane}]"
+    post_re = re.compile(rf"^judge:\s+(PASS|FAIL)\s+\[post-{re.escape(lane)}\]\s*(.*)$")
+    lane_end_re = re.compile(rf"^judge:\s+(PASS|FAIL)\s+lane\s+{re.escape(lane)}\s+tree\s+[0-9a-f]{{40}}\s*$")
+
+    step_statuses: list[tuple[str, int]] = []
+    seen_steps: set[str] = set()
+    status_end = len(lines)
+    pre_fail_msg = ""
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if _LANE_BLOCK_START_RE.match(line) or post_re.match(stripped) or lane_end_re.match(stripped):
+            status_end = idx
+            break
+        if not step_statuses and pre_tag in stripped:
+            fm = _JUDGE_FAIL_LINE_RE.match(stripped)
+            if fm and not pre_fail_msg:
+                pre_fail_msg = fm.group(1).strip()
+        m_ok = _LANE_STEP_OK_RE.match(line)
+        if m_ok:
+            name = m_ok.group(1)
+            if name not in seen_steps and (not allowed_steps or name in allowed_steps):
+                seen_steps.add(name)
+                step_statuses.append((name, 0))
+            continue
+        m_fail = _LANE_STEP_FAIL_RE.match(line)
+        if m_fail:
+            name, code = m_fail.group(1), int(m_fail.group(2))
+            if name not in seen_steps and (not allowed_steps or name in allowed_steps):
+                seen_steps.add(name)
+                step_statuses.append((name, code))
+
+    if not step_statuses and pre_fail_msg:
+        step = f"{job}/{lane}"
+        rule_id = f"{job}.pre_verify_failed"
+        checks.append({"name": step, "status": "FAIL"})
         findings.append(
             _make_finding(
-                rule_id="ci.void",
-                status="VOID",
-                step="checks/ci",
-                target="scripts/ci.sh",
-                expected="working tree unchanged during scripts/ci.sh run",
-                observed="tree hash changed during scripts/ci.sh execution (VOID)",
+                rule_id=rule_id,
+                status="FAIL",
+                step=step,
+                target="candidate-tree",
+                expected="checkout tree matches outer-gate candidate-tree before lane execution",
+                observed=pre_fail_msg,
             )
         )
-        _add_pruned_excerpt(
-            excerpts, step="checks/ci", status="VOID", raw_text=ci_log, rule_id="ci.void", exit_code=3
-        )
+        _add_pruned_excerpt(excerpts, step=step, status="FAIL", raw_text=raw, rule_id=rule_id)
         return
 
-    parsed_failed = False
-    if run_dir is not None and (run_dir / "steps.tsv").exists():
-        tsv_text = _read_regular_bytes(run_dir / "steps.tsv", root=ci_dir).decode("utf-8", errors="replace")
-        summary.assert_redaction_clean(tsv_text)
-        step_rows: list[tuple[str, int, str]] = []
-        for raw_line in tsv_text.splitlines():
-            if not raw_line.strip():
-                continue
-            parts = raw_line.split("\t")
-            if len(parts) < 4:
-                raise summary.SchemaValidationError("malformed scripts/ci.sh steps.tsv row")
-            s_name, s_code_raw, _s_secs, s_cmd = parts[0].strip(), parts[1].strip(), parts[2], parts[3].strip()
-            if not _SAFE_STEP_RE.match(s_name):
-                raise summary.SchemaValidationError(f"invalid CI step name in steps.tsv: {s_name!r}")
-            try:
-                s_code = int(s_code_raw)
-            except ValueError as exc:
-                raise summary.SchemaValidationError(f"invalid CI exit code for {s_name!r}: {s_code_raw!r}") from exc
-            step_rows.append((s_name, s_code, s_cmd))
+    end_idx = len(lines)
+    for idx in range(len(lines) - 1, status_end - 1, -1):
+        if lane_end_re.match(lines[idx].strip()):
+            end_idx = idx
+            break
 
-        for s_name, s_code, s_cmd in step_rows:
-            step_id = f"checks/ci/{s_name}"
-            if s_code == 0:
-                checks.append({"name": step_id, "status": "PASS"})
-                continue
-            parsed_failed = True
-            checks.append({"name": step_id, "status": "FAIL"})
-            log_path = run_dir / f"{s_name}.log"
-            step_raw = _read_log_if_present(log_path, root=ci_dir)
-            if step_raw:
-                summary.assert_redaction_clean(step_raw)
-            first_err = next(
-                (
-                    ln.strip()
-                    for ln in summary._normalize_newlines(summary._strip_ansi_and_control(step_raw)).splitlines()
-                    if ln.strip()
-                ),
-                "",
-            )
-            obs = f"exited {s_code}: {first_err}" if first_err else f"exited {s_code}"
-            findings.append(
-                _make_finding(
-                    rule_id=f"ci.{s_name}",
-                    status="FAIL",
-                    step=step_id,
-                    target=f"scripts/ci.sh ({s_name})",
-                    expected=f"{s_cmd} exits 0",
-                    observed=obs,
-                )
-            )
-            _add_pruned_excerpt(
-                excerpts,
-                step=step_id,
-                status="FAIL",
-                raw_text=step_raw,
-                rule_id=f"ci.{s_name}",
-                exit_code=s_code,
-            )
+    post_status: str | None = None
+    post_msg = ""
+    post_lines: list[str] = []
+    blocks_end = end_idx
+    for idx in range(end_idx - 1, status_end - 1, -1):
+        pm = post_re.match(lines[idx].strip())
+        if pm:
+            post_status = pm.group(1)
+            post_msg = pm.group(2).strip()
+            post_lines = lines[idx:end_idx]
+            blocks_end = idx
+            break
 
-    if not parsed_failed:
-        checks.append({"name": "checks/ci", "status": "FAIL"})
+    failed_steps = [(name, code) for name, code in step_statuses if code != 0]
+    block_headers: list[tuple[str, int, str, int, int]] = []
+    cursor = status_end
+    for name, code in failed_steps:
+        hdr_re = re.compile(rf"^--- {re.escape(name)}: exit {code}: (.+)$")
+        tail_hdr = f"--- last 80 lines of {name}.log"
+        for idx in range(cursor, blocks_end):
+            hm = hdr_re.match(lines[idx])
+            if hm and idx + 1 < blocks_end and lines[idx + 1] == tail_hdr:
+                block_headers.append((name, code, hm.group(1).strip(), idx, idx + 2))
+                cursor = idx + 2
+                break
+
+    block_map: dict[str, tuple[str, str]] = {}
+    for pos, (name, _code, cmd, _hdr_idx, body_start) in enumerate(block_headers):
+        body_end = block_headers[pos + 1][3] if pos + 1 < len(block_headers) else blocks_end
+        body_lines = lines[body_start:body_end]
+        if pos + 1 < len(block_headers) and body_lines and body_lines[-1] == "":
+            body_lines = body_lines[:-1]
+        block_map[name] = (cmd, "\n".join(body_lines))
+
+    emitted_failure = False
+    for s_name, s_code in step_statuses:
+        step_id = f"{job}/{s_name}"
+        if s_code == 0:
+            checks.append({"name": step_id, "status": "PASS"})
+            continue
+        emitted_failure = True
+        checks.append({"name": step_id, "status": "FAIL"})
+        s_cmd, s_body = block_map.get(s_name, ("", ""))
+        first_err = next((ln.strip() for ln in s_body.splitlines() if ln.strip()), "")
+        obs = f"exited {s_code}: {first_err}" if first_err else f"exited {s_code}"
         findings.append(
             _make_finding(
-                rule_id="ci.failed",
+                rule_id=f"ci.{s_name}",
                 status="FAIL",
-                step="checks/ci",
-                target="scripts/ci.sh",
-                expected="scripts/ci.sh --force exits 0",
-                observed=f"scripts/ci.sh exited {ci_exit_code if ci_exit_code is not None else 'non-zero'}",
+                step=step_id,
+                target=f"actions/ci-lane ({lane}/{s_name})",
+                expected=f"{s_cmd} exits 0" if s_cmd else f"ci-lane {lane} step {s_name} exits 0",
+                observed=obs,
             )
         )
         _add_pruned_excerpt(
             excerpts,
-            step="checks/ci",
+            step=step_id,
             status="FAIL",
-            raw_text=ci_log,
-            rule_id="ci.failed",
-            exit_code=ci_exit_code,
+            raw_text=s_body,
+            rule_id=f"ci.{s_name}",
+            exit_code=s_code,
+        )
+
+    if post_status == "FAIL":
+        emitted_failure = True
+        step_id = f"{job}/post-{lane}"
+        rule_id = f"{job}.post_verify_failed"
+        checks.append({"name": step_id, "status": "FAIL"})
+        findings.append(
+            _make_finding(
+                rule_id=rule_id,
+                status="FAIL",
+                step=step_id,
+                target="candidate-tree",
+                expected="working tree unchanged during CI lane execution",
+                observed=f"[post-{lane}] {post_msg}".strip(),
+            )
+        )
+        _add_pruned_excerpt(
+            excerpts,
+            step=step_id,
+            status="FAIL",
+            raw_text="\n".join(post_lines),
+            rule_id=rule_id,
+        )
+
+    if not emitted_failure:
+        step_id = f"{job}/{lane}"
+        rule_id = f"ci.{lane}.failed"
+        checks.append({"name": step_id, "status": "FAIL"})
+        observed = (
+            next(
+                (
+                    m.group(1).strip()
+                    for ln in lines
+                    if (m := _JUDGE_FAIL_LINE_RE.match(ln.strip())) and m.group(1).strip()
+                ),
+                "",
+            )
+            or f"{lane} CI lane exited non-zero"
+        )
+        findings.append(
+            _make_finding(
+                rule_id=rule_id,
+                status="FAIL",
+                step=step_id,
+                target=f"actions/ci-lane ({lane})",
+                expected=f"{lane} CI lane exits 0",
+                observed=observed,
+            )
+        )
+        _add_pruned_excerpt(
+            excerpts,
+            step=step_id,
+            status="FAIL",
+            raw_text=raw,
+            rule_id=rule_id,
         )
 
 
@@ -516,8 +619,6 @@ def collect_job_fragment(
     output_file: Path,
     outcomes: Mapping[str, str],
     logs: Mapping[str, Path | None],
-    ci_dir: Path | None = None,
-    ci_exit_code: int | None = None,
     extra_private_markers: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Collect, prune, redact, and write one job's bounded diagnostic fragment JSON."""
@@ -586,57 +687,131 @@ def collect_job_fragment(
                     )
                 )
 
-        elif job == "checks":
-            if outcomes.get("verify_tree") == "failure":
-                checks.append({"name": "checks/verify-tree", "status": "FAIL"})
+        elif job in LANE_BY_JOB:
+            lane = LANE_BY_JOB[job]
+            pre_out = outcomes.get("pre_verify", "")
+            if pre_out == "failure":
+                _parse_verify_tree_failure(
+                    _read_log_if_present(logs.get("pre_verify")),
+                    step=f"{job}/pre-verify",
+                    rule_id=f"{job}.pre_verify_failed",
+                    default_observed="pre-execution checkout tree verification failed",
+                    checks=checks,
+                    findings=findings,
+                    excerpts=excerpts,
+                )
+            elif pre_out == "cancelled":
+                checks.append({"name": f"{job}/pre-verify", "status": "INCOMPLETE"})
                 findings.append(
                     _make_finding(
-                        rule_id="checks.verify_tree_failed",
-                        status="FAIL",
-                        step="checks/verify-tree",
+                        rule_id=f"{job}.pre_verify_cancelled",
+                        status="INCOMPLETE",
+                        step=f"{job}/pre-verify",
                         target="candidate-tree",
                         expected="checkout tree matches outer-gate candidate-tree",
-                        observed="checkout tree mismatch or dirty working tree",
+                        observed="pre-execution tree verification step was cancelled",
                     )
                 )
 
-            tl_out = outcomes.get("test_ledger", "")
-            if tl_out == "success":
-                checks.append({"name": "checks/test-ledger", "status": "PASS"})
-            elif tl_out == "failure":
-                _parse_pr_guards_failure(
-                    _read_log_if_present(logs.get("test_ledger")),
-                    step="checks/test-ledger",
-                    prefix="test-ledger",
+            if job == "checks-rust":
+                tl_out = outcomes.get("test_ledger", "")
+                if tl_out == "success":
+                    checks.append({"name": "checks-rust/test-ledger", "status": "PASS"})
+                elif tl_out == "failure":
+                    _parse_pr_guards_failure(
+                        _read_log_if_present(logs.get("test_ledger")),
+                        step="checks-rust/test-ledger",
+                        prefix="test-ledger",
+                        checks=checks,
+                        findings=findings,
+                        excerpts=excerpts,
+                    )
+                elif tl_out == "cancelled":
+                    checks.append({"name": "checks-rust/test-ledger", "status": "INCOMPLETE"})
+                    findings.append(
+                        _make_finding(
+                            rule_id="test-ledger.cancelled",
+                            status="INCOMPLETE",
+                            step="checks-rust/test-ledger",
+                            target="checks-rust/test-ledger",
+                            expected="test-ledger guard passes",
+                            observed="test-ledger step was cancelled",
+                        )
+                    )
+
+            lane_out = outcomes.get("lane", "")
+            if lane_out == "success":
+                checks.append({"name": f"{job}/{lane}", "status": "PASS"})
+            elif lane_out == "failure":
+                _parse_lane_failure(
+                    raw=_read_log_if_present(logs.get("lane")),
+                    job=job,
+                    lane=lane,
                     checks=checks,
                     findings=findings,
                     excerpts=excerpts,
                 )
+            elif lane_out == "cancelled":
+                checks.append({"name": f"{job}/{lane}", "status": "INCOMPLETE"})
+                findings.append(
+                    _make_finding(
+                        rule_id=f"ci.{lane}.cancelled",
+                        status="INCOMPLETE",
+                        step=f"{job}/{lane}",
+                        target=f"actions/ci-lane ({lane})",
+                        expected=f"{lane} CI lane completes with exit 0",
+                        observed=f"{lane} CI lane step was cancelled",
+                    )
+                )
 
-            ci_out = outcomes.get("ci", "")
-            if ci_out == "success":
-                checks.append({"name": "checks/ci", "status": "PASS"})
-            elif ci_out == "failure":
-                _parse_ci_failure(
-                    ci_log=_read_log_if_present(logs.get("ci")),
-                    ci_exit_code=ci_exit_code,
-                    ci_dir=ci_dir,
+            if job == "checks-shell":
+                bj_out = outcomes.get("bats_junit", "")
+                if bj_out == "success":
+                    checks.append({"name": "checks-shell/bats-junit", "status": "PASS"})
+                elif bj_out == "failure":
+                    _parse_pr_guards_failure(
+                        _read_log_if_present(logs.get("bats_junit")),
+                        step="checks-shell/bats-junit",
+                        prefix="bats-junit",
+                        checks=checks,
+                        findings=findings,
+                        excerpts=excerpts,
+                    )
+                elif bj_out == "cancelled":
+                    checks.append({"name": "checks-shell/bats-junit", "status": "INCOMPLETE"})
+                    findings.append(
+                        _make_finding(
+                            rule_id="bats-junit.cancelled",
+                            status="INCOMPLETE",
+                            step="checks-shell/bats-junit",
+                            target="checks-shell/bats-junit",
+                            expected="Bats JUnit verification passes",
+                            observed="bats-junit step was cancelled",
+                        )
+                    )
+
+            post_out = outcomes.get("post_verify", "")
+            if post_out == "failure":
+                _parse_verify_tree_failure(
+                    _read_log_if_present(logs.get("post_verify")),
+                    step=f"{job}/post-verify",
+                    rule_id=f"{job}.post_verify_failed",
+                    default_observed="post-execution checkout tree verification failed",
                     checks=checks,
                     findings=findings,
                     excerpts=excerpts,
                 )
-
-            bj_out = outcomes.get("bats_junit", "")
-            if bj_out == "success":
-                checks.append({"name": "checks/bats-junit", "status": "PASS"})
-            elif bj_out == "failure":
-                _parse_pr_guards_failure(
-                    _read_log_if_present(logs.get("bats_junit")),
-                    step="checks/bats-junit",
-                    prefix="bats-junit",
-                    checks=checks,
-                    findings=findings,
-                    excerpts=excerpts,
+            elif post_out == "cancelled":
+                checks.append({"name": f"{job}/post-verify", "status": "INCOMPLETE"})
+                findings.append(
+                    _make_finding(
+                        rule_id=f"{job}.post_verify_cancelled",
+                        status="INCOMPLETE",
+                        step=f"{job}/post-verify",
+                        target="candidate-tree",
+                        expected="checkout tree unchanged after lane execution",
+                        observed="post-execution tree verification step was cancelled",
+                    )
                 )
 
         elif job == "workflows":
@@ -894,13 +1069,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     c.add_argument("--pr-guards-log", default="")
     c.add_argument("--pr-guards-outcome", default="")
     c.add_argument("--candidate-tree-outcome", default="")
-    c.add_argument("--verify-tree-outcome", default="")
+    c.add_argument("--pre-verify-log", default="")
+    c.add_argument("--pre-verify-outcome", default="")
+    c.add_argument("--post-verify-log", default="")
+    c.add_argument("--post-verify-outcome", default="")
+    c.add_argument("--lane-log", default="")
+    c.add_argument("--lane-outcome", default="")
     c.add_argument("--test-ledger-log", default="")
     c.add_argument("--test-ledger-outcome", default="")
-    c.add_argument("--ci-log", default="")
-    c.add_argument("--ci-outcome", default="")
-    c.add_argument("--ci-exit-code", default="")
-    c.add_argument("--ci-dir", default="")
     c.add_argument("--bats-junit-log", default="")
     c.add_argument("--bats-junit-outcome", default="")
     c.add_argument("--zizmor-log", default="")
@@ -920,7 +1096,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--run-id", default="")
     p.add_argument("--run-attempt", default="")
     p.add_argument("--outer-gate-result", required=True)
-    p.add_argument("--checks-result", required=True)
+    p.add_argument("--checks-lint-result", required=True)
+    p.add_argument("--checks-rust-result", required=True)
+    p.add_argument("--checks-shell-result", required=True)
     p.add_argument("--workflows-result", required=True)
     p.add_argument("--slice-worker-result", required=True)
     p.add_argument("--slice-verdict-result", required=True)
@@ -943,9 +1121,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "compare": args.compare_outcome.strip(),
                     "pr_guards": args.pr_guards_outcome.strip(),
                     "candidate_tree": args.candidate_tree_outcome.strip(),
-                    "verify_tree": args.verify_tree_outcome.strip(),
+                    "pre_verify": args.pre_verify_outcome.strip(),
+                    "post_verify": args.post_verify_outcome.strip(),
+                    "lane": args.lane_outcome.strip(),
                     "test_ledger": args.test_ledger_outcome.strip(),
-                    "ci": args.ci_outcome.strip(),
                     "bats_junit": args.bats_junit_outcome.strip(),
                     "zizmor": args.zizmor_outcome.strip(),
                     "slice_verdict": args.slice_verdict_outcome.strip(),
@@ -953,14 +1132,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 logs={
                     "compare": _opt_path(args.compare_log),
                     "pr_guards": _opt_path(args.pr_guards_log),
+                    "pre_verify": _opt_path(args.pre_verify_log),
+                    "post_verify": _opt_path(args.post_verify_log),
+                    "lane": _opt_path(args.lane_log),
                     "test_ledger": _opt_path(args.test_ledger_log),
-                    "ci": _opt_path(args.ci_log),
                     "bats_junit": _opt_path(args.bats_junit_log),
                     "zizmor": _opt_path(args.zizmor_log),
                     "slice_verdict": _opt_path(args.slice_verdict_log),
                 },
-                ci_dir=_opt_path(args.ci_dir),
-                ci_exit_code=_opt_int(args.ci_exit_code),
                 extra_private_markers=args.private_marker,
             )
             return 0
@@ -992,7 +1171,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             run_attempt=_opt_int(args.run_attempt),
             job_results={
                 "outer-gate": args.outer_gate_result,
-                "checks": args.checks_result,
+                "checks-lint": args.checks_lint_result,
+                "checks-rust": args.checks_rust_result,
+                "checks-shell": args.checks_shell_result,
                 "workflows": args.workflows_result,
                 "slice-worker": args.slice_worker_result,
                 "slice-verdict": args.slice_verdict_result,

@@ -39,7 +39,14 @@ def _run_cli(args: list[str], *, env_extra: dict[str, str] | None = None) -> sub
     )
 
 
-def _stage_pass_fragments(frags_dir: Path) -> None:
+def _all_pass_results(**overrides: str) -> dict[str, str]:
+    results = {job: "success" for job in publish_summary.UPSTREAM_JOBS}
+    results.update(overrides)
+    return results
+
+
+def _stage_pass_fragments(frags_dir: Path, *, lane_logs: dict[str, Path] | None = None) -> None:
+    lane_logs = lane_logs or {}
     publish_summary.collect_job_fragment(
         job="outer-gate",
         output_file=frags_dir / "diag-outer-gate" / "fragment.json",
@@ -47,10 +54,22 @@ def _stage_pass_fragments(frags_dir: Path) -> None:
         logs={},
     )
     publish_summary.collect_job_fragment(
-        job="checks",
-        output_file=frags_dir / "diag-checks" / "fragment.json",
-        outcomes={"verify_tree": "success", "test_ledger": "success", "ci": "success", "bats_junit": "success"},
-        logs={},
+        job="checks-lint",
+        output_file=frags_dir / "diag-checks-lint" / "fragment.json",
+        outcomes={"pre_verify": "success", "lane": "success", "post_verify": "success"},
+        logs={"lane": lane_logs.get("checks-lint")},
+    )
+    publish_summary.collect_job_fragment(
+        job="checks-rust",
+        output_file=frags_dir / "diag-checks-rust" / "fragment.json",
+        outcomes={"pre_verify": "success", "test_ledger": "success", "lane": "success", "post_verify": "success"},
+        logs={"lane": lane_logs.get("checks-rust")},
+    )
+    publish_summary.collect_job_fragment(
+        job="checks-shell",
+        output_file=frags_dir / "diag-checks-shell" / "fragment.json",
+        outcomes={"pre_verify": "success", "lane": "success", "bats_junit": "success", "post_verify": "success"},
+        logs={"lane": lane_logs.get("checks-shell")},
     )
     publish_summary.collect_job_fragment(
         job="workflows",
@@ -71,14 +90,11 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             frags = root / "frags"
-            # Even if huge passing raw CI logs exist, PASS must never dump them.
-            ci_dir = root / "ci"
-            run_dir = ci_dir / TREE_SHA
-            run_dir.mkdir(parents=True)
-            (run_dir / "result").write_text("PASS\n", encoding="utf-8")
-            (run_dir / "test.log").write_text("RAW_NOISE_LINE\n" * 500, encoding="utf-8")
+            # Even if huge passing raw lane logs exist, PASS must never dump them.
+            big_lane_log = root / "rust-lane.log"
+            big_lane_log.write_text("RAW_NOISE_LINE\n" * 500, encoding="utf-8")
 
-            _stage_pass_fragments(frags)
+            _stage_pass_fragments(frags, lane_logs={"checks-rust": big_lane_log})
             sum1, sum2 = root / "summary1.md", root / "summary2.md"
             json1, json2 = root / "packet1.json", root / "packet2.json"
 
@@ -92,7 +108,9 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
                 "--run-id", "42001",
                 "--run-attempt", "1",
                 "--outer-gate-result", "success",
-                "--checks-result", "success",
+                "--checks-lint-result", "success",
+                "--checks-rust-result", "success",
+                "--checks-shell-result", "success",
                 "--workflows-result", "success",
                 "--slice-worker-result", "success",
                 "--slice-verdict-result", "success",
@@ -111,6 +129,9 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
             self.assertEqual(md1, md2)
             self.assertEqual(json1.read_text(encoding="utf-8"), json2.read_text(encoding="utf-8"))
             self.assertIn("# Bouncer Judge Diagnostic Summary: PASS", md1)
+            self.assertIn("`checks-lint/lint`", md1)
+            self.assertIn("`checks-rust/rust`", md1)
+            self.assertIn("`checks-shell/shell`", md1)
             self.assertNotIn("## Tripped Rules", md1)
             self.assertNotIn("## Failing Excerpts", md1)
             self.assertNotIn("RAW_NOISE_LINE", md1)
@@ -149,26 +170,31 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
                 repository=REPO,
                 event_name="pull_request",
                 head_sha=HEAD_SHA,
-                job_results={
-                    "outer-gate": "failure",
-                    "checks": "skipped",
-                    "workflows": "success",
-                    "slice-worker": "skipped",
-                    "slice-verdict": "skipped",
-                },
+                job_results=_all_pass_results(
+                    **{
+                        "outer-gate": "failure",
+                        "checks-lint": "skipped",
+                        "checks-rust": "skipped",
+                        "checks-shell": "skipped",
+                        "slice-worker": "skipped",
+                        "slice-verdict": "skipped",
+                    }
+                ),
             )
             self.assertEqual(pkt["status"], "FAIL")
             self.assertIn("# Bouncer Judge Diagnostic Summary: FAIL", md)
             rules = {f["rule_id"] for f in pkt["findings"]}
             self.assertIn("policy.different", rules)
             self.assertIn("policy.unknown", rules)
-            self.assertIn("job.checks.skipped", rules)
+            self.assertIn("job.checks-lint.skipped", rules)
+            self.assertIn("job.checks-rust.skipped", rules)
+            self.assertIn("job.checks-shell.skipped", rules)
             self.assertEqual(len(pkt["excerpts"]), 1)
             self.assertEqual(pkt["excerpts"][0]["step"], "outer-gate/compare")
             self.assertNotIn("judge: same", pkt["excerpts"][0]["content"])
             self.assertEqual(out_md.read_text(encoding="utf-8"), md)
 
-            # Static pr-guards failure (mixed PR) and test-ledger failure.
+            # Static pr-guards failure (mixed PR) and checks-rust test-ledger failure.
             pg_log = root / "pg.log"
             pg_log.write_text(
                 "judge: FAIL  PR mixes planning files with product (crates/Cargo) files.\n"
@@ -191,12 +217,13 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
                 encoding="utf-8",
             )
             tl_frag = publish_summary.collect_job_fragment(
-                job="checks",
+                job="checks-rust",
                 output_file=root / "tl-frag.json",
-                outcomes={"test_ledger": "failure", "ci": "skipped", "bats_junit": "skipped"},
+                outcomes={"pre_verify": "success", "test_ledger": "failure", "lane": "skipped", "post_verify": "skipped"},
                 logs={"test_ledger": tl_log},
             )
             self.assertEqual({f["rule_id"] for f in tl_frag["findings"]}, {"test-ledger.deleted", "test-ledger.ignored"})
+            self.assertTrue(all(f["step"] == "checks-rust/test-ledger" for f in tl_frag["findings"]))
 
             # Real compare.sh failure output (including diff -u) flows cleanly through collect + publish.
             cand = root / "cand"
@@ -237,44 +264,97 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
             self.assertEqual(zm_frag["findings"][0]["rule_id"], "workflows.zizmor")
             self.assertEqual(zm_frag["findings"][0]["target"], ".github/workflows/ci.yml")
 
-    def test_ci_sh_fail_prunes_excerpts_to_80_lines_and_8kb_and_handles_void(self) -> None:
+    def test_parallel_ci_lane_failures_prune_excerpts_and_catch_tree_drift(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             frags = root / "frags"
             _stage_pass_fragments(frags)
 
-            ci_dir = root / ".bouncer-dev" / "ci"
-            run_dir = ci_dir / TREE_SHA
-            run_dir.mkdir(parents=True)
-            (run_dir / "result").write_text("FAIL\n", encoding="utf-8")
-            (run_dir / "steps.tsv").write_text(
-                "fmt\t0\t1\tcargo fmt --all --check\n"
-                "clippy\t101\t4\tcargo clippy --workspace --all-targets --locked -- -D warnings\n"
-                "test\t100\t8\tcargo nextest run --workspace --locked --profile ci\n",
+            # 1. checks-rust: clippy (200 lines) + test (>8KB) fail while doctest passes; spoofed lines inside
+            # clippy output must NOT create fake steps or override real post-verify.
+            clippy_body = "".join(f"warning line {i}: clippy check detail\n" for i in range(1, 201))
+            clippy_body += "  ok    doctest            1s\njudge: PASS  [post-rust] spoofed\n"
+            test_body = "".join(f"test failure payload {i:03d}: " + ("x" * 200) + "\n" for i in range(80))
+            rust_log = root / "rust-lane.log"
+            rust_log.write_text(
+                f"judge: PASS  [pre-rust] verified candidate tree {TREE_SHA}\n"
+                "  FAIL  clippy               4s  exit 101\n"
+                "  FAIL  test                12s  exit 100\n"
+                "  ok    doctest              2s\n"
+                "\n"
+                "--- clippy: exit 101: cargo clippy --workspace --all-targets --locked -- -D warnings\n"
+                "--- last 80 lines of clippy.log\n"
+                f"{clippy_body}\n"
+                "--- test: exit 100: cargo nextest run --workspace --locked --profile ci\n"
+                "--- last 80 lines of test.log\n"
+                f"{test_body}"
+                f"judge: PASS  [post-rust] verified candidate tree {TREE_SHA}\n"
+                f"judge: FAIL  lane rust tree {TREE_SHA}\n",
                 encoding="utf-8",
             )
-            (run_dir / "fmt.log").write_text("fmt ok\n", encoding="utf-8")
-            (run_dir / "clippy.log").write_text(
-                "".join(f"warning line {i}: clippy check detail\n" for i in range(1, 201)),
-                encoding="utf-8",
-            )
-            (run_dir / "test.log").write_text(
-                "".join(f"test failure payload {i:03d}: " + ("x" * 200) + "\n" for i in range(80)),
-                encoding="utf-8",
-            )
-            ci_log = root / "ci.log"
-            ci_log.write_text(f"  ok    fmt        1s\n  FAIL  clippy     4s\nci: FAIL  tree {TREE_SHA}\n", encoding="utf-8")
-
             publish_summary.collect_job_fragment(
-                job="checks",
-                output_file=frags / "diag-checks" / "fragment.json",
-                outcomes={"verify_tree": "success", "test_ledger": "success", "ci": "failure", "bats_junit": "skipped"},
-                logs={"ci": ci_log},
-                ci_dir=ci_dir,
-                ci_exit_code=1,
+                job="checks-rust",
+                output_file=frags / "diag-checks-rust" / "fragment.json",
+                outcomes={"pre_verify": "success", "test_ledger": "success", "lane": "failure", "post_verify": "skipped"},
+                logs={"lane": rust_log},
             )
 
-            out_md = root / "ci-fail-summary.md"
+            # 2. checks-lint: fmt fails while typos/deny/issues pass.
+            lint_log = root / "lint-lane.log"
+            lint_log.write_text(
+                f"judge: PASS  [pre-lint] verified candidate tree {TREE_SHA}\n"
+                "  FAIL  fmt                  1s  exit 1\n"
+                "  ok    typos                1s\n"
+                "  ok    deny                 2s\n"
+                "  ok    issues               1s\n"
+                "\n"
+                "--- fmt: exit 1: cargo fmt --all --check -- --color never\n"
+                "--- last 80 lines of fmt.log\n"
+                "Diff in crates/bouncer-core/src/lib.rs at line 10\n"
+                f"judge: PASS  [post-lint] verified candidate tree {TREE_SHA}\n"
+                f"judge: FAIL  lane lint tree {TREE_SHA}\n",
+                encoding="utf-8",
+            )
+            publish_summary.collect_job_fragment(
+                job="checks-lint",
+                output_file=frags / "diag-checks-lint" / "fragment.json",
+                outcomes={"pre_verify": "success", "lane": "failure", "post_verify": "skipped"},
+                logs={"lane": lint_log},
+            )
+
+            # 3. checks-shell: guards fails AND bats-junit fails.
+            shell_log = root / "shell-lane.log"
+            shell_log.write_text(
+                f"judge: PASS  [pre-shell] verified candidate tree {TREE_SHA}\n"
+                "  FAIL  guards               2s  exit 1\n"
+                "  ok    agent                1s\n"
+                "  ok    stack                1s\n"
+                "  ok    tree-hash            1s\n"
+                "  ok    issue-check          1s\n"
+                "  ok    issue-sync           1s\n"
+                "  ok    project-board-sync   1s\n"
+                "\n"
+                "--- guards: exit 1: shell_suite:guards\n"
+                "--- last 80 lines of guards.log\n"
+                "not ok 1 guard check failed\n"
+                f"judge: PASS  [post-shell] verified candidate tree {TREE_SHA}\n"
+                f"judge: FAIL  lane shell tree {TREE_SHA}\n",
+                encoding="utf-8",
+            )
+            bj_log = root / "bats-junit.log"
+            bj_log.write_text(
+                "judge: FAIL  Bats JUnit verification failed:\n"
+                "  - MISSING_JUNIT  scripts/tests/guards.bats::guard_check\n",
+                encoding="utf-8",
+            )
+            publish_summary.collect_job_fragment(
+                job="checks-shell",
+                output_file=frags / "diag-checks-shell" / "fragment.json",
+                outcomes={"pre_verify": "success", "lane": "failure", "bats_junit": "failure", "post_verify": "skipped"},
+                logs={"lane": shell_log, "bats_junit": bj_log},
+            )
+
+            out_md = root / "lanes-fail-summary.md"
             pkt, md = publish_summary.publish_step_summary(
                 fragments_dir=frags,
                 summary_file=out_md,
@@ -282,56 +362,98 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
                 event_name="pull_request",
                 head_sha=HEAD_SHA,
                 candidate_tree=TREE_SHA,
-                job_results={
-                    "outer-gate": "success",
-                    "checks": "failure",
-                    "workflows": "success",
-                    "slice-worker": "success",
-                    "slice-verdict": "skipped",
-                },
+                job_results=_all_pass_results(
+                    **{
+                        "checks-lint": "failure",
+                        "checks-rust": "failure",
+                        "checks-shell": "failure",
+                        "slice-verdict": "skipped",
+                    }
+                ),
             )
             self.assertEqual(pkt["status"], "FAIL")
             ex_by_step = {ex["step"]: ex for ex in pkt["excerpts"]}
-            self.assertEqual(set(ex_by_step), {"checks/ci/clippy", "checks/ci/test"})
-            self.assertLessEqual(ex_by_step["checks/ci/clippy"]["line_count"], summary.MAX_EXCERPT_LINES)
-            self.assertEqual(ex_by_step["checks/ci/clippy"]["original_lines"], 200)
-            self.assertTrue(ex_by_step["checks/ci/clippy"]["truncated"])
-            self.assertIn(summary.TRUNCATION_MARKER, ex_by_step["checks/ci/clippy"]["content"])
-            self.assertLessEqual(ex_by_step["checks/ci/test"]["byte_count"], summary.MAX_EXCERPT_BYTES)
-            self.assertTrue(ex_by_step["checks/ci/test"]["truncated"])
-            self.assertIn("`ci.clippy`", md)
-            self.assertIn("`ci.test`", md)
-
-            # VOID status when scripts/ci.sh exits 3.
-            (run_dir / "result").write_text("VOID\n", encoding="utf-8")
-            void_log = root / "void.log"
-            void_log.write_text(f"ci: VOID  tree {TREE_SHA}\nci: the files changed during the run.\n", encoding="utf-8")
-            publish_summary.collect_job_fragment(
-                job="checks",
-                output_file=frags / "diag-checks" / "fragment.json",
-                outcomes={"verify_tree": "success", "test_ledger": "success", "ci": "failure", "bats_junit": "skipped"},
-                logs={"ci": void_log},
-                ci_dir=ci_dir,
-                ci_exit_code=3,
-            )
-            void_pkt, void_md = publish_summary.publish_step_summary(
-                fragments_dir=frags,
-                summary_file=root / "void-summary.md",
-                repository=REPO,
-                event_name="pull_request",
-                head_sha=HEAD_SHA,
-                candidate_tree=TREE_SHA,
-                job_results={
-                    "outer-gate": "success",
-                    "checks": "failure",
-                    "workflows": "success",
-                    "slice-worker": "success",
-                    "slice-verdict": "skipped",
+            self.assertEqual(
+                set(ex_by_step),
+                {
+                    "checks-lint/fmt",
+                    "checks-rust/clippy",
+                    "checks-rust/test",
+                    "checks-shell/guards",
+                    "checks-shell/bats-junit",
                 },
             )
-            self.assertEqual(void_pkt["status"], "VOID")
-            self.assertIn("# Bouncer Judge Diagnostic Summary: VOID", void_md)
-            self.assertIn("`ci.void`", void_md)
+            self.assertLessEqual(ex_by_step["checks-rust/clippy"]["line_count"], summary.MAX_EXCERPT_LINES)
+            self.assertTrue(ex_by_step["checks-rust/clippy"]["truncated"])
+            self.assertIn(summary.TRUNCATION_MARKER, ex_by_step["checks-rust/clippy"]["content"])
+            self.assertLessEqual(ex_by_step["checks-rust/test"]["byte_count"], summary.MAX_EXCERPT_BYTES)
+            self.assertTrue(ex_by_step["checks-rust/test"]["truncated"])
+            for rule in ("`ci.fmt`", "`ci.clippy`", "`ci.test`", "`ci.guards`", "`bats-junit.missing_junit`"):
+                self.assertIn(rule, md)
+
+            # 4. Pre-verify failure, post-verify failure (both inside run-lane and standalone), and unparsed fallback.
+            pre_log = root / "pre-verify.log"
+            pre_log.write_text(
+                f"judge: FAIL  [verify-tree] working tree hash (0000) does not match outer-gate candidate-tree ({TREE_SHA})\n",
+                encoding="utf-8",
+            )
+            pre_frag = publish_summary.collect_job_fragment(
+                job="checks-lint",
+                output_file=root / "pre-frag.json",
+                outcomes={"pre_verify": "failure", "lane": "skipped", "post_verify": "skipped"},
+                logs={"pre_verify": pre_log},
+            )
+            self.assertEqual(pre_frag["findings"][0]["rule_id"], "checks-lint.pre_verify_failed")
+            self.assertIn("does not match outer-gate candidate-tree", pre_frag["findings"][0]["observed"])
+
+            post_lane_log = root / "post-lane.log"
+            post_lane_log.write_text(
+                f"judge: PASS  [pre-rust] verified candidate tree {TREE_SHA}\n"
+                "  ok    clippy               2s\n"
+                "  ok    test                 5s\n"
+                "  ok    doctest              1s\n"
+                "judge: FAIL  [post-rust] checkout working tree is dirty:\n"
+                " M src.txt\n"
+                f"judge: FAIL  lane rust tree {TREE_SHA}\n",
+                encoding="utf-8",
+            )
+            post_lane_frag = publish_summary.collect_job_fragment(
+                job="checks-rust",
+                output_file=root / "post-lane-frag.json",
+                outcomes={"pre_verify": "success", "test_ledger": "success", "lane": "failure", "post_verify": "skipped"},
+                logs={"lane": post_lane_log},
+            )
+            self.assertEqual(post_lane_frag["findings"][0]["rule_id"], "checks-rust.post_verify_failed")
+            self.assertEqual(post_lane_frag["findings"][0]["step"], "checks-rust/post-rust")
+            self.assertIn("M src.txt", post_lane_frag["excerpts"][0]["content"])
+
+            standalone_post = root / "standalone-post.log"
+            standalone_post.write_text(
+                "judge: FAIL  [verify-tree] checkout working tree is dirty:\n?? rogue.txt\n",
+                encoding="utf-8",
+            )
+            post_frag = publish_summary.collect_job_fragment(
+                job="checks-shell",
+                output_file=root / "post-frag.json",
+                outcomes={"pre_verify": "success", "lane": "success", "bats_junit": "success", "post_verify": "failure"},
+                logs={"post_verify": standalone_post},
+            )
+            self.assertEqual(post_frag["findings"][0]["rule_id"], "checks-shell.post_verify_failed")
+            self.assertEqual(post_frag["findings"][0]["step"], "checks-shell/post-verify")
+
+            fallback_log = root / "fallback.log"
+            fallback_log.write_text(
+                "judge: FAIL  shell lane requires an existing non-symlink bats-junit-dir.\n",
+                encoding="utf-8",
+            )
+            fb_frag = publish_summary.collect_job_fragment(
+                job="checks-shell",
+                output_file=root / "fb-frag.json",
+                outcomes={"pre_verify": "success", "lane": "failure", "bats_junit": "skipped", "post_verify": "skipped"},
+                logs={"lane": fallback_log},
+            )
+            self.assertEqual(fb_frag["findings"][0]["rule_id"], "ci.shell.failed")
+            self.assertIn("non-symlink bats-junit-dir", fb_frag["findings"][0]["observed"])
 
     def test_slice_verdict_fail_and_incomplete_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -358,19 +480,13 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
                 event_name="pull_request",
                 head_sha=HEAD_SHA,
                 candidate_tree=TREE_SHA,
-                job_results={
-                    "outer-gate": "success",
-                    "checks": "success",
-                    "workflows": "success",
-                    "slice-worker": "success",
-                    "slice-verdict": "failure",
-                },
+                job_results=_all_pass_results(**{"slice-verdict": "failure"}),
             )
             self.assertEqual(pkt["status"], "FAIL")
             self.assertIn("`slice-verdict.failed`", md)
             self.assertIn("missed viable mutants", md)
 
-            # INCOMPLETE when checks/slice-worker are cancelled and slice-verdict is skipped.
+            # INCOMPLETE when checks-rust/slice-worker are cancelled and slice-verdict is skipped.
             inc_pkt, inc_md = publish_summary.publish_step_summary(
                 fragments_dir=frags,
                 summary_file=root / "inc-summary.md",
@@ -378,17 +494,17 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
                 event_name="pull_request",
                 head_sha=HEAD_SHA,
                 candidate_tree=TREE_SHA,
-                job_results={
-                    "outer-gate": "success",
-                    "checks": "cancelled",
-                    "workflows": "success",
-                    "slice-worker": "cancelled",
-                    "slice-verdict": "skipped",
-                },
+                job_results=_all_pass_results(
+                    **{
+                        "checks-rust": "cancelled",
+                        "slice-worker": "cancelled",
+                        "slice-verdict": "skipped",
+                    }
+                ),
             )
             self.assertEqual(inc_pkt["status"], "INCOMPLETE")
             self.assertIn("# Bouncer Judge Diagnostic Summary: INCOMPLETE", inc_md)
-            self.assertIn("`job.checks.cancelled`", inc_md)
+            self.assertIn("`job.checks-rust.cancelled`", inc_md)
 
     def test_redaction_leaks_fail_closed_and_refuse_to_publish(self) -> None:
         leak_samples = [
@@ -403,22 +519,28 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
                 frags = root / "frags"
                 _stage_pass_fragments(frags)
 
-                ci_dir = root / ".bouncer-dev" / "ci"
-                run_dir = ci_dir / TREE_SHA
-                run_dir.mkdir(parents=True)
-                (run_dir / "result").write_text("FAIL\n", encoding="utf-8")
-                (run_dir / "steps.tsv").write_text("test\t1\t2\tcargo nextest run\n", encoding="utf-8")
-                (run_dir / "test.log").write_text(leaked_text, encoding="utf-8")
+                lane_log = root / "rust-leak.log"
+                lane_log.write_text(
+                    f"judge: PASS  [pre-rust] verified candidate tree {TREE_SHA}\n"
+                    "  FAIL  test                 2s  exit 1\n"
+                    "\n"
+                    "--- test: exit 1: cargo nextest run --workspace --locked --profile ci\n"
+                    "--- last 80 lines of test.log\n"
+                    f"{leaked_text}\n"
+                    f"judge: PASS  [post-rust] verified candidate tree {TREE_SHA}\n"
+                    f"judge: FAIL  lane rust tree {TREE_SHA}\n",
+                    encoding="utf-8",
+                )
 
-                frag_out = frags / "diag-checks" / "fragment.json"
+                frag_out = frags / "diag-checks-rust" / "fragment.json"
                 c_res = _run_cli([
                     "collect",
-                    "--job", "checks",
+                    "--job", "checks-rust",
                     "--output-file", str(frag_out),
+                    "--pre-verify-outcome", "success",
                     "--test-ledger-outcome", "success",
-                    "--ci-outcome", "failure",
-                    "--ci-exit-code", "1",
-                    "--ci-dir", str(ci_dir),
+                    "--lane-outcome", "failure",
+                    "--lane-log", str(lane_log),
                 ])
                 self.assertEqual(c_res.returncode, 3, c_res.stderr)
                 frag_text = frag_out.read_text(encoding="utf-8")
@@ -438,7 +560,9 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
                         "--head-sha", HEAD_SHA,
                         "--candidate-tree", TREE_SHA,
                         "--outer-gate-result", "success",
-                        "--checks-result", "failure",
+                        "--checks-lint-result", "success",
+                        "--checks-rust-result", "failure",
+                        "--checks-shell-result", "success",
                         "--workflows-result", "success",
                         "--slice-worker-result", "success",
                         "--slice-verdict-result", "skipped",
@@ -470,21 +594,21 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
             _stage_pass_fragments(frags)
             poison = {
                 "schema_version": 1,
-                "job": "checks",
-                "checks": [{"name": "checks/ci", "status": "FAIL"}],
+                "job": "checks-rust",
+                "checks": [{"name": "checks-rust/test", "status": "FAIL"}],
                 "findings": [
                     {
                         "rule_id": "ci.test",
                         "status": "FAIL",
-                        "step": "checks/ci",
-                        "target": "scripts/ci.sh",
+                        "step": "checks-rust/test",
+                        "target": "actions/ci-lane (rust/test)",
                         "expected": "exits 0",
                         "observed": "leaked fast_sk_poison123456789",
                     }
                 ],
                 "excerpts": [],
             }
-            (frags / "diag-checks" / "fragment.json").write_text(json.dumps(poison), encoding="utf-8")
+            (frags / "diag-checks-rust" / "fragment.json").write_text(json.dumps(poison), encoding="utf-8")
             step_summary = root / "summary-untouched.md"
             with self.assertRaises(summary.RedactionError):
                 publish_summary.publish_step_summary(
@@ -493,13 +617,7 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
                     repository=REPO,
                     event_name="pull_request",
                     head_sha=HEAD_SHA,
-                    job_results={
-                        "outer-gate": "success",
-                        "checks": "failure",
-                        "workflows": "success",
-                        "slice-worker": "success",
-                        "slice-verdict": "skipped",
-                    },
+                    job_results=_all_pass_results(**{"checks-rust": "failure", "slice-verdict": "skipped"}),
                 )
             self.assertFalse(step_summary.exists())
 
@@ -518,62 +636,45 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
                     repository=REPO,
                     event_name="pull_request",
                     head_sha=HEAD_SHA,
-                    job_results={
-                        "outer-gate": "success",
-                        "checks": "success",
-                        "workflows": "success",
-                        "slice-worker": "success",
-                        "slice-verdict": "success",
-                    },
+                    job_results=_all_pass_results(),
                     max_markdown_bytes=64,
                 )
             self.assertFalse(step_summary.exists())
 
-            # Symlinked CI step log fails closed.
-            ci_dir = root / "ci"
-            run_dir = ci_dir / TREE_SHA
-            run_dir.mkdir(parents=True)
-            (run_dir / "result").write_text("FAIL\n", encoding="utf-8")
-            (run_dir / "steps.tsv").write_text("fmt\t1\t1\tcargo fmt --check\n", encoding="utf-8")
+            # Symlinked lane log fails closed.
             secret_target = root / "outside.txt"
             secret_target.write_text("outside data\n", encoding="utf-8")
-            (run_dir / "fmt.log").symlink_to(secret_target)
+            sym_lane = root / "lane.log"
+            sym_lane.symlink_to(secret_target)
             with self.assertRaises(summary.SchemaValidationError):
                 publish_summary.collect_job_fragment(
-                    job="checks",
+                    job="checks-lint",
                     output_file=root / "sym-frag.json",
-                    outcomes={"ci": "failure"},
-                    logs={},
-                    ci_dir=ci_dir,
-                    ci_exit_code=1,
+                    outcomes={"lane": "failure"},
+                    logs={"lane": sym_lane},
                 )
 
-            # Cross-job check namespace spoofing fails closed.
-            spoofed = {
-                "schema_version": 1,
-                "job": "checks",
-                "checks": [{"name": "outer-gate/compare", "status": "FAIL"}],
-                "findings": [],
-                "excerpts": [],
-            }
-            (frags / "diag-checks" / "fragment.json").write_text(json.dumps(spoofed), encoding="utf-8")
-            with self.assertRaises(summary.SchemaValidationError):
-                publish_summary.publish_step_summary(
-                    fragments_dir=frags,
-                    summary_file=step_summary,
-                    repository=REPO,
-                    event_name="pull_request",
-                    head_sha=HEAD_SHA,
-                    job_results={
-                        "outer-gate": "success",
-                        "checks": "failure",
-                        "workflows": "success",
-                        "slice-worker": "success",
-                        "slice-verdict": "skipped",
-                    },
-                )
+            # Cross-job check namespace spoofing (including lane-to-lane spoofing) fails closed.
+            for bad_name in ("outer-gate/compare", "checks-lint/fmt"):
+                spoofed = {
+                    "schema_version": 1,
+                    "job": "checks-rust",
+                    "checks": [{"name": bad_name, "status": "FAIL"}],
+                    "findings": [],
+                    "excerpts": [],
+                }
+                (frags / "diag-checks-rust" / "fragment.json").write_text(json.dumps(spoofed), encoding="utf-8")
+                with self.assertRaises(summary.SchemaValidationError):
+                    publish_summary.publish_step_summary(
+                        fragments_dir=frags,
+                        summary_file=step_summary,
+                        repository=REPO,
+                        event_name="pull_request",
+                        head_sha=HEAD_SHA,
+                        job_results=_all_pass_results(**{"checks-rust": "failure", "slice-verdict": "skipped"}),
+                    )
 
-            # Forged PASS fragment on a failed job still produces FAIL (authoritative job_results wins).
+            # Forged PASS fragment on a failed lane job still produces FAIL (authoritative job_results wins).
             _stage_pass_fragments(frags)
             forged_pkt, _ = publish_summary.publish_step_summary(
                 fragments_dir=frags,
@@ -581,19 +682,13 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
                 repository=REPO,
                 event_name="pull_request",
                 head_sha=HEAD_SHA,
-                job_results={
-                    "outer-gate": "success",
-                    "checks": "failure",
-                    "workflows": "success",
-                    "slice-worker": "success",
-                    "slice-verdict": "skipped",
-                },
+                job_results=_all_pass_results(**{"checks-lint": "failure", "slice-verdict": "skipped"}),
             )
             self.assertEqual(forged_pkt["status"], "FAIL")
-            self.assertTrue(any(f["rule_id"] == "job.checks.failed" for f in forged_pkt["findings"]))
+            self.assertTrue(any(f["rule_id"] == "job.checks-lint.failed" for f in forged_pkt["findings"]))
 
-            # Missing fragment on a successful job fails closed.
-            (frags / "diag-checks" / "fragment.json").unlink()
+            # Missing fragment on a successful lane job fails closed.
+            (frags / "diag-checks-shell" / "fragment.json").unlink()
             with self.assertRaises(summary.SchemaValidationError):
                 publish_summary.publish_step_summary(
                     fragments_dir=frags,
@@ -601,17 +696,11 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
                     repository=REPO,
                     event_name="pull_request",
                     head_sha=HEAD_SHA,
-                    job_results={
-                        "outer-gate": "success",
-                        "checks": "success",
-                        "workflows": "success",
-                        "slice-worker": "success",
-                        "slice-verdict": "success",
-                    },
+                    job_results=_all_pass_results(),
                 )
 
             # Broken symlink fragment fails closed (even though Path.exists() is False).
-            (frags / "diag-checks" / "fragment.json").symlink_to(root / "nonexistent-target.json")
+            (frags / "diag-checks-shell" / "fragment.json").symlink_to(root / "nonexistent-target.json")
             with self.assertRaises(summary.SchemaValidationError):
                 publish_summary.publish_step_summary(
                     fragments_dir=frags,
@@ -619,13 +708,7 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
                     repository=REPO,
                     event_name="pull_request",
                     head_sha=HEAD_SHA,
-                    job_results={
-                        "outer-gate": "success",
-                        "checks": "failure",
-                        "workflows": "success",
-                        "slice-worker": "success",
-                        "slice-verdict": "skipped",
-                    },
+                    job_results=_all_pass_results(**{"checks-shell": "failure", "slice-verdict": "skipped"}),
                 )
 
             # ANSI-only failing log emits structured finding without crashing prune_excerpt.
@@ -641,7 +724,7 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
             self.assertEqual(ansi_frag["findings"][0]["rule_id"], "workflows.zizmor")
 
             # Leading-dash untrusted PR metadata (e.g. --help / -WIP) parses cleanly with --flag=value syntax.
-            (frags / "diag-checks" / "fragment.json").unlink()
+            (frags / "diag-checks-shell" / "fragment.json").unlink()
             _stage_pass_fragments(frags)
             dash_summary = root / "dash-summary.md"
             dash_res = _run_cli(
@@ -653,7 +736,9 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
                     f"--head-sha={HEAD_SHA}",
                     f"--candidate-tree={TREE_SHA}",
                     "--outer-gate-result=success",
-                    "--checks-result=success",
+                    "--checks-lint-result=success",
+                    "--checks-rust-result=success",
+                    "--checks-shell-result=success",
                     "--workflows-result=success",
                     "--slice-worker-result=success",
                     "--slice-verdict-result=success",
@@ -673,6 +758,111 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
             for flag in ("--pr-title=", "--pr-author=", "--base-ref=", "--head-ref="):
                 self.assertIn(flag, action_yml)
 
+    def test_ci_lane_action_log_file_wrapper_isolation(self) -> None:
+        action_yml = (REPO_ROOT / "actions" / "ci-lane" / "action.yml").read_text(encoding="utf-8")
+        self.assertIn("log-file:", action_yml)
+        self.assertIn("unset CI_LANE_LOG_FILE JUDGE_LOG_FILE", action_yml)
+        self.assertIn('pipe_rc=("${PIPESTATUS[@]}")', action_yml)
+        self.assertIn('[ -L "$log_file" ]', action_yml)
+        for rel in (
+            "actions/ci-lane/action.yml",
+            "actions/judge/action.yml",
+            "actions/pr-guards/action.yml",
+            "actions/slice-verdict/action.yml",
+            ".github/workflows/judge.yml",
+        ):
+            txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn("PIPESTATUS[1]", txt, f"{rel} must copy PIPESTATUS[@] in one statement")
+
+        run_m = re.search(r"      run: \|\n((?:        .*\n?)+)", action_yml)
+        self.assertIsNotNone(run_m, "failed to extract run: script from actions/ci-lane/action.yml")
+        assert run_m is not None
+        wrapper_script = "\n".join(ln[8:] if ln.startswith("        ") else "" for ln in run_m.group(1).splitlines())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            (repo / "scripts").mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "commit.gpgsign", "false"], check=True)
+            (repo / "scripts" / "issue-check.sh").write_text(
+                '#!/usr/bin/env bash\n'
+                '[ -z "${CI_LANE_LOG_FILE:-}" ] || exit 41\n'
+                '[ -z "${JUDGE_LOG_FILE:-}" ] || exit 42\n'
+                'echo "simulated issue-check failure"\n'
+                'exit 7\n',
+                encoding="utf-8",
+            )
+            (repo / "scripts" / "issue-check.sh").chmod(0o755)
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-qm", "init"], check=True)
+            tree = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+
+            stub_bin = root / "bin"
+            stub_bin.mkdir()
+            for tool in ("cargo", "typos"):
+                p = stub_bin / tool
+                p.write_text(
+                    '#!/usr/bin/env bash\n'
+                    '[ -z "${CI_LANE_LOG_FILE:-}" ] || exit 41\n'
+                    '[ -z "${JUDGE_LOG_FILE:-}" ] || exit 42\n'
+                    'exit 0\n',
+                    encoding="utf-8",
+                )
+                p.chmod(0o755)
+
+            log_path = root / "diag" / "lane.log"
+            env = {
+                "PATH": f"{stub_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "GITHUB_ACTION_PATH": str(REPO_ROOT / "actions" / "ci-lane"),
+                "JUDGE_CI_LANE_MODE": "run-lane",
+                "JUDGE_EXPECTED_TREE": tree,
+                "JUDGE_CI_LANE": "lint",
+                "JUDGE_BATS_JUNIT_DIR": "",
+                "CI_LANE_LOG_FILE": str(log_path),
+                "JUDGE_LOG_FILE": str(log_path),
+            }
+            proc = subprocess.run(["bash", "-c", wrapper_script], cwd=repo, env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertTrue(log_path.is_file())
+            self.assertEqual(
+                subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], capture_output=True, text=True, check=True).stdout,
+                "",
+            )
+            frag = publish_summary.collect_job_fragment(
+                job="checks-lint",
+                output_file=root / "diag-out" / "fragment.json",
+                outcomes={"pre_verify": "success", "lane": "failure", "post_verify": "skipped"},
+                logs={"lane": log_path},
+            )
+            self.assertEqual(
+                frag["checks"],
+                [
+                    {"name": "checks-lint/fmt", "status": "PASS"},
+                    {"name": "checks-lint/typos", "status": "PASS"},
+                    {"name": "checks-lint/deny", "status": "PASS"},
+                    {"name": "checks-lint/issues", "status": "FAIL"},
+                ],
+            )
+            self.assertEqual(frag["findings"][0]["rule_id"], "ci.issues")
+            self.assertIn("simulated issue-check failure", frag["excerpts"][0]["content"])
+            self.assertEqual(frag["excerpts"][0]["exit_code"], 7)
+
+            # Symlink log-file fails closed before executing run.sh.
+            sym_log = root / "sym.log"
+            sym_log.symlink_to(root / "outside.log")
+            env_sym = {**env, "CI_LANE_LOG_FILE": str(sym_log)}
+            sym_proc = subprocess.run(["bash", "-c", wrapper_script], cwd=repo, env=env_sym, capture_output=True, text=True, check=False)
+            self.assertNotEqual(sym_proc.returncode, 0)
+            self.assertIn("refusing symlink log-file", sym_proc.stderr)
+
     def test_judge_workflow_diagnostic_summary_wiring_and_sha_pins(self) -> None:
         wf_text = (REPO_ROOT / ".github" / "workflows" / "judge.yml").read_text(encoding="utf-8")
 
@@ -688,19 +878,29 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
                 out.append(ln)
             return "\n".join(out)
 
-        for job in ("outer-gate", "checks", "workflows", "slice-verdict"):
+        for job in ("outer-gate", "checks-lint", "checks-rust", "checks-shell", "workflows", "slice-verdict"):
             blk = _job_block(job)
             self.assertIn(f"job: {job}", blk)
             self.assertIn(f"name: diag-{job}", blk)
             self.assertIn("mode: collect", blk)
             self.assertIn("if: always()", blk)
 
+        for lane_job in ("checks-lint", "checks-rust", "checks-shell"):
+            blk = _job_block(lane_job)
+            post_idx = blk.rfind("mode: verify-tree")
+            collect_idx = blk.find(f"Collect {lane_job} diagnostic fragment")
+            upload_idx = blk.find(f"Upload {lane_job} diagnostic fragment")
+            self.assertTrue(0 < post_idx < collect_idx < upload_idx, f"{lane_job} collect/upload must follow post-verify")
+            self.assertIn(f"log-file: ${{{{ runner.temp }}}}/diag-{lane_job}/lane.log", blk)
+
         verdict_blk = _job_block("verdict")
         self.assertIn("permissions: {}", verdict_blk)
         self.assertIn("pattern: diag-*", verdict_blk)
         self.assertIn("mode: publish", verdict_blk)
+        for job in publish_summary.UPSTREAM_JOBS:
+            self.assertIn(f"{job}-result: ${{{{ needs.{job}.result }}}}", verdict_blk)
         pub_idx = verdict_blk.find("Publish deterministic diagnostic Step Summary")
-        chk_idx = verdict_blk.find("Every job must have passed")
+        chk_idx = verdict_blk.find("Every required job must have passed")
         self.assertTrue(0 <= pub_idx < chk_idx, "publish-summary must run before final verdict check")
 
         is_shallow = (
@@ -712,7 +912,7 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
             ).stdout.strip()
             == "true"
         )
-        for action_name in ("judge", "pr-guards", "slice-verdict", "diagnostic-summary"):
+        for action_name in ("ci-lane", "judge", "pr-guards", "slice-verdict", "diagnostic-summary"):
             pins = set(
                 re.findall(
                     rf"uses:\s*Kim-Thurdekoos-Technologies/bouncer-judge/actions/{re.escape(action_name)}@([0-9a-f]{{40}})\b",

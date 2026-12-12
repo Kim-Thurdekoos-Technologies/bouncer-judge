@@ -22,12 +22,20 @@ gate:
   for extra files under `.cargo/` or `.config/`. Developer helper scripts and `scripts/tests/*`
   stay unlocked so tooling fixes ship with their own tests in one PR. On success, `outer-gate`
   outputs the verified `candidate-tree` git tree hash; on failure, downstream untrusted jobs
-  (`checks`, `slice-worker`) are skipped and `judge / verdict` fails immediately.
-- **judge / checks** depends on `outer-gate`, verifies its checkout matches `candidate-tree`,
-  installs the toolchain, fetches locked dependencies, runs the deleted/ignored test ledger
-  (`actions/pr-guards/` in `test-ledger` mode — detecting deleted or newly `#[ignore]`d Rust tests
-  or doctests against base unless exempted by Mia in `actions/pr-guards/policy/test-exceptions.json`),
-  and runs `scripts/ci.sh --force` in Bouncer.
+  (`checks-lint`, `checks-rust`, `checks-shell`, `slice-worker`) are skipped and `judge / verdict`
+  fails immediately.
+- **judge / checks-lint**, **judge / checks-rust**, and **judge / checks-shell** run unconditionally
+  in parallel after `outer-gate` with `contents: read` only and zero judge secrets or verdict
+  storage access. Each lane verifies `HEAD^{tree}` and a clean working tree against `outer-gate`'s
+  `candidate-tree` both before and after execution via `actions/ci-lane/`:
+  - `checks-lint` runs `fmt`, `typos`, `deny`, and `issues`.
+  - `checks-rust` runs the deleted/ignored test ledger (`actions/pr-guards/` in `test-ledger` mode —
+    detecting deleted or newly `#[ignore]`d Rust tests, doctests, or shell/Bats tests against base
+    unless exempted by Mia in `actions/pr-guards/policy/test-exceptions.json`), plus `clippy`,
+    `test`, and `doctest`.
+  - `checks-shell` runs the shell/Bats suites (`guards`, `agent`, `stack`, `tree-hash`,
+    `issue-check`, `issue-sync`, `project-board-sync`) and verifies Bats JUnit execution
+    (`actions/pr-guards/` in `bats-junit` mode).
 - **judge / slice-worker** & **judge / slice-verdict** enforce the strict deterministic slice
   contract (`approved-to-build` on `main`, frozen `Done when` selectors, and `cargo-mutants`
   strength verification) on product PRs (`crates/`, `Cargo.toml`, `Cargo.lock`, `*.rs`), while
@@ -39,8 +47,9 @@ gate:
 - **judge / workflows** runs zizmor against the candidate's workflow files. Its findings appear
   in that job's log.
 - **judge / verdict** is the check required on Bouncer's `main`. It passes only when `outer-gate`,
-  `checks`, `workflows`, `slice-worker`, and `slice-verdict` all succeed. The separate issue-sync
-  and advisory workflows operate outside this verdict.
+  `checks-lint`, `checks-rust`, `checks-shell`, `workflows`, `slice-worker`, and `slice-verdict`
+  all succeed under strict AND aggregation (any failed, skipped, cancelled, or missing lane fails
+  the verdict). The separate issue-sync and advisory workflows operate outside this verdict.
 
 [Judge workflow](.github/workflows/judge.yml) · [Comparator](actions/judge/compare.sh) · [Bouncer operations](https://github.com/Kim-Thurdekoos-Technologies/bouncer/blob/main/docs/development.md#github)
 

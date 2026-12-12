@@ -73,8 +73,9 @@ runs:
           mkdir -p "$(dirname "$VERDICT_LOG_FILE")"
           set +e
           "${cmd[@]}" 2>&1 | tee "$VERDICT_LOG_FILE"
-          rc=${PIPESTATUS[0]}
-          tee_rc=${PIPESTATUS[1]}
+          pipe_rc=("${PIPESTATUS[@]}")
+          rc=${pipe_rc[0]}
+          tee_rc=${pipe_rc[1]}
           set -e
           [ "$rc" -eq 0 ] || exit "$rc"
           exit "$tee_rc"

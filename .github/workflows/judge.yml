@@ -85,51 +85,94 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  checks:
+  # Fast static/lint CI lane: fmt, typos, deny, issues.
+  checks-lint:
+    needs: [outer-gate]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify checkout matches outer-gate candidate tree (pre-execution)
+        id: pre-verify
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@8fe47e4c6217d231aebba9b3b26055b735be4961
+        with:
+          mode: verify-tree
+          expected-tree: ${{ needs.outer-gate.outputs.candidate-tree }}
+          log-file: ${{ runner.temp }}/diag-checks-lint/pre-verify.log
+      - name: Install the toolchain named in rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-deny@0.22.3,typos@1.53.0
+      - name: Download every dependency named in Cargo.lock
+        run: cargo fetch --locked
+      - name: Run lint CI lane (fmt, typos, deny, issues)
+        id: run-lane
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@8fe47e4c6217d231aebba9b3b26055b735be4961
+        with:
+          mode: run-lane
+          lane: lint
+          expected-tree: ${{ needs.outer-gate.outputs.candidate-tree }}
+          log-file: ${{ runner.temp }}/diag-checks-lint/lane.log
+      - name: Verify checkout matches outer-gate candidate tree (post-execution)
+        id: post-verify
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@8fe47e4c6217d231aebba9b3b26055b735be4961
+        with:
+          mode: verify-tree
+          expected-tree: ${{ needs.outer-gate.outputs.candidate-tree }}
+          log-file: ${{ runner.temp }}/diag-checks-lint/post-verify.log
+      - name: Collect checks-lint diagnostic fragment
+        if: always()
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@e1c43262faac959eccc0505f00ef558c755ee532
+        with:
+          mode: collect
+          job: checks-lint
+          output-file: ${{ runner.temp }}/diag-checks-lint-out/fragment.json
+          pre-verify-log: ${{ runner.temp }}/diag-checks-lint/pre-verify.log
+          pre-verify-outcome: ${{ steps.pre-verify.outcome }}
+          lane-log: ${{ runner.temp }}/diag-checks-lint/lane.log
+          lane-outcome: ${{ steps.run-lane.outcome }}
+          post-verify-log: ${{ runner.temp }}/diag-checks-lint/post-verify.log
+          post-verify-outcome: ${{ steps.post-verify.outcome }}
+      - name: Upload checks-lint diagnostic fragment
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diag-checks-lint
+          path: ${{ runner.temp }}/diag-checks-lint-out/fragment.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # Rust compile/test CI lane: test-ledger, clippy, nextest, doctest.
+  checks-rust:
     needs: [outer-gate]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     permissions:
       contents: read
     steps:
-      # The files of the change being judged, with full history for base comparisons.
+      # Full history is required for base-vs-head test-ledger comparison.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Verify checkout matches outer-gate candidate tree
-        id: verify-tree
-        env:
-          EXPECTED_TREE: ${{ needs.outer-gate.outputs.candidate-tree }}
-        run: |
-          set -euo pipefail
-          if [[ ! "$EXPECTED_TREE" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "judge: FAIL  missing or invalid outer-gate candidate-tree: $EXPECTED_TREE" >&2
-            exit 1
-          fi
-          actual_tree=$(git rev-parse --verify 'HEAD^{tree}')
-          if [ "$actual_tree" != "$EXPECTED_TREE" ]; then
-            echo "judge: FAIL  checkout tree $actual_tree does not match outer-gate candidate-tree $EXPECTED_TREE" >&2
-            exit 1
-          fi
-          if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
-            echo "judge: FAIL  checkout working tree is dirty before execution." >&2
-            exit 1
-          fi
-          echo "judge: PASS  verified candidate tree $actual_tree"
+      - name: Verify checkout matches outer-gate candidate tree (pre-execution)
+        id: pre-verify
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@8fe47e4c6217d231aebba9b3b26055b735be4961
+        with:
+          mode: verify-tree
+          expected-tree: ${{ needs.outer-gate.outputs.candidate-tree }}
+          log-file: ${{ runner.temp }}/diag-checks-rust/pre-verify.log
       - name: Install the toolchain named in rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
-          tool: cargo-nextest@0.9.152,cargo-deny@0.22.3,typos@1.53.0,shfmt@3.12.0
-      - name: Ensure bats is installed
-        run: |
-          set -euo pipefail
-          if ! command -v bats > /dev/null; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends bats
-          fi
+          tool: cargo-nextest@0.9.152,shfmt@3.12.0
       - name: Download every dependency named in Cargo.lock
         run: cargo fetch --locked
       - name: Enforce deleted/ignored test ledger guard
@@ -142,30 +185,92 @@ jobs:
           base-sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           pr-number: ${{ github.event.pull_request.number }}
           pr-head-sha: ${{ github.event.pull_request.head.sha }}
-          log-file: ${{ runner.temp }}/diag-checks/test-ledger.log
+          log-file: ${{ runner.temp }}/diag-checks-rust/test-ledger.log
+      - name: Run Rust CI lane (clippy, test, doctest)
+        id: run-lane
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@8fe47e4c6217d231aebba9b3b26055b735be4961
+        with:
+          mode: run-lane
+          lane: rust
+          expected-tree: ${{ needs.outer-gate.outputs.candidate-tree }}
+          log-file: ${{ runner.temp }}/diag-checks-rust/lane.log
+      - name: Verify checkout matches outer-gate candidate tree (post-execution)
+        id: post-verify
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@8fe47e4c6217d231aebba9b3b26055b735be4961
+        with:
+          mode: verify-tree
+          expected-tree: ${{ needs.outer-gate.outputs.candidate-tree }}
+          log-file: ${{ runner.temp }}/diag-checks-rust/post-verify.log
+      - name: Collect checks-rust diagnostic fragment
+        if: always()
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@e1c43262faac959eccc0505f00ef558c755ee532
+        with:
+          mode: collect
+          job: checks-rust
+          output-file: ${{ runner.temp }}/diag-checks-rust-out/fragment.json
+          pre-verify-log: ${{ runner.temp }}/diag-checks-rust/pre-verify.log
+          pre-verify-outcome: ${{ steps.pre-verify.outcome }}
+          test-ledger-log: ${{ runner.temp }}/diag-checks-rust/test-ledger.log
+          test-ledger-outcome: ${{ steps.test-ledger.outcome }}
+          lane-log: ${{ runner.temp }}/diag-checks-rust/lane.log
+          lane-outcome: ${{ steps.run-lane.outcome }}
+          post-verify-log: ${{ runner.temp }}/diag-checks-rust/post-verify.log
+          post-verify-outcome: ${{ steps.post-verify.outcome }}
+      - name: Upload checks-rust diagnostic fragment
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diag-checks-rust
+          path: ${{ runner.temp }}/diag-checks-rust-out/fragment.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # Shell tooling test CI lane: guards, agent, stack, tree-hash, issue-check, issue-sync,
+  # project-board-sync, and Bats JUnit ledger verification.
+  checks-shell:
+    needs: [outer-gate]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # Full history is required for base-vs-head Bats JUnit ledger comparison.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify checkout matches outer-gate candidate tree (pre-execution)
+        id: pre-verify
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@8fe47e4c6217d231aebba9b3b26055b735be4961
+        with:
+          mode: verify-tree
+          expected-tree: ${{ needs.outer-gate.outputs.candidate-tree }}
+          log-file: ${{ runner.temp }}/diag-checks-shell/pre-verify.log
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: shfmt@3.12.0
+      - name: Ensure bats is installed
+        run: |
+          set -euo pipefail
+          if ! command -v bats > /dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends bats
+          fi
       - name: Prepare Bats JUnit output directory
         id: bats-junit
         run: |
           set -euo pipefail
           junit_dir=$(mktemp -d "${RUNNER_TEMP}/bats-junit-XXXXXX")
           printf 'dir=%s\n' "$junit_dir" >> "$GITHUB_OUTPUT"
-      # --force: a result file inside the change is never taken as a pass.
-      - name: Run the checks
-        id: ci
-        env:
-          BOUNCER_BATS_JUNIT_DIR: ${{ steps.bats-junit.outputs.dir }}
-          DIAG_CI_LOG: ${{ runner.temp }}/diag-checks/ci.log
-        run: |
-          set -euo pipefail
-          mkdir -p "$(dirname "$DIAG_CI_LOG")"
-          set +e
-          scripts/ci.sh --force 2>&1 | tee "$DIAG_CI_LOG"
-          rc=${PIPESTATUS[0]}
-          tee_rc=${PIPESTATUS[1]}
-          set -e
-          printf 'exit-code=%s\n' "$rc" >> "$GITHUB_OUTPUT"
-          [ "$rc" -eq 0 ] || exit "$rc"
-          exit "$tee_rc"
+      - name: Run shell tooling CI lane
+        id: run-lane
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@8fe47e4c6217d231aebba9b3b26055b735be4961
+        with:
+          mode: run-lane
+          lane: shell
+          expected-tree: ${{ needs.outer-gate.outputs.candidate-tree }}
+          bats-junit-dir: ${{ steps.bats-junit.outputs.dir }}
+          log-file: ${{ runner.temp }}/diag-checks-shell/lane.log
       - name: Verify Bats JUnit execution against base and head test ledgers
         id: bats-junit-check
         uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@fe28633a0a1648765d9b178e1b73593c99822fc4
@@ -177,32 +282,35 @@ jobs:
           pr-head-sha: ${{ github.event.pull_request.head.sha }}
           mode: bats-junit
           bats-junit-dir: ${{ steps.bats-junit.outputs.dir }}
-          log-file: ${{ runner.temp }}/diag-checks/bats-junit.log
-      - name: Print the output of the steps that failed
-        if: failure()
-        run: scripts/status.sh || true
-      - name: Collect checks diagnostic fragment
+          log-file: ${{ runner.temp }}/diag-checks-shell/bats-junit.log
+      - name: Verify checkout matches outer-gate candidate tree (post-execution)
+        id: post-verify
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@8fe47e4c6217d231aebba9b3b26055b735be4961
+        with:
+          mode: verify-tree
+          expected-tree: ${{ needs.outer-gate.outputs.candidate-tree }}
+          log-file: ${{ runner.temp }}/diag-checks-shell/post-verify.log
+      - name: Collect checks-shell diagnostic fragment
         if: always()
         uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@e1c43262faac959eccc0505f00ef558c755ee532
         with:
           mode: collect
-          job: checks
-          output-file: ${{ runner.temp }}/diag-checks-out/fragment.json
-          verify-tree-outcome: ${{ steps.verify-tree.outcome }}
-          test-ledger-log: ${{ runner.temp }}/diag-checks/test-ledger.log
-          test-ledger-outcome: ${{ steps.test-ledger.outcome }}
-          ci-log: ${{ runner.temp }}/diag-checks/ci.log
-          ci-outcome: ${{ steps.ci.outcome }}
-          ci-exit-code: ${{ steps.ci.outputs.exit-code }}
-          ci-dir: .bouncer-dev/ci
-          bats-junit-log: ${{ runner.temp }}/diag-checks/bats-junit.log
+          job: checks-shell
+          output-file: ${{ runner.temp }}/diag-checks-shell-out/fragment.json
+          pre-verify-log: ${{ runner.temp }}/diag-checks-shell/pre-verify.log
+          pre-verify-outcome: ${{ steps.pre-verify.outcome }}
+          lane-log: ${{ runner.temp }}/diag-checks-shell/lane.log
+          lane-outcome: ${{ steps.run-lane.outcome }}
+          bats-junit-log: ${{ runner.temp }}/diag-checks-shell/bats-junit.log
           bats-junit-outcome: ${{ steps.bats-junit-check.outcome }}
-      - name: Upload checks diagnostic fragment
+          post-verify-log: ${{ runner.temp }}/diag-checks-shell/post-verify.log
+          post-verify-outcome: ${{ steps.post-verify.outcome }}
+      - name: Upload checks-shell diagnostic fragment
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: diag-checks
-          path: ${{ runner.temp }}/diag-checks-out/fragment.json
+          name: diag-checks-shell
+          path: ${{ runner.temp }}/diag-checks-shell-out/fragment.json
           retention-days: 7
           if-no-files-found: ignore
 
@@ -228,8 +336,9 @@ jobs:
           mkdir -p "$(dirname "$DIAG_ZIZMOR_LOG")"
           set +e
           zizmor --format=github . 2>&1 | tee "$DIAG_ZIZMOR_LOG"
-          rc=${PIPESTATUS[0]}
-          tee_rc=${PIPESTATUS[1]}
+          pipe_rc=("${PIPESTATUS[@]}")
+          rc=${pipe_rc[0]}
+          tee_rc=${pipe_rc[1]}
           set -e
           [ "$rc" -eq 0 ] || exit "$rc"
           exit "$tee_rc"
@@ -315,7 +424,7 @@ jobs:
   # Privileged deterministic verdict job: binds worker evidence provenance and verifies slice
   # authorization and test strength without running any PR code.
   slice-verdict:
-    needs: [checks, slice-worker]
+    needs: [checks-lint, checks-rust, checks-shell, slice-worker]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     permissions:
@@ -374,7 +483,7 @@ jobs:
   # The one result. In bouncer it shows as "judge / verdict".
   verdict:
     if: always()
-    needs: [outer-gate, checks, workflows, slice-worker, slice-verdict]
+    needs: [outer-gate, checks-lint, checks-rust, checks-shell, workflows, slice-worker, slice-verdict]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     permissions: {}
@@ -397,7 +506,9 @@ jobs:
           run-id: ${{ github.run_id }}
           run-attempt: ${{ github.run_attempt }}
           outer-gate-result: ${{ needs.outer-gate.result }}
-          checks-result: ${{ needs.checks.result }}
+          checks-lint-result: ${{ needs.checks-lint.result }}
+          checks-rust-result: ${{ needs.checks-rust.result }}
+          checks-shell-result: ${{ needs.checks-shell.result }}
           workflows-result: ${{ needs.workflows.result }}
           slice-worker-result: ${{ needs.slice-worker.result }}
           slice-verdict-result: ${{ needs.slice-verdict.result }}
@@ -406,20 +517,52 @@ jobs:
           pr-title: ${{ github.event.pull_request.title }}
           base-ref: ${{ github.event.pull_request.base.ref }}
           head-ref: ${{ github.event.pull_request.head.ref }}
-      - name: Every job must have passed
+      - name: Every required job must have passed
         env:
+          RESULT_OUTER_GATE: ${{ needs.outer-gate.result }}
+          RESULT_CHECKS_LINT: ${{ needs.checks-lint.result }}
+          RESULT_CHECKS_RUST: ${{ needs.checks-rust.result }}
+          RESULT_CHECKS_SHELL: ${{ needs.checks-shell.result }}
+          RESULT_WORKFLOWS: ${{ needs.workflows.result }}
+          RESULT_SLICE_WORKER: ${{ needs.slice-worker.result }}
+          RESULT_SLICE_VERDICT: ${{ needs.slice-verdict.result }}
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
-          echo "results: $RESULTS"
-          [ -n "$RESULTS" ] || exit 1
-          for result in $RESULTS; do
-            [ "$result" = success ] || exit 1
+          set -euo pipefail
+          required=(
+            "outer-gate:${RESULT_OUTER_GATE:-}"
+            "checks-lint:${RESULT_CHECKS_LINT:-}"
+            "checks-rust:${RESULT_CHECKS_RUST:-}"
+            "checks-shell:${RESULT_CHECKS_SHELL:-}"
+            "workflows:${RESULT_WORKFLOWS:-}"
+            "slice-worker:${RESULT_SLICE_WORKER:-}"
+            "slice-verdict:${RESULT_SLICE_VERDICT:-}"
+          )
+          failed=0
+          for entry in "${required[@]}"; do
+            job=${entry%%:*}
+            res=${entry#*:}
+            echo "verdict: $job=${res:-<missing>}"
+            if [ "$res" != "success" ]; then
+              failed=1
+            fi
           done
+          read -r -a all_results <<< "${RESULTS:-}" || true
+          if [ "${#all_results[@]}" -lt "${#required[@]}" ]; then
+            echo "verdict: FAIL  expected at least ${#required[@]} job results, got ${#all_results[@]}" >&2
+            failed=1
+          fi
+          for result in "${all_results[@]}"; do
+            if [ "$result" != "success" ]; then
+              failed=1
+            fi
+          done
+          exit "$failed"
 
   # Privileged decision-model job (Split Ruleset B): runs strictly after deterministic checks
   # pass (Principle 1) and emits isolated Check Runs without executing any candidate PR code.
   decision-model:
-    needs: [checks, slice-verdict]
+    needs: [checks-lint, checks-rust, checks-shell, slice-verdict]
     if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
@@ -440,7 +583,7 @@ jobs:
           name: slice-verdict-public-summary
           path: ${{ runner.temp }}/slice-public-verdict
       - name: Evaluate decision-model checks and publish Check Runs
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/decision-model@ba22e4706569aab9b186ca0cc6c0873cca5a8943
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/decision-model@661dcc6460f8757148f0117cdab2b159df4404e4
         env:
           FASTINO_API_KEY: ${{ secrets.FASTINO_API_KEY }}
           GITHUB_TOKEN: ${{ github.token }}

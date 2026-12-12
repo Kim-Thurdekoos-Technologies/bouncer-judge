@@ -29,6 +29,11 @@ agents:
 agent-rm name:
     scripts/agent.sh rm {{name}}
 
+# Garbage-collect merged worktrees, merged local branches, and stale review markers.
+[positional-arguments]
+agent-gc *args:
+    scripts/agent.sh gc "$@"
+
 # Open or update the pull request for this branch: `just pr --title "..." --body-file body.md`.
 [positional-arguments]
 pr *args:

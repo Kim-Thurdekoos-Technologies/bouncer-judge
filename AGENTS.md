@@ -18,12 +18,13 @@ the main checkout's gitignored `.judge-dev/` directory.
 
 | Command | What it does |
 |---|---|
-| `just setup` | Installs `.githooks` and checks required local tools. |
+| `just setup` | Installs `.githooks`, sets `fetch.prune=true`, and checks required local tools. |
 | `just check` | Runs local `self-check` parity (`bash -n`, `shellcheck`, `py_compile`, `actionlint`, `zizmor`, `gitleaks`, `tests/*.sh`). |
 | `just eval` | Runs offline fixture-repo & mutants eval checks (`--fixture <dir>` tests a checkout; `--live` runs live decision-model evals). |
 | `just agent <name> [prompt]` | Creates `.claude/worktrees/<name>` on branch `<name>` and starts an agent in `tmux`. |
 | `just agents` | Lists every worktree and fails if the main checkout is dirty or off `main`. |
 | `just agent-rm <name>` | Removes a worktree once clean and pushed. |
+| `just agent-gc [args]` | Sweeps merged worktrees/branches, fast-forwards clean `main`, prunes stale `.judge-dev/review/` dirs, and warns on external worktrees (`--dry-run`, `--check`, `--include-closed`, `--review-days N`). |
 | `just pr --title <t> --body-file <f>` | Pushes the branch and opens a PR against `main` (or `--onto <branch>`). |
 | `just stack` | Lists open non-bot PR stacks. |
 
@@ -33,8 +34,17 @@ the main checkout's gitignored `.judge-dev/` directory.
   issue access and never create or edit issues or labels. Every `slice` labeled `ready` is
   self-contained inside `bouncer-judge` (cross-repo `bouncer` SHA pins stay on parent `epic`
   Coordinator Rollout Checklists). Reference the issue in commits/PRs (for example `Fixes #30`).
-- **Work in your own worktree**, created via `just agent <name>`. Never edit the `main` checkout or
-  another agent's worktree. `scripts/guard.sh` and the edit hooks enforce this.
+- **Work in your own worktree**, created via `just agent <name>` under `.claude/worktrees/`. Never
+  edit the `main` checkout or another agent's worktree (`scripts/guard.sh` and the edit hooks
+  enforce this). Never use `invoke_subagent` with `Workspace="share"` or `Workspace="branch"` for
+  code-writing worktrees on `bouncer-judge` (use `just agent` instead; blind read-only reviews use
+  `Workspace="inherit"`). If an isolated subagent is ever spawned, clean it up explicitly with
+  `manage_subagents(Action="kill")` before finishing. Run `just agent-gc` after merges to sweep
+  merged worktrees, branches, and stale `.judge-dev/review/` entries.
+- **Schedule at most one unstacked PR per `actions/<name>/` directory per wave.** Concurrent
+  unstacked PRs touching the same `actions/<name>/` domain (especially `actions/judge/` with its
+  two-commit SHA-pin order) cause avoidable rebase and pin conflicts; stack them explicitly with
+  `just pr --onto <branch>` or run them in separate waves.
 - **Keep changes small and tested** (one clear purpose, ~400 lines max). Every new behavior comes
   with an automated test in `tests/`.
 - **Quote raw command output** when reporting checks. Do not claim a check passed without running it.

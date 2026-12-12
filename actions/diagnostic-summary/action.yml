@@ -5,7 +5,7 @@ inputs:
     description: "'collect' to stage one job's pruned fragment JSON, or 'publish' to render and write $GITHUB_STEP_SUMMARY."
     required: true
   job:
-    description: Job name for collect mode (outer-gate, checks, workflows, slice-verdict)
+    description: Job name for collect mode (outer-gate, checks-lint, checks-rust, checks-shell, workflows, slice-verdict)
     required: false
     default: ""
   output-file:
@@ -32,8 +32,28 @@ inputs:
     description: Outcome of candidate-tree step
     required: false
     default: ""
-  verify-tree-outcome:
-    description: Outcome of checkout candidate-tree verification step
+  pre-verify-log:
+    description: Path to pre-execution ci-lane verify-tree log
+    required: false
+    default: ""
+  pre-verify-outcome:
+    description: Outcome of pre-execution ci-lane verify-tree step
+    required: false
+    default: ""
+  post-verify-log:
+    description: Path to post-execution ci-lane verify-tree log
+    required: false
+    default: ""
+  post-verify-outcome:
+    description: Outcome of post-execution ci-lane verify-tree step
+    required: false
+    default: ""
+  lane-log:
+    description: Path to ci-lane run-lane combined output log
+    required: false
+    default: ""
+  lane-outcome:
+    description: Outcome of ci-lane run-lane step
     required: false
     default: ""
   test-ledger-log:
@@ -42,22 +62,6 @@ inputs:
     default: ""
   test-ledger-outcome:
     description: Outcome of test-ledger step
-    required: false
-    default: ""
-  ci-log:
-    description: Path to scripts/ci.sh combined output log
-    required: false
-    default: ""
-  ci-outcome:
-    description: Outcome of scripts/ci.sh step
-    required: false
-    default: ""
-  ci-exit-code:
-    description: Exit code of scripts/ci.sh
-    required: false
-    default: ""
-  ci-dir:
-    description: Path to .bouncer-dev/ci directory
     required: false
     default: ""
   bats-junit-log:
@@ -116,8 +120,16 @@ inputs:
     description: Authoritative needs.outer-gate.result
     required: false
     default: ""
-  checks-result:
-    description: Authoritative needs.checks.result
+  checks-lint-result:
+    description: Authoritative needs.checks-lint.result
+    required: false
+    default: ""
+  checks-rust-result:
+    description: Authoritative needs.checks-rust.result
+    required: false
+    default: ""
+  checks-shell-result:
+    description: Authoritative needs.checks-shell.result
     required: false
     default: ""
   workflows-result:
@@ -165,13 +177,14 @@ runs:
         DIAG_PR_GUARDS_LOG: ${{ inputs.pr-guards-log }}
         DIAG_PR_GUARDS_OUTCOME: ${{ inputs.pr-guards-outcome }}
         DIAG_CANDIDATE_TREE_OUTCOME: ${{ inputs.candidate-tree-outcome }}
-        DIAG_VERIFY_TREE_OUTCOME: ${{ inputs.verify-tree-outcome }}
+        DIAG_PRE_VERIFY_LOG: ${{ inputs.pre-verify-log }}
+        DIAG_PRE_VERIFY_OUTCOME: ${{ inputs.pre-verify-outcome }}
+        DIAG_POST_VERIFY_LOG: ${{ inputs.post-verify-log }}
+        DIAG_POST_VERIFY_OUTCOME: ${{ inputs.post-verify-outcome }}
+        DIAG_LANE_LOG: ${{ inputs.lane-log }}
+        DIAG_LANE_OUTCOME: ${{ inputs.lane-outcome }}
         DIAG_TEST_LEDGER_LOG: ${{ inputs.test-ledger-log }}
         DIAG_TEST_LEDGER_OUTCOME: ${{ inputs.test-ledger-outcome }}
-        DIAG_CI_LOG: ${{ inputs.ci-log }}
-        DIAG_CI_OUTCOME: ${{ inputs.ci-outcome }}
-        DIAG_CI_EXIT_CODE: ${{ inputs.ci-exit-code }}
-        DIAG_CI_DIR: ${{ inputs.ci-dir }}
         DIAG_BATS_JUNIT_LOG: ${{ inputs.bats-junit-log }}
         DIAG_BATS_JUNIT_OUTCOME: ${{ inputs.bats-junit-outcome }}
         DIAG_ZIZMOR_LOG: ${{ inputs.zizmor-log }}
@@ -186,7 +199,9 @@ runs:
         DIAG_RUN_ID: ${{ inputs.run-id }}
         DIAG_RUN_ATTEMPT: ${{ inputs.run-attempt }}
         DIAG_OUTER_GATE_RESULT: ${{ inputs.outer-gate-result }}
-        DIAG_CHECKS_RESULT: ${{ inputs.checks-result }}
+        DIAG_CHECKS_LINT_RESULT: ${{ inputs.checks-lint-result }}
+        DIAG_CHECKS_RUST_RESULT: ${{ inputs.checks-rust-result }}
+        DIAG_CHECKS_SHELL_RESULT: ${{ inputs.checks-shell-result }}
         DIAG_WORKFLOWS_RESULT: ${{ inputs.workflows-result }}
         DIAG_SLICE_WORKER_RESULT: ${{ inputs.slice-worker-result }}
         DIAG_SLICE_VERDICT_RESULT: ${{ inputs.slice-verdict-result }}
@@ -208,13 +223,14 @@ runs:
               --pr-guards-log="$DIAG_PR_GUARDS_LOG" \
               --pr-guards-outcome="$DIAG_PR_GUARDS_OUTCOME" \
               --candidate-tree-outcome="$DIAG_CANDIDATE_TREE_OUTCOME" \
-              --verify-tree-outcome="$DIAG_VERIFY_TREE_OUTCOME" \
+              --pre-verify-log="$DIAG_PRE_VERIFY_LOG" \
+              --pre-verify-outcome="$DIAG_PRE_VERIFY_OUTCOME" \
+              --post-verify-log="$DIAG_POST_VERIFY_LOG" \
+              --post-verify-outcome="$DIAG_POST_VERIFY_OUTCOME" \
+              --lane-log="$DIAG_LANE_LOG" \
+              --lane-outcome="$DIAG_LANE_OUTCOME" \
               --test-ledger-log="$DIAG_TEST_LEDGER_LOG" \
               --test-ledger-outcome="$DIAG_TEST_LEDGER_OUTCOME" \
-              --ci-log="$DIAG_CI_LOG" \
-              --ci-outcome="$DIAG_CI_OUTCOME" \
-              --ci-exit-code="$DIAG_CI_EXIT_CODE" \
-              --ci-dir="$DIAG_CI_DIR" \
               --bats-junit-log="$DIAG_BATS_JUNIT_LOG" \
               --bats-junit-outcome="$DIAG_BATS_JUNIT_OUTCOME" \
               --zizmor-log="$DIAG_ZIZMOR_LOG" \
@@ -232,7 +248,9 @@ runs:
               --run-id="$DIAG_RUN_ID" \
               --run-attempt="$DIAG_RUN_ATTEMPT" \
               --outer-gate-result="$DIAG_OUTER_GATE_RESULT" \
-              --checks-result="$DIAG_CHECKS_RESULT" \
+              --checks-lint-result="$DIAG_CHECKS_LINT_RESULT" \
+              --checks-rust-result="$DIAG_CHECKS_RUST_RESULT" \
+              --checks-shell-result="$DIAG_CHECKS_SHELL_RESULT" \
               --workflows-result="$DIAG_WORKFLOWS_RESULT" \
               --slice-worker-result="$DIAG_SLICE_WORKER_RESULT" \
               --slice-verdict-result="$DIAG_SLICE_VERDICT_RESULT" \
