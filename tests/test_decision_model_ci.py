@@ -656,8 +656,8 @@ class DecisionModelCITests(unittest.TestCase):
         dm_block = _extract_job_block(wf_text, "decision-model")
         self.assertTrue(dm_block, "judge.yml must define a 'decision-model' job")
         dm_needs = _parse_needs(dm_block)
-        self.assertIn("checks", dm_needs)
-        self.assertIn("slice-verdict", dm_needs)
+        for req_need in ("checks-lint", "checks-rust", "checks-shell", "slice-verdict"):
+            self.assertIn(req_need, dm_needs)
 
         # Minimal permissions, read-only checkout, no candidate execution.
         for expected in (
@@ -682,13 +682,25 @@ class DecisionModelCITests(unittest.TestCase):
         verdict_block = _extract_job_block(wf_text, "verdict")
         self.assertTrue(verdict_block, "judge.yml must define a 'verdict' job")
         verdict_needs = _parse_needs(verdict_block)
-        self.assertEqual(verdict_needs, ["outer-gate", "checks", "workflows", "slice-worker", "slice-verdict"])
+        self.assertEqual(
+            verdict_needs,
+            ["outer-gate", "checks-lint", "checks-rust", "checks-shell", "workflows", "slice-worker", "slice-verdict"],
+        )
         self.assertNotIn("decision-model", verdict_needs)
         self.assertNotIn("decision-model", verdict_block)
         self.assertNotIn("FASTINO_API_KEY", verdict_block)
 
         # ZERO references to FASTINO_API_KEY in any untrusted/other job.
-        for other_job in ("outer-gate", "checks", "workflows", "slice-worker", "slice-verdict", "verdict"):
+        for other_job in (
+            "outer-gate",
+            "checks-lint",
+            "checks-rust",
+            "checks-shell",
+            "workflows",
+            "slice-worker",
+            "slice-verdict",
+            "verdict",
+        ):
             block = _extract_job_block(wf_text, other_job)
             self.assertTrue(block, f"judge.yml missing job {other_job!r}")
             self.assertNotIn("FASTINO_API_KEY", block, f"job {other_job!r} must never reference FASTINO_API_KEY")
