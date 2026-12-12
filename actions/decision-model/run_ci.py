@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import stat
@@ -84,6 +85,73 @@ def _san_retention(val: str, *, short_circuited: bool = False, hard_stop: bool =
     if short_circuited:
         return "n/a"
     return "stored" if s == "stored" else ("unconfirmed" if hard_stop else "none")
+
+
+def _fmt_opt_float(val: Any) -> str:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return "none"
+    fv = float(val)
+    return f"{fv:.4f}" if math.isfinite(fv) else "none"
+
+
+def _mutant_triage_consensus_details(
+    mutant_res: mutant_triage_mod.MutantTriageResult | None,
+    *,
+    hard_stop: bool = False,
+) -> tuple[tuple[str, ...], str]:
+    """Build strictly scalar, public-isolated mutant-triage consensus lines and notice."""
+    max_l1_val: Any = mutant_res.thresholds.max_l1_shift if mutant_res is not None else None
+    mode, evaluated, flips, l1_exceeded = "none", 0, 0, 0
+    max_delta_str, rev_req_id, notice = "none", "none", ""
+
+    if hard_stop:
+        notice = RETENTION_HARD_STOP_NOTICE
+    elif mutant_res is not None and mutant_res.short_circuited:
+        mode = "short_circuit"
+        notice = "zero surviving mutants; deterministic short-circuit"
+    elif mutant_res is not None and mutant_res.mutants:
+        mutants = mutant_res.mutants
+        mode = "dual_order" if any(bool(m.reversed_option_order) for m in mutants) else "single_order"
+        evaluated = len(mutants)
+        flips = sum(1 for m in mutants if m.decision_flipped)
+        l1_exceeded = sum(1 for m in mutants if m.l1_shift_exceeded)
+        deltas = [
+            float(m.delta_prob_l1) for m in mutants
+            if m.delta_prob_l1 is not None and not isinstance(m.delta_prob_l1, bool) and math.isfinite(float(m.delta_prob_l1))
+        ]
+        if deltas:
+            max_delta_str = f"{max(deltas):.4f}"
+        verdict_caps = [
+            float(m.max_l1_shift) for m in mutants
+            if m.max_l1_shift is not None and not isinstance(m.max_l1_shift, bool) and math.isfinite(float(m.max_l1_shift))
+        ]
+        if verdict_caps:
+            max_l1_val = verdict_caps[-1]
+        rev_req_raw = next((m.reversed_request_id for m in reversed(mutants) if m.reversed_request_id), "")
+        rev_req_id = _san_token(rev_req_raw, default="none")
+        if mutant_res.band == "unsure" and mutant_res.error_code is None:
+            forced_flip = any(
+                m.consensus_reason == "order_disagreement" or (m.consensus_reason == "low_confidence" and m.decision_flipped)
+                for m in mutants
+            )
+            forced_l1 = any(m.consensus_reason == "l1_shift_exceeded" for m in mutants)
+            if forced_flip and forced_l1:
+                notice = "dual-order perturbation-consistency gate forced unsure (order flip and L1 shift exceeded)"
+            elif forced_flip:
+                notice = "dual-order perturbation-consistency gate forced unsure (order flip detected)"
+            elif forced_l1:
+                notice = "dual-order perturbation-consistency gate forced unsure (L1 probability shift exceeded max_l1_shift)"
+
+    extra = (
+        f"consensus_mode: {mode}",
+        f"mutants_evaluated: {evaluated}",
+        f"order_flips: {flips}",
+        f"l1_shift_exceeded: {l1_exceeded}",
+        f"max_delta_prob_l1: {max_delta_str}",
+        f"max_l1_shift: {_fmt_opt_float(max_l1_val)}",
+        f"reversed_request_id: {rev_req_id}",
+    )
+    return extra, notice
 
 
 def assert_check_run_public_isolated(
@@ -485,12 +553,13 @@ def run_ci_checks(
 
     mutant_res: mutant_triage_mod.MutantTriageResult | None = None
     if retention_hard_stop:
+        mt_extra, mt_notice = _mutant_triage_consensus_details(None, hard_stop=True)
         check_runs.append(_build_check_run(
             name=mutant_triage_mod.CHECK_NAME, head_sha=head_sha, conclusion="failure",
             candidate_tree=candidate_tree, serving_model="none", confidence_band="unsure",
             retention_header="unconfirmed", request_id=noul_res.request_id,
             error_code=noul_res.error_code or "retention_unconfirmed", spec_id="mutant-triage",
-            notice=RETENTION_HARD_STOP_NOTICE, private_markers=private_markers, policy_path=policy_path,
+            notice=mt_notice, extra_lines=mt_extra, private_markers=private_markers, policy_path=policy_path,
         ))
     else:
         mutant_res = mutant_triage_mod.evaluate_mutant_triage(
@@ -503,6 +572,7 @@ def run_ci_checks(
         retention_hard_stop = retention_hard_stop or m_hs
         m_meta_ok = (mutant_res.retention in client_mod.ALLOWED_RETENTION_VALUES) and (mutant_res.serving_model == client_mod.PINNED_SERVING_MODEL)
         m_pass = (not m_hs) and mutant_res.ok and mutant_res.band == "pass" and mutant_res.check_conclusion == "success" and mutant_res.error_code is None and (mutant_res.short_circuited or m_meta_ok)
+        mt_extra, mt_notice = _mutant_triage_consensus_details(mutant_res, hard_stop=m_hs)
         check_runs.append(_build_check_run(
             name=mutant_triage_mod.CHECK_NAME, head_sha=head_sha, conclusion="success" if m_pass else "failure",
             candidate_tree=candidate_tree or mutant_res.candidate_tree,
@@ -511,7 +581,7 @@ def run_ci_checks(
             retention_header=_san_retention(mutant_res.retention, short_circuited=mutant_res.short_circuited, hard_stop=m_hs),
             request_id=mutant_res.mutants[-1].request_id if mutant_res.mutants else "none",
             error_code=mutant_res.error_code, spec_id=mutant_res.spec_id,
-            notice=RETENTION_HARD_STOP_NOTICE if m_hs else ("zero surviving mutants; deterministic short-circuit" if mutant_res.short_circuited else ""),
+            notice=mt_notice, extra_lines=mt_extra,
             private_markers=private_markers, policy_path=policy_path,
         ))
 

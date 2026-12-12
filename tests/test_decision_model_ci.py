@@ -901,6 +901,144 @@ class DecisionModelCITests(unittest.TestCase):
             self.assertNotIn("crates/core/src/main_only.rs", ctx_mg_fb["diff_files"])
             self.assertEqual(ctx_mg_fb["done_when_criteria"], list(SAMPLE_CRITERIA))
 
+    def _order_routed_ci_transport(
+        self, *, canon_cfg: Mapping[str, Any], rev_cfg: Mapping[str, Any], calls: list[dict[str, Any]] | None = None,
+    ) -> client_mod.TransportFn:
+        canon_order = ("real_test_gap", "equivalent_mutant", "unreachable_code", "uncertain")
+        rev_order = tuple(reversed(canon_order))
+        lock = threading.Lock()
+
+        def _transport(url: str, body: bytes, headers: Mapping[str, str], timeout: float) -> client_mod.TransportResponse:
+            del url, headers, timeout
+            qs = json.loads(body.decode("utf-8"))["questions"]
+            is_choice = any(v.get("type") == "choice" for v in qs.values())
+            if calls is not None:
+                with lock:
+                    calls.append({"questions": list(qs.keys()), "is_choice": is_choice})
+            if not is_choice:
+                resp_body = json.dumps({"answers": _make_noul_answers(questions=qs), "model": "glide_ro27", "request_id": "req-noul-ok", "usage": {"input_tokens": 100, "output_tokens": 0}}).encode("utf-8")
+                return client_mod.TransportResponse(status=200, headers=(("x-request-id", "req-noul-ok"), ("X-Fastino-Data-Retention", "not-stored")), body=resp_body)
+            keys = tuple(next(iter(qs.values()))["criteria"].keys())
+            cfg = canon_cfg if keys == canon_order else (rev_cfg if keys == rev_order else {})
+            req_id = str(cfg.get("request_id", "req-mt-canon" if keys == canon_order else "req-mt-rev"))
+            answers = {qid: {"type": "choice", "choice": str(cfg["choice"]), "probabilities": dict(cfg["probs"])} for qid in qs}
+            resp_hdrs: list[tuple[str, str]] = [("x-request-id", req_id)]
+            if cfg.get("retention", "not-stored") is not None:
+                resp_hdrs.append(("X-Fastino-Data-Retention", str(cfg.get("retention", "not-stored"))))
+            resp_body = json.dumps({"answers": answers, "model": str(cfg.get("serving_model", "glide_ro27")), "request_id": req_id, "usage": {"input_tokens": 140, "output_tokens": 0}}).encode("utf-8")
+            return client_mod.TransportResponse(status=int(cfg.get("status", 200)), headers=tuple(resp_hdrs), body=resp_body)
+
+        return _transport
+
+    def test_mutant_triage_dual_order_consensus_check_runs_and_public_isolation(self) -> None:
+        p_eq94 = {"real_test_gap": 0.02, "equivalent_mutant": 0.94, "unreachable_code": 0.02, "uncertain": 0.02}
+        p_eq90 = {"real_test_gap": 0.03, "equivalent_mutant": 0.90, "unreachable_code": 0.04, "uncertain": 0.03}
+        p_gap92 = {"real_test_gap": 0.92, "equivalent_mutant": 0.04, "unreachable_code": 0.02, "uncertain": 0.02}
+        p_eq98 = {"real_test_gap": 0.005, "equivalent_mutant": 0.98, "unreachable_code": 0.01, "uncertain": 0.005}
+        p_eq86 = {"real_test_gap": 0.125, "equivalent_mutant": 0.86, "unreachable_code": 0.01, "uncertain": 0.005}
+        cases = [
+            (
+                "pass", {"choice": "equivalent_mutant", "probs": p_eq94, "request_id": "req-mt-c1"},
+                {"choice": "equivalent_mutant", "probs": p_eq90, "request_id": "req-mt-r1"}, (SAMPLE_MUTANT,), True, 0, "success",
+                ("consensus_mode: dual_order", "mutants_evaluated: 1", "order_flips: 0", "l1_shift_exceeded: 0",
+                 "max_delta_prob_l1: 0.0800", "max_l1_shift: 0.2000", "request_id: req-mt-c1", "reversed_request_id: req-mt-r1"),
+                ("notice:", "backoff_ms", "m-001"),
+            ),
+            (
+                "flip_unsure", {"choice": "equivalent_mutant", "probs": p_eq94, "request_id": "req-flip-c"},
+                {"choice": "real_test_gap", "probs": p_gap92, "request_id": "req-flip-r"}, (SAMPLE_MUTANT,), False, 1, "failure",
+                ("confidence_band: unsure", "consensus_mode: dual_order", "mutants_evaluated: 1", "order_flips: 1",
+                 "l1_shift_exceeded: 1", "max_delta_prob_l1: 1.8000", "max_l1_shift: 0.2000", "reversed_request_id: req-flip-r",
+                 "notice: dual-order perturbation-consistency gate forced unsure (order flip detected)"),
+                ("backoff_ms", "m-001"),
+            ),
+            (
+                "l1_unsure", {"choice": "equivalent_mutant", "probs": p_eq98, "request_id": "req-l1-c"},
+                {"choice": "equivalent_mutant", "probs": p_eq86, "request_id": "req-l1-r"}, (SAMPLE_MUTANT,), False, 1, "failure",
+                ("confidence_band: unsure", "consensus_mode: dual_order", "mutants_evaluated: 1", "order_flips: 0",
+                 "l1_shift_exceeded: 1", "max_delta_prob_l1: 0.2400", "max_l1_shift: 0.2000", "reversed_request_id: req-l1-r",
+                 "notice: dual-order perturbation-consistency gate forced unsure (L1 probability shift exceeded max_l1_shift)"),
+                ("backoff_ms", "m-001"),
+            ),
+            (
+                "short_circuit", {"choice": "equivalent_mutant", "probs": p_eq94}, {"choice": "equivalent_mutant", "probs": p_eq94},
+                (), True, 0, "success",
+                ("consensus_mode: short_circuit", "mutants_evaluated: 0", "order_flips: 0", "l1_shift_exceeded: 0",
+                 "max_delta_prob_l1: none", "max_l1_shift: 0.2000", "reversed_request_id: none",
+                 "notice: zero surviving mutants; deterministic short-circuit"),
+                (),
+            ),
+        ]
+        for label, c_cfg, r_cfg, muts, want_ok, want_rc, want_conc, want_lines, forbid in cases:
+            with self.subTest(case=label):
+                rep = run_ci.run_ci_checks(
+                    glide_client=self._client(self._order_routed_ci_transport(canon_cfg=c_cfg, rev_cfg=r_cfg)),
+                    slice_contract=SAMPLE_CONTRACT, done_when_criteria=SAMPLE_CRITERIA,
+                    deterministic_evidence=SAMPLE_EVIDENCE, diff_files=SAMPLE_DIFF, surviving_mutants=muts,
+                    private_markers=("PRIVATE_CTRL_CANARY_999",), head_sha=HEAD_SHA,
+                )
+                self.assertEqual((rep["ruleset_b_passed"], rep["exit_code"]), (want_ok, want_rc))
+                mt_cr = rep["check_runs"][3]
+                self.assertEqual(mt_cr["conclusion"], want_conc)
+                summary = mt_cr["output"]["summary"]
+                for line in want_lines:
+                    self.assertIn(line, summary)
+                for bad in forbid:
+                    self.assertNotIn(bad, summary)
+                run_ci.assert_check_run_public_isolated(mt_cr, private_markers=("PRIVATE_CTRL_CANARY_999",))
+
+        # Unsafe chars in reversed_request_id sanitize to "none"; token-shaped private marker fails closed (exit 3).
+        rep_dirty = run_ci.run_ci_checks(
+            glide_client=self._client(self._order_routed_ci_transport(
+                canon_cfg={"choice": "equivalent_mutant", "probs": p_eq94, "request_id": "req-ok-c"},
+                rev_cfg={"choice": "equivalent_mutant", "probs": p_eq94, "request_id": "bad\ndiff --git a/x b/x"},
+            )),
+            slice_contract=SAMPLE_CONTRACT, done_when_criteria=SAMPLE_CRITERIA,
+            deterministic_evidence=SAMPLE_EVIDENCE, diff_files=SAMPLE_DIFF, surviving_mutants=(SAMPLE_MUTANT,), head_sha=HEAD_SHA,
+        )
+        self.assertIn("reversed_request_id: none", rep_dirty["check_runs"][3]["output"]["summary"])
+
+        with self.assertRaises(run_ci.PublicIsolationError) as ctx_iso:
+            run_ci.run_ci_checks(
+                glide_client=self._client(self._order_routed_ci_transport(
+                    canon_cfg={"choice": "equivalent_mutant", "probs": p_eq94, "request_id": "req-ok-c"},
+                    rev_cfg={"choice": "equivalent_mutant", "probs": p_eq94, "request_id": "PRIVATE_CTRL_CANARY_999"},
+                )),
+                slice_contract=SAMPLE_CONTRACT, done_when_criteria=SAMPLE_CRITERIA,
+                deterministic_evidence=SAMPLE_EVIDENCE, diff_files=SAMPLE_DIFF, surviving_mutants=(SAMPLE_MUTANT,),
+                private_markers=("PRIVATE_CTRL_CANARY_999",), head_sha=HEAD_SHA,
+            )
+        self.assertEqual(ctx_iso.exception.exit_code, 3)
+
+    def test_mutant_triage_reversed_call_exit5_hard_stop_outranks_consensus_notice(self) -> None:
+        second_mutant = dict(SAMPLE_MUTANT, mutant_id="m-002")
+        p_eq94 = {"real_test_gap": 0.02, "equivalent_mutant": 0.94, "unreachable_code": 0.02, "uncertain": 0.02}
+        p_gap92 = {"real_test_gap": 0.92, "equivalent_mutant": 0.04, "unreachable_code": 0.02, "uncertain": 0.02}
+        for bad_retention, want_err in (("stored", "request_was_stored"), (None, "retention_unconfirmed")):
+            with self.subTest(reversed_retention=bad_retention):
+                calls: list[dict[str, Any]] = []
+                cli = self._client(self._order_routed_ci_transport(
+                    canon_cfg={"choice": "equivalent_mutant", "probs": p_eq94, "request_id": "req-c-ok", "retention": "not-stored"},
+                    rev_cfg={"choice": "real_test_gap", "probs": p_gap92, "request_id": "req-r-bad", "retention": bad_retention},
+                    calls=calls,
+                ))
+                report = run_ci.run_ci_checks(
+                    glide_client=cli, slice_contract=SAMPLE_CONTRACT, done_when_criteria=SAMPLE_CRITERIA,
+                    deterministic_evidence=SAMPLE_EVIDENCE, diff_files=SAMPLE_DIFF,
+                    surviving_mutants=(SAMPLE_MUTANT, second_mutant),
+                    shadow_spec_paths=(DM_DIR / "specs" / "scope-discipline.baseline.json",), head_sha=HEAD_SHA,
+                )
+                self.assertEqual((report["ruleset_b_passed"], report["retention_hard_stop"], report["exit_code"], len(calls)), (False, True, 5, 5))
+                mt_cr, shadow_cr = report["check_runs"][3], report["check_runs"][4]
+                self.assertEqual(mt_cr["conclusion"], "failure")
+                self.assertIn("RETENTION UNCONFIRMED — HARD STOP", mt_cr["output"]["title"])
+                for line in ("notice: RETENTION UNCONFIRMED — HARD STOP", f"error_code: {want_err}", "retention_header: unconfirmed", "mutants_evaluated: 0", "reversed_request_id: none"):
+                    self.assertIn(line, mt_cr["output"]["summary"])
+                self.assertNotIn("perturbation-consistency gate", mt_cr["output"]["summary"])
+                self.assertEqual(shadow_cr["conclusion"], "neutral")
+                self.assertIn("notice: RETENTION UNCONFIRMED — HARD STOP", shadow_cr["output"]["summary"])
+                self.assertIn("shadow_specs_evaluated: 0", shadow_cr["output"]["summary"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
