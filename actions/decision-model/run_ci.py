@@ -503,15 +503,24 @@ def run_ci_checks(
         retention_hard_stop = retention_hard_stop or m_hs
         m_meta_ok = (mutant_res.retention in client_mod.ALLOWED_RETENTION_VALUES) and (mutant_res.serving_model == client_mod.PINNED_SERVING_MODEL)
         m_pass = (not m_hs) and mutant_res.ok and mutant_res.band == "pass" and mutant_res.check_conclusion == "success" and mutant_res.error_code is None and (mutant_res.short_circuited or m_meta_ok)
+        m_req_id = next((m.request_id for m in reversed(mutant_res.mutants) if m.request_id), "none")
+        m_notice = (
+            RETENTION_HARD_STOP_NOTICE if m_hs
+            else (
+                ("zero surviving mutants; deterministic short-circuit" if not mutant_res.mutants else "deterministic pre-filter short-circuit")
+                if mutant_res.short_circuited
+                else ""
+            )
+        )
         check_runs.append(_build_check_run(
             name=mutant_triage_mod.CHECK_NAME, head_sha=head_sha, conclusion="success" if m_pass else "failure",
             candidate_tree=candidate_tree or mutant_res.candidate_tree,
             serving_model="short-circuit" if mutant_res.short_circuited else mutant_res.serving_model,
             confidence_band=mutant_res.band,
             retention_header=_san_retention(mutant_res.retention, short_circuited=mutant_res.short_circuited, hard_stop=m_hs),
-            request_id=mutant_res.mutants[-1].request_id if mutant_res.mutants else "none",
+            request_id=m_req_id,
             error_code=mutant_res.error_code, spec_id=mutant_res.spec_id,
-            notice=RETENTION_HARD_STOP_NOTICE if m_hs else ("zero surviving mutants; deterministic short-circuit" if mutant_res.short_circuited else ""),
+            notice=m_notice,
             private_markers=private_markers, policy_path=policy_path,
         ))
 

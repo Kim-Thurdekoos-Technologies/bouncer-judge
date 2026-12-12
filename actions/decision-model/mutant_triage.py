@@ -16,6 +16,7 @@ try:
     from . import (
         checks as checks_mod,
         client as client_mod,
+        mutant_prefilter as prefilter_mod,
         packet as packet_mod,
         principles_lint as lint_mod,
         privacy as privacy_mod,
@@ -25,6 +26,7 @@ try:
 except ImportError:  # pragma: no cover - direct sys.path import
     import checks as checks_mod  # type: ignore[no-redef]
     import client as client_mod  # type: ignore[no-redef]
+    import mutant_prefilter as prefilter_mod  # type: ignore[no-redef]
     import packet as packet_mod  # type: ignore[no-redef]
     import principles_lint as lint_mod  # type: ignore[no-redef]
     import privacy as privacy_mod  # type: ignore[no-redef]
@@ -87,6 +89,8 @@ class MutantVerdict:
     decision_flipped: bool = False
     l1_shift_exceeded: bool = False
     consensus_reason: str = ""
+    decision_source: str = prefilter_mod.GLIDE_DECISION_SOURCE
+    prefilter_rule: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -811,12 +815,12 @@ def evaluate_mutant_triage(
         reversed_policy_text = compose_mutant_policy(qspec, reversed_keys) if dual_order else ""
         wire_questions = _wire_q(ordered_keys)
         reversed_wire_questions = _wire_q(reversed_keys) if dual_order else None
-        prepared: list[tuple[str, str, packet_mod.PrunedPacket, packet_mod.PrunedPacket | None]] = []
+        prepared: list[tuple[str, str, Mapping[str, Any], packet_mod.PrunedPacket, packet_mod.PrunedPacket | None]] = []
         for entry in surviving_mutants:
             pkt_kw = dict(candidate_tree=candidate_tree, mutant=entry, private_markers=private_markers, max_packet_bytes=spec_byte_cap, slicing_spec_id=slicing_spec_id)
             pruned_canon = build_mutant_packet(policy=policy_text, **pkt_kw)
             pruned_rev = build_mutant_packet(policy=reversed_policy_text, **pkt_kw) if dual_order else None
-            prepared.append((str(entry["mutant_id"]).strip(), str(entry["file_path"]).strip(), pruned_canon, pruned_rev))
+            prepared.append((str(entry["mutant_id"]).strip(), str(entry["file_path"]).strip(), entry, pruned_canon, pruned_rev))
     except (packet_mod.PacketBuildError, client_mod.BadRequestError) as exc:
         return _fail_closed_result(
             exit_code=exc.exit_code, error_code=getattr(exc, "error_code", "packet_build_error"), diagnostic=str(exc),
@@ -824,13 +828,13 @@ def evaluate_mutant_triage(
         )
 
     combined_packet_hash = hashlib.sha256(
-        "\n".join(f"{pc.packet_sha256}:{pr.packet_sha256}" if pr is not None else pc.packet_sha256 for _, _, pc, pr in prepared).encode("utf-8")
+        "\n".join(f"{pc.packet_sha256}:{pr.packet_sha256}" if pr is not None else pc.packet_sha256 for _, _, _, pc, pr in prepared).encode("utf-8")
     ).hexdigest()
-    total_raw_diff = sum(pc.raw_diff_bytes for _, _, pc, _ in prepared)
-    total_packet_bytes = sum(pc.packet_bytes + (pr.packet_bytes if pr is not None else 0) for _, _, pc, pr in prepared)
-    total_tokens_est = sum(pc.packet_tokens_est + (pr.packet_tokens_est if pr is not None else 0) for _, _, pc, pr in prepared)
-    any_truncated = any(pc.was_truncated or (pr is not None and pr.was_truncated) for _, _, pc, pr in prepared)
-    slicing_hash = prepared[0][2].slicing_spec_hash
+    total_raw_diff = sum(pc.raw_diff_bytes for _, _, _, pc, _ in prepared)
+    total_packet_bytes = sum(pc.packet_bytes + (pr.packet_bytes if pr is not None else 0) for _, _, _, pc, pr in prepared)
+    total_tokens_est = sum(pc.packet_tokens_est + (pr.packet_tokens_est if pr is not None else 0) for _, _, _, pc, pr in prepared)
+    any_truncated = any(pc.was_truncated or (pr is not None and pr.was_truncated) for _, _, _, pc, pr in prepared)
+    slicing_hash = prepared[0][3].slicing_spec_hash
     pert_hash = perturbation_spec_hash(ordered_keys, reversed_keys, op="reverse_option_order") if dual_order else ""
 
     verdicts: list[MutantVerdict] = []
@@ -898,7 +902,21 @@ def evaluate_mutant_triage(
             "input_tokens": int(resp.usage.get("input_tokens") or 0), "extra": dict(extra) if extra else None,
         })
 
-    for mutant_id, file_path, pruned_canon, pruned_rev in prepared:
+    for mutant_id, file_path, entry, pruned_canon, pruned_rev in prepared:
+        pf = prefilter_mod.evaluate_mutant_prefilter(
+            entry,
+            packet=pruned_canon,
+            was_truncated=(pruned_canon.was_truncated or (pruned_rev is not None and pruned_rev.was_truncated)),
+        )
+        if pf is not None:
+            verdicts.append(MutantVerdict(
+                mutant_id=mutant_id, file_path=file_path, candidate_tree=candidate_tree, packet_sha256=pruned_canon.packet_sha256,
+                option_order=ordered_keys, chosen_option=pf.chosen_option, top_probability=None, probabilities={},
+                band=pf.band, check_conclusion=pf.check_conclusion, thresholds=bands, serving_model="",
+                request_id="", error_code=None, diagnostic=pf.diagnostic,
+                decision_source=prefilter_mod.PREFILTER_DECISION_SOURCE, prefilter_rule=pf.rule_id,
+            ))
+            continue
         if dual_order:
             assert pruned_rev is not None and reversed_wire_questions is not None and eff_max_l1_shift is not None
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -1001,6 +1019,7 @@ def evaluate_mutant_triage(
 
     overall_band, overall_conclusion = aggregate_mutant_verdicts(verdicts)
     all_ok = overall_conclusion == "success"
+    all_prefiltered = api_calls == 0
     first_err = next((mv.error_code for mv in verdicts if mv.error_code is not None), None)
     first_diag = next((mv.diagnostic for mv in verdicts if mv.diagnostic), "")
     overall_retention = "zero" if (retentions and all(r == "zero" for r in retentions)) else ("not-stored" if retentions else "")
@@ -1009,7 +1028,8 @@ def evaluate_mutant_triage(
         telemetry, candidate_tree=candidate_tree, slicing_spec_id=slicing_spec_id, slicing_spec_hash=slicing_hash,
         packet_hash=combined_packet_hash, raw_diff_bytes=total_raw_diff, packet_bytes=total_packet_bytes,
         packet_tokens_est=total_tokens_est, was_truncated=any_truncated, mutant_count=len(prepared),
-        evidence=deterministic_evidence, run_context=run_context, fallback_reason=first_err,
+        evidence=deterministic_evidence, run_context=run_context,
+        fallback_reason=first_err if first_err is not None else ("deterministic_prefilter" if all_prefiltered else None),
     )
     if telemetry is not None:
         mode = execution_mode.strip() if isinstance(execution_mode, str) and execution_mode.strip() else "shadow"
@@ -1038,7 +1058,7 @@ def evaluate_mutant_triage(
     return MutantTriageResult(
         ok=all_ok, exit_code=0 if all_ok else 1, category=CATEGORY_SLOT, check_name=CHECK_NAME, spec_id=qspec.spec_id,
         question_spec_hash=qspec.question_spec_hash, band=overall_band, check_conclusion=overall_conclusion,
-        short_circuited=False, api_calls=api_calls, candidate_tree=candidate_tree, serving_model=last_serving_model,
+        short_circuited=all_prefiltered, api_calls=api_calls, candidate_tree=candidate_tree, serving_model=last_serving_model,
         expected_model=thresholds.calibrated_model, retention=overall_retention, thresholds=bands,
         mutants=tuple(verdicts), usage=total_usage, error_code=first_err, diagnostic=first_diag,
     )
