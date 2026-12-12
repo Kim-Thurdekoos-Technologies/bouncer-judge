@@ -75,6 +75,10 @@ def _extract_issue_source_path(body: str) -> str:
 class VerdictError(ValueError):
     """Raised when provenance, authorization, evidence, or test strength fails closed."""
 
+    def __init__(self, message: str, *, public_diagnostic: str | None = None) -> None:
+        super().__init__(message)
+        self.public_diagnostic = public_diagnostic
+
 
 def _compute_expected_binding(ev: dict[str, Any]) -> str:
     payload = json.dumps(
@@ -156,6 +160,9 @@ def _verify_one_pr(
     rust_muts = ev.get("rust_mutations_by_selector", {})
     if not isinstance(rust_muts, dict):
         raise VerdictError("worker evidence has malformed 'rust_mutations_by_selector'")
+    rust_counts = ev.get("rust_mutant_counts_by_selector")
+    if rust_counts is not None and not isinstance(rust_counts, dict):
+        raise VerdictError("worker evidence has malformed 'rust_mutant_counts_by_selector'")
 
     max_stream = int(pr_ctx.get("max_stream_bytes", DEFAULT_MAX_STREAM_BYTES))
     max_item = int(pr_ctx.get("max_item_bytes", DEFAULT_MAX_ITEM_BYTES))
@@ -214,14 +221,31 @@ def _verify_one_pr(
                 # Non-cutover judge-owned control: verified via predeclared control mapping.
                 continue
 
-            if sel not in rust_muts:
+            sel_counts = rust_counts.get(sel) if isinstance(rust_counts, dict) else None
+            if sel not in rust_muts and sel_counts is None:
+                diag = (
+                    f"item {item.position}: Rust test {sel!r} has no relevant-break mutation "
+                    "evidence (viable=0, unviable=0)"
+                )
+                raise VerdictError(diag, public_diagnostic=diag)
+            sel_records = rust_muts.get(sel, [])
+            if not isinstance(sel_records, list):
                 raise VerdictError(
-                    f"item {item.position}: selector {sel!r} has no relevant-break mutation evidence"
+                    f"item {item.position}: selector {sel!r} has malformed mutation records"
                 )
             try:
-                verify_rust_mutation_records(selector=sel, mutant_records=list(rust_muts[sel]))
+                verify_rust_mutation_records(
+                    selector=sel,
+                    mutant_records=list(sel_records),
+                    mutant_counts=sel_counts,
+                )
             except StrengthError as exc:
-                raise VerdictError(f"item {item.position}: selector {sel!r} failed strength check") from exc
+                pub_diag = (
+                    f"item {item.position}: {exc.public_diagnostic}"
+                    if exc.public_diagnostic
+                    else None
+                )
+                raise VerdictError(f"item {item.position}: {exc}", public_diagnostic=pub_diag) from exc
 
         public_items.append(
             {
@@ -287,18 +311,26 @@ def run_privileged_verdict(
         pr_list = [context]
 
     all_public_items: list[dict[str, Any]] = []
-    for pr_ctx in pr_list:
-        all_public_items.extend(
-            _verify_one_pr(
-                pr_ctx=pr_ctx,
-                ev=ev,
-                controls=controls,
-                controls_path=controls_path,
-                pinned_controls_version=pinned_version,
-                candidate_dir=candidate_dir,
-                attempt_count=attempt_count,
+    try:
+        for pr_ctx in pr_list:
+            all_public_items.extend(
+                _verify_one_pr(
+                    pr_ctx=pr_ctx,
+                    ev=ev,
+                    controls=controls,
+                    controls_path=controls_path,
+                    pinned_controls_version=pinned_version,
+                    candidate_dir=candidate_dir,
+                    attempt_count=attempt_count,
+                )
             )
-        )
+    except VerdictError as exc:
+        if exc.public_diagnostic:
+            try:
+                assert_public_payload_isolated(exc.public_diagnostic, private_markers)
+            except PublicLogError as leak_exc:
+                raise VerdictError("public output isolation failed") from leak_exc
+        raise
 
     try:
         summary = build_public_summary(
@@ -722,8 +754,15 @@ def main() -> int:
             if tmp_ctx_mgr is not None:
                 tmp_ctx_mgr.cleanup()
     except (VerdictError, OSError, json.JSONDecodeError) as exc:
-        # Public error line intentionally omits private negative-control internals.
+        # Public error line intentionally omits private negative-control internals and patch diffs.
         print(f"slice-gate: status=FAIL run={args.run_id} attempts={args.run_attempt}")
+        if isinstance(exc, VerdictError) and exc.public_diagnostic:
+            try:
+                assert_public_payload_isolated(exc.public_diagnostic)
+            except PublicLogError:
+                pass
+            else:
+                print(f"slice-gate: diagnostic={exc.public_diagnostic}")
         print(f"slice-gate: fail-closed verdict ({type(exc).__name__})")
         return 1
 
