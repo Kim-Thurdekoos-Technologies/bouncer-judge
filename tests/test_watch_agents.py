@@ -2300,9 +2300,11 @@ class WatchAgentsTests(unittest.TestCase):
         _, p_go, _, a_go = watch.handle_key_event("y", [], None, p_gc, set(), set())
         self.assertEqual((p_go, a_go), (None, ("gc", p_gc)))
 
-        # Graceful fallback when scripts/agent.sh lacks `gc` (main before #143), then local + sbx + LiveState.start_gc
+        # Graceful fallback when scripts/agent.sh lacks `gc` (pre-#143 usage exit 64), then local + sbx + LiveState.start_gc
         (self.repo / "scripts").mkdir(exist_ok=True)
-        shutil.copy2(REPO_ROOT / "scripts" / "agent.sh", self.repo / "scripts" / "agent.sh")
+        stub_agent = self.repo / "scripts" / "agent.sh"
+        stub_agent.write_text("#!/bin/sh\necho 'usage: scripts/agent.sh {start|list|rm}' >&2\nexit 64\n", encoding="utf-8")
+        stub_agent.chmod(0o755)
         ok_fb, msg_fb = watch.run_agent_gc(self.repo, sbx_enabled=False)
         self.assertFalse(ok_fb)
         self.assertIn("not available yet", msg_fb)
