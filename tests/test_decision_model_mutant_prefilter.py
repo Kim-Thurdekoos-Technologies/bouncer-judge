@@ -252,6 +252,13 @@ class EquivalencePrefilterRulesTests(unittest.TestCase):
             ("pkg/a.py", "-     line 2\n+     line  2", 'def msg() -> str:\n    return """line 1\n    line 2\nline 3"""'),
             ("pkg/a.py", "-     x = 1  # old\n+     x = 1  # new", 'def msg() -> str:\n    return """\n    x = 1  # old\n    """'),
             ("pkg/a.py", "+ ", 'def f() -> str:\n    return """a\nb"""'),
+            # Round 2 exploit #1: Python 3.12+ multiline f-string (FSTRING_START/MIDDLE/END) whitespace/comment mutation
+            ("pkg/a.py", "- a=1+2\n+ a = 1 + 2", 'def fmt(v: int) -> str:\n    return f"""x={v}\na=1+2\n"""'),
+            ("pkg/a.py", "-     # old\n+     # new", 'def fmt(v: int) -> str:\n    return f"""x={v}\n    # old\n"""'),
+            ("pkg/a.py", '-     return f"{v+1=}"\n+     return f"{v + 1=}"', 'def fmt(v: int) -> str:\n    return f"{v+1=}"'),
+            # Round 2 exploit #2: Rust multiline /* ... */ block comment + // closing line hides semantic mutation
+            ("src/a.rs", "-     // */ x + 1\n+     // */ x - 1", "pub fn f(x: i32) -> i32 {\n    /*\n    // */ x + 1\n}"),
+            ("src/a.rs", "- // */ x + 1\n+ // */ x - 1", "pub fn f(x: i32) -> i32 {\n    /*\n    // */ x + 1\n}"),
             # Unknown extension -> never guess comment syntax
             ("scripts/run.sh", "- x=1 # old\n+ x=1 # new", "f() { x=1; }"),
             # Multi-hunk diff -> None
@@ -691,6 +698,41 @@ class MutantTriagePrefilterIntegrationTests(unittest.TestCase):
         self.assertIn("retention_header: n/a", mt_cr["output"]["summary"])
         self.assertIn("notice: deterministic pre-filter short-circuit", mt_cr["output"]["summary"])
         run_ci.assert_check_run_public_isolated(mt_cr)
+
+    def test_round2_exploit_inputs_escalate_to_glide(self) -> None:
+        ans_block = _choice_answer("real_test_gap", {"real_test_gap": 0.94, "equivalent_mutant": 0.02, "unreachable_code": 0.02, "uncertain": 0.02})
+        exploits = [
+            {
+                "mutant_id": "m-r2-py-fstring",
+                "file_path": "pkg/fmt.py",
+                "mutant_diff": "- a=1+2\n+ a = 1 + 2",
+                "enclosing_function": 'def fmt(v: int) -> str:\n    return f"""x={v}\na=1+2\n"""',
+                "relevant_tests": [],
+            },
+            {
+                "mutant_id": "m-r2-rs-block-comment",
+                "file_path": "src/calc.rs",
+                "mutant_diff": "- // */ x + 1\n+ // */ x - 1",
+                "enclosing_function": "pub fn f(x: i32) -> i32 {\n    /*\n    // */ x + 1\n}",
+                "relevant_tests": [],
+            },
+        ]
+        for mutant in exploits:
+            with self.subTest(mutant_id=mutant["mutant_id"]):
+                self.assertIsNone(mutant_prefilter.evaluate_mutant_prefilter(mutant))
+                cli, calls = _stub_client([{"answers": ans_block}, {"answers": ans_block}])
+                res = mutant_triage.evaluate_mutant_triage(
+                    glide_client=cli,
+                    deterministic_evidence=_valid_evidence(),
+                    surviving_mutants=[mutant],
+                )
+                self.assertFalse(res.ok)
+                self.assertFalse(res.short_circuited)
+                self.assertEqual(res.band, "block")
+                self.assertEqual(res.api_calls, 2)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(res.mutants[0].decision_source, "glide_choice")
+                self.assertIsNone(res.mutants[0].prefilter_rule)
 
 
 if __name__ == "__main__":

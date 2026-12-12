@@ -30,6 +30,9 @@ _RUST_PRIMITIVE_RET_TYPES = _RUST_INT_TYPES | frozenset({"bool"})
 _BOUNDARY_SWAP_PAIRS = frozenset({frozenset({"<=", "<"}), frozenset({">=", ">"})})
 _EQ_HOLDING_OPS = frozenset({"==", "<=", ">="})
 _MUTATING_OPS = frozenset({"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="})
+_PY_FSTRING_TOK_TYPES = frozenset(
+    tok_type for name in ("FSTRING_START", "FSTRING_MIDDLE", "FSTRING_END") if (tok_type := getattr(tokenize, name, None)) is not None
+)
 
 _OMIT_PATTERNS = (
     re.compile(r"^\s*(?:\.\.\.\s*\[(?:truncated|omitted|elided|snipped)\]|\[(?:truncated|omitted|elided|snipped|\.\.\.)\]|<(?:truncated|omitted|elided|snipped)>)\s*$", re.I | re.M),
@@ -112,7 +115,7 @@ def _strip_diff_pad_pair(removed: Sequence[str], added: Sequence[str]) -> tuple[
     return list(removed), list(added)
 
 
-def _tokenize_rust(text: str) -> list[tuple[str, str]] | None:
+def _tokenize_rust(text: str, *, reject_multiline_block_comments: bool = False) -> list[tuple[str, str]] | None:
     tokens: list[tuple[str, str]] = []
     pos, n = 0, len(text)
     while pos < n:
@@ -127,7 +130,7 @@ def _tokenize_rust(text: str) -> list[tuple[str, str]] | None:
                 return None
             continue
         if tok.startswith("/*"):
-            if tok.startswith(("/**", "/*!")) or "/*" in tok[2:-2]:
+            if tok.startswith(("/**", "/*!")) or "/*" in tok[2:-2] or (reject_multiline_block_comments and ("\n" in tok or "\r" in tok)):
                 return None
             continue
         if tok in ("r", "b", "c", "br", "cr") and pos < n and text[pos] in ('"', "#"):
@@ -142,16 +145,19 @@ def _tokenize_python(text: str) -> tuple[list[tuple[int, str]], list[str]] | Non
         return None
     indents = [ln[: len(ln) - len(s)] for ln in text.split("\n") if (s := ln.lstrip(" \t")) and not s.startswith("#")]
     try:
-        toks = [(t.type, t.string) for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type not in (tokenize.COMMENT, tokenize.NL, tokenize.ENDMARKER, tokenize.ENCODING)]
+        raw_toks = list(tokenize.generate_tokens(io.StringIO(text).readline))
     except (tokenize.TokenError, IndentationError):
         return None
+    if any(t.type in _PY_FSTRING_TOK_TYPES for t in raw_toks):
+        return None
+    toks = [(t.type, t.string) for t in raw_toks if t.type not in (tokenize.COMMENT, tokenize.NL, tokenize.ENDMARKER, tokenize.ENCODING)]
     return toks, indents
 
 
 def _py_has_multiline_or_bad_tokens(fn_text: str) -> bool:
     try:
         for tok in tokenize.generate_tokens(io.StringIO(textwrap.dedent(fn_text)).readline):
-            if tok.type == tokenize.STRING and tok.start[0] != tok.end[0]:
+            if tok.type in _PY_FSTRING_TOK_TYPES or (tok.type == tokenize.STRING and tok.start[0] != tok.end[0]):
                 return True
     except (tokenize.TokenError, IndentationError):
         return True
@@ -163,8 +169,8 @@ def _is_noop_diff(file_path: str, removed: Sequence[str], added: Sequence[str], 
     rem_lines, add_lines = _strip_diff_pad_pair(removed, added)
     old_txt, new_txt = "\n".join(rem_lines), "\n".join(add_lines)
     if low.endswith(".rs"):
-        fn_toks = _tokenize_rust(fn_text)
-        if fn_toks is None or any(k == "STR" and "\n" in v for k, v in fn_toks):
+        fn_toks = _tokenize_rust(fn_text, reject_multiline_block_comments=True)
+        if fn_toks is None or any(k == "STR" and ("\n" in v or "\r" in v) for k, v in fn_toks):
             return False
         t_o, t_n = _tokenize_rust(old_txt), _tokenize_rust(new_txt)
         return t_o is not None and t_o == t_n
