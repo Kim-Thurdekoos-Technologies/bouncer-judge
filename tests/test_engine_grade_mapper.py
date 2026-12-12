@@ -90,22 +90,22 @@ const DOC_NOISE: &str = "\n// requirement: REQ-UNKNOWN-IN-STRING\n#[test]\nfn fa
 mod tests {
     // requirement: REQ-AUTO-PASS
     #[test]
-    fn unit_passes() { assert_eq!(2 + 2, 4); }
+    fn unit_passes() { assert_eq!(add(2, 2), 4); }
     // requirement: REQ-AUTO-FAIL
     #[test]
-    fn unit_fails() { assert_eq!(1, 2); }
+    fn unit_fails() { assert_eq!(add(1, 1), 3); }
     // requirement: REQ-AUTO-IGN
     #[test]
     #[ignore = "not enabled yet"]
-    fn unit_ignored() { assert_eq!(1, 1); }
+    fn unit_ignored() { assert_eq!(add(1, 0), 1); }
     // requirement: REQ-AUTO-DESEL
     #[test]
-    fn unit_deselected() { assert_eq!(1, 1); }
+    fn unit_deselected() { assert_eq!(add(1, 0), 1); }
     /// requirement: REQ-HUMAN-001, REQ-DEFER-001
     #[tokio::test(flavor = "current_thread")]
-    pub async fn tries_to_claim_non_automatic() { assert_eq!(1, 1); }
+    pub async fn tries_to_claim_non_automatic() { assert_eq!(add(1, 0), 1); }
     #[test]
-    fn unrelated_passing_test() { assert_eq!(3, 3); }
+    fn unrelated_passing_test() { assert_eq!(add(3, 0), 3); }
 }
 ''',
                     "src/nested/mod.rs": '''#[cfg(test)]
@@ -113,10 +113,10 @@ mod sub {
     // requirement: REQ-AUTO-PASS
     #[test]
     #[should_panic(expected = r#"bad [bracket]"#)]
-    fn nested_passes<'a>(_x: &'a str) { panic!("bad [bracket]"); }
+    fn nested_passes<'a>(_x: &'a str) { super::trigger_bad_bracket(_x); }
 }
 ''',
-                    "tests/end-to-end.rs": "// requirement: REQ-AUTO-PASS\n#[test]\nfn integ_passes() { assert_eq!(10, 10); }\n",
+                    "tests/end-to-end.rs": "// requirement: REQ-AUTO-PASS\n#[test]\nfn integ_passes() { assert_eq!(engine_core::score(), 10); }\n",
                 },
             )
             _write_crate(
@@ -167,7 +167,7 @@ mod sub {
                 repo,
                 "crates/alpha",
                 "alpha",
-                {"src/lib.rs": "// requirement: REQ-A\n#[test]\nfn t1() {}\n// requirement: REQ-A\n#[test]\nfn t2() {}\n"},
+                {"src/lib.rs": "// requirement: REQ-A\n#[test]\nfn t1() { assert!(check_a1()); }\n// requirement: REQ-A\n#[test]\nfn t2() { assert!(check_a2()); }\n"},
             )
             claims = extract_claims(repo)
             cases = [
@@ -197,8 +197,8 @@ mod sub {
                 "alpha",
                 {
                     "src/lib.rs": (
-                        "// requirement: REQ-IGN\n#[test]\n#[ignore]\nfn ignored_src() {}\n"
-                        "// requirement: REQ-FILT\n#[test]\nfn filtered_list() {}\n"
+                        "// requirement: REQ-IGN\n#[test]\n#[ignore]\nfn ignored_src() { assert!(check_ign()); }\n"
+                        "// requirement: REQ-FILT\n#[test]\nfn filtered_list() { assert!(check_filt()); }\n"
                     )
                 },
             )
@@ -238,18 +238,18 @@ mod sub {
             repo = Path(tmp).resolve()
             (repo / "Cargo.toml").write_text('[package]\nname = "root-pkg"\nversion = "0.1.0"\nedition = "2021"\n', encoding="utf-8")
             (repo / "tests").mkdir()
-            (repo / "tests/top_e2e.rs").write_text("// requirement: REQ-ROOT\n#[test]\nfn root_ok() {}\n", encoding="utf-8")
+            (repo / "tests/top_e2e.rs").write_text("// requirement: REQ-ROOT\n#[test]\nfn root_ok() { assert!(check_root()); }\n", encoding="utf-8")
             _write_crate(
                 repo,
                 "crates/my-app",
                 "my-app",
                 {
                     "src/lib.rs": "pub mod shared;\n",
-                    "src/main.rs": "mod shared;\nfn main() {}\n// requirement: REQ-MAIN\n#[test]\nfn main_ok() {}\n",
-                    "src/shared.rs": "// requirement: REQ-DUAL\n#[test]\nfn shared_ok() {}\n",
-                    "src/bin/helper.rs": "fn main() {}\n// requirement: REQ-BIN\n#[test]\nfn helper_ok() {}\n",
+                    "src/main.rs": "mod shared;\nfn main() {}\n// requirement: REQ-MAIN\n#[test]\nfn main_ok() { assert!(check_main()); }\n",
+                    "src/shared.rs": "// requirement: REQ-DUAL\n#[test]\nfn shared_ok() { assert!(check_shared()); }\n",
+                    "src/bin/helper.rs": "fn main() {}\n// requirement: REQ-BIN\n#[test]\nfn helper_ok() { assert!(check_helper()); }\n",
                     "tests/dirsuite/main.rs": "mod sub;\n",
-                    "tests/dirsuite/sub.rs": "// requirement: REQ-DIR\n#[test]\nfn dir_ok() {}\n",
+                    "tests/dirsuite/sub.rs": "// requirement: REQ-DIR\n#[test]\nfn dir_ok() { assert!(check_dir()); }\n",
                 },
             )
             claims = extract_claims(repo)
@@ -371,7 +371,7 @@ mod sub {
                 ],
             )
             repo = base / "candidate"
-            _write_crate(repo, "crates/core", "core", {"src/lib.rs": "// requirement: REQ-AUTO-001\n#[test]\nfn ok_one() {}\n"})
+            _write_crate(repo, "crates/core", "core", {"src/lib.rs": "// requirement: REQ-AUTO-001\n#[test]\nfn ok_one() { assert!(core_check()); }\n"})
             nextest_file = base / "nextest.jsonl"
             nextest_file.write_bytes(_run_bytes([("ok", "core::core$ok_one")]))
             args = [
