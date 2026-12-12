@@ -34,7 +34,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: The check files must be the judge's copies
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@66f08c74f1684804019d78d08ebd8fcae95c78f4
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@45a7881f7bd9fe62450207a1c8916a5cbf7b6b48
       - name: Enforce static PR guards (mixed-PR and epic-completeness)
         uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@96c7bfc39ff0d4150cd79b1b0087bb75a0e78c5f
         with:
