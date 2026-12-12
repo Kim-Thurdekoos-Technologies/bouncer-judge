@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -607,6 +608,72 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
                         "slice-worker": "success",
                         "slice-verdict": "success",
                     },
+                )
+
+    def test_judge_workflow_diagnostic_summary_wiring_and_sha_pins(self) -> None:
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "judge.yml").read_text(encoding="utf-8")
+
+        def _job_block(name: str) -> str:
+            lines = wf_text.splitlines()
+            start = next((i for i, ln in enumerate(lines) if re.match(rf"^  {re.escape(name)}:\s*$", ln)), None)
+            self.assertIsNotNone(start, f"judge.yml missing job {name!r}")
+            assert start is not None
+            out = [lines[start]]
+            for ln in lines[start + 1 :]:
+                if re.match(r"^  [a-zA-Z0-9_-]+:\s*$", ln) or re.match(r"^[a-zA-Z0-9_-]+:", ln):
+                    break
+                out.append(ln)
+            return "\n".join(out)
+
+        for job in ("outer-gate", "checks", "workflows", "slice-verdict"):
+            blk = _job_block(job)
+            self.assertIn(f"job: {job}", blk)
+            self.assertIn(f"name: diag-{job}", blk)
+            self.assertIn("mode: collect", blk)
+            self.assertIn("if: always()", blk)
+
+        verdict_blk = _job_block("verdict")
+        self.assertIn("permissions: {}", verdict_blk)
+        self.assertIn("pattern: diag-*", verdict_blk)
+        self.assertIn("mode: publish", verdict_blk)
+        pub_idx = verdict_blk.find("Publish deterministic diagnostic Step Summary")
+        chk_idx = verdict_blk.find("Every job must have passed")
+        self.assertTrue(0 <= pub_idx < chk_idx, "publish-summary must run before final verdict check")
+
+        is_shallow = (
+            subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "rev-parse", "--is-shallow-repository"],
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout.strip()
+            == "true"
+        )
+        for action_name in ("judge", "pr-guards", "slice-verdict", "diagnostic-summary"):
+            pins = set(
+                re.findall(
+                    rf"uses:\s*Kim-Thurdekoos-Technologies/bouncer-judge/actions/{re.escape(action_name)}@([0-9a-f]{{40}})\b",
+                    wf_text,
+                )
+            )
+            self.assertEqual(len(pins), 1, f"expected one consistent 40-char pin for actions/{action_name}, got {pins}")
+            pinned = next(iter(pins))
+            if not is_shallow:
+                self.assertEqual(
+                    subprocess.run(
+                        ["git", "-C", str(REPO_ROOT), "merge-base", "--is-ancestor", pinned, "HEAD"],
+                        check=False,
+                    ).returncode,
+                    0,
+                    f"pinned SHA {pinned} for actions/{action_name} is not an ancestor of HEAD",
+                )
+                self.assertEqual(
+                    subprocess.run(
+                        ["git", "-C", str(REPO_ROOT), "diff", "--quiet", pinned, "HEAD", "--", f"actions/{action_name}"],
+                        check=False,
+                    ).returncode,
+                    0,
+                    f"actions/{action_name} drifted from pinned SHA {pinned}",
                 )
 
 

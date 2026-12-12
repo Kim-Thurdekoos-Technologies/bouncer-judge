@@ -34,9 +34,13 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: The check files must be the judge's copies
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@45a7881f7bd9fe62450207a1c8916a5cbf7b6b48
+        id: compare
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@fe28633a0a1648765d9b178e1b73593c99822fc4
+        with:
+          log-file: ${{ runner.temp }}/diag-outer-gate/compare.log
       - name: Enforce static PR guards (mixed-PR and epic-completeness)
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@96c7bfc39ff0d4150cd79b1b0087bb75a0e78c5f
+        id: pr-guards
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@fe28633a0a1648765d9b178e1b73593c99822fc4
         with:
           mode: static
           event-name: ${{ github.event_name }}
@@ -44,6 +48,7 @@ jobs:
           base-sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           pr-number: ${{ github.event.pull_request.number }}
           pr-head-sha: ${{ github.event.pull_request.head.sha }}
+          log-file: ${{ runner.temp }}/diag-outer-gate/pr-guards-static.log
       - name: Record verified candidate tree hash
         id: candidate-tree
         run: |
@@ -59,6 +64,26 @@ jobs:
           fi
           echo "judge: PASS  outer-gate verified candidate tree $tree"
           printf 'candidate-tree=%s\n' "$tree" >> "$GITHUB_OUTPUT"
+      - name: Collect outer-gate diagnostic fragment
+        if: always()
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@fe28633a0a1648765d9b178e1b73593c99822fc4
+        with:
+          mode: collect
+          job: outer-gate
+          output-file: ${{ runner.temp }}/diag-outer-gate-out/fragment.json
+          compare-log: ${{ runner.temp }}/diag-outer-gate/compare.log
+          compare-outcome: ${{ steps.compare.outcome }}
+          pr-guards-log: ${{ runner.temp }}/diag-outer-gate/pr-guards-static.log
+          pr-guards-outcome: ${{ steps.pr-guards.outcome }}
+          candidate-tree-outcome: ${{ steps.candidate-tree.outcome }}
+      - name: Upload outer-gate diagnostic fragment
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diag-outer-gate
+          path: ${{ runner.temp }}/diag-outer-gate-out/fragment.json
+          retention-days: 7
+          if-no-files-found: ignore
 
   checks:
     needs: [outer-gate]
@@ -73,6 +98,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify checkout matches outer-gate candidate tree
+        id: verify-tree
         env:
           EXPECTED_TREE: ${{ needs.outer-gate.outputs.candidate-tree }}
         run: |
@@ -107,7 +133,8 @@ jobs:
       - name: Download every dependency named in Cargo.lock
         run: cargo fetch --locked
       - name: Enforce deleted/ignored test ledger guard
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@96c7bfc39ff0d4150cd79b1b0087bb75a0e78c5f
+        id: test-ledger
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@fe28633a0a1648765d9b178e1b73593c99822fc4
         with:
           mode: test-ledger
           event-name: ${{ github.event_name }}
@@ -115,6 +142,7 @@ jobs:
           base-sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           pr-number: ${{ github.event.pull_request.number }}
           pr-head-sha: ${{ github.event.pull_request.head.sha }}
+          log-file: ${{ runner.temp }}/diag-checks/test-ledger.log
       - name: Prepare Bats JUnit output directory
         id: bats-junit
         run: |
@@ -123,11 +151,24 @@ jobs:
           printf 'dir=%s\n' "$junit_dir" >> "$GITHUB_OUTPUT"
       # --force: a result file inside the change is never taken as a pass.
       - name: Run the checks
+        id: ci
         env:
           BOUNCER_BATS_JUNIT_DIR: ${{ steps.bats-junit.outputs.dir }}
-        run: scripts/ci.sh --force
+          DIAG_CI_LOG: ${{ runner.temp }}/diag-checks/ci.log
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$DIAG_CI_LOG")"
+          set +e
+          scripts/ci.sh --force 2>&1 | tee "$DIAG_CI_LOG"
+          rc=${PIPESTATUS[0]}
+          tee_rc=${PIPESTATUS[1]}
+          set -e
+          printf 'exit-code=%s\n' "$rc" >> "$GITHUB_OUTPUT"
+          [ "$rc" -eq 0 ] || exit "$rc"
+          exit "$tee_rc"
       - name: Verify Bats JUnit execution against base and head test ledgers
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@96c7bfc39ff0d4150cd79b1b0087bb75a0e78c5f
+        id: bats-junit-check
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@fe28633a0a1648765d9b178e1b73593c99822fc4
         with:
           event-name: ${{ github.event_name }}
           repository: ${{ github.repository }}
@@ -136,9 +177,34 @@ jobs:
           pr-head-sha: ${{ github.event.pull_request.head.sha }}
           mode: bats-junit
           bats-junit-dir: ${{ steps.bats-junit.outputs.dir }}
+          log-file: ${{ runner.temp }}/diag-checks/bats-junit.log
       - name: Print the output of the steps that failed
         if: failure()
         run: scripts/status.sh || true
+      - name: Collect checks diagnostic fragment
+        if: always()
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@fe28633a0a1648765d9b178e1b73593c99822fc4
+        with:
+          mode: collect
+          job: checks
+          output-file: ${{ runner.temp }}/diag-checks-out/fragment.json
+          verify-tree-outcome: ${{ steps.verify-tree.outcome }}
+          test-ledger-log: ${{ runner.temp }}/diag-checks/test-ledger.log
+          test-ledger-outcome: ${{ steps.test-ledger.outcome }}
+          ci-log: ${{ runner.temp }}/diag-checks/ci.log
+          ci-outcome: ${{ steps.ci.outcome }}
+          ci-exit-code: ${{ steps.ci.outputs.exit-code }}
+          ci-dir: .bouncer-dev/ci
+          bats-junit-log: ${{ runner.temp }}/diag-checks/bats-junit.log
+          bats-junit-outcome: ${{ steps.bats-junit-check.outcome }}
+      - name: Upload checks diagnostic fragment
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diag-checks
+          path: ${{ runner.temp }}/diag-checks-out/fragment.json
+          retention-days: 7
+          if-no-files-found: ignore
 
   # Checks the workflow files of the change for unsafe patterns.
   workflows:
@@ -153,7 +219,37 @@ jobs:
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: zizmor@1.33.1
-      - run: zizmor --format=github .
+      - name: Scan workflows with zizmor
+        id: zizmor
+        env:
+          DIAG_ZIZMOR_LOG: ${{ runner.temp }}/diag-workflows/zizmor.log
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$DIAG_ZIZMOR_LOG")"
+          set +e
+          zizmor --format=github . 2>&1 | tee "$DIAG_ZIZMOR_LOG"
+          rc=${PIPESTATUS[0]}
+          tee_rc=${PIPESTATUS[1]}
+          set -e
+          [ "$rc" -eq 0 ] || exit "$rc"
+          exit "$tee_rc"
+      - name: Collect workflows diagnostic fragment
+        if: always()
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@fe28633a0a1648765d9b178e1b73593c99822fc4
+        with:
+          mode: collect
+          job: workflows
+          output-file: ${{ runner.temp }}/diag-workflows-out/fragment.json
+          zizmor-log: ${{ runner.temp }}/diag-workflows/zizmor.log
+          zizmor-outcome: ${{ steps.zizmor.outcome }}
+      - name: Upload workflows diagnostic fragment
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diag-workflows
+          path: ${{ runner.temp }}/diag-workflows-out/fragment.json
+          retention-days: 7
+          if-no-files-found: ignore
 
   # Isolated untrusted worker: executes PR tests with stripped environment, no judge secrets,
   # no private negative controls, and no verdict storage access. Uses ubuntu-24.04 so prebuilt
@@ -233,7 +329,8 @@ jobs:
           name: slice-worker-evidence
           path: ${{ runner.temp }}/slice-worker-in
       - name: Verify slice provenance, authorization, and strength
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-verdict@6412e76c2180ba242765e838b25953bdff31073b
+        id: verify
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-verdict@fe28633a0a1648765d9b178e1b73593c99822fc4
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
@@ -247,6 +344,7 @@ jobs:
           run-id: ${{ github.run_id }}
           run-attempt: ${{ github.run_attempt }}
           public-output: ${{ runner.temp }}/slice-public-verdict/public-verdict-summary.json
+          log-file: ${{ runner.temp }}/diag-slice-verdict/slice-verdict.log
       - name: Upload isolated public verdict summary
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -255,15 +353,59 @@ jobs:
           path: ${{ runner.temp }}/slice-public-verdict
           retention-days: 7
           if-no-files-found: ignore
+      - name: Collect slice-verdict diagnostic fragment
+        if: always()
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@fe28633a0a1648765d9b178e1b73593c99822fc4
+        with:
+          mode: collect
+          job: slice-verdict
+          output-file: ${{ runner.temp }}/diag-slice-verdict-out/fragment.json
+          slice-verdict-log: ${{ runner.temp }}/diag-slice-verdict/slice-verdict.log
+          slice-verdict-outcome: ${{ steps.verify.outcome }}
+      - name: Upload slice-verdict diagnostic fragment
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diag-slice-verdict
+          path: ${{ runner.temp }}/diag-slice-verdict-out/fragment.json
+          retention-days: 7
+          if-no-files-found: ignore
 
   # The one result. In bouncer it shows as "judge / verdict".
   verdict:
     if: always()
     needs: [outer-gate, checks, workflows, slice-worker, slice-verdict]
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 2
+    timeout-minutes: 5
     permissions: {}
     steps:
+      - name: Download diagnostic fragments
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: diag-*
+          path: ${{ runner.temp }}/diag-in
+      - name: Publish deterministic diagnostic Step Summary
+        id: publish-summary
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@fe28633a0a1648765d9b178e1b73593c99822fc4
+        with:
+          mode: publish
+          fragments-dir: ${{ runner.temp }}/diag-in
+          repository: ${{ github.repository }}
+          event-name: ${{ github.event_name }}
+          head-sha: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+          candidate-tree: ${{ needs.outer-gate.outputs.candidate-tree }}
+          run-id: ${{ github.run_id }}
+          run-attempt: ${{ github.run_attempt }}
+          outer-gate-result: ${{ needs.outer-gate.result }}
+          checks-result: ${{ needs.checks.result }}
+          workflows-result: ${{ needs.workflows.result }}
+          slice-worker-result: ${{ needs.slice-worker.result }}
+          slice-verdict-result: ${{ needs.slice-verdict.result }}
+          pr-number: ${{ github.event.pull_request.number }}
+          pr-author: ${{ github.event.pull_request.user.login }}
+          pr-title: ${{ github.event.pull_request.title }}
+          base-ref: ${{ github.event.pull_request.base.ref }}
+          head-ref: ${{ github.event.pull_request.head.ref }}
       - name: Every job must have passed
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
