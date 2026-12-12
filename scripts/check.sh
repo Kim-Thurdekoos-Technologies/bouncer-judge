@@ -19,7 +19,7 @@ while IFS= read -r v; do unset "$v"; done < <(git rev-parse --local-env-vars)
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 
-for cmd in bash python3 shellcheck actionlint zizmor; do
+for cmd in bash python3 shellcheck shfmt bats actionlint zizmor; do
   command -v "$cmd" > /dev/null 2>&1 || { echo "check: missing required command: $cmd" >&2; exit 1; }
 done
 

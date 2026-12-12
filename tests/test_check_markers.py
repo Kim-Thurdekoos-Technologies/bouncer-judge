@@ -56,7 +56,7 @@ class CheckShMarkerTests(unittest.TestCase):
 
         self.stub_bin = self.tmp / "bin"
         self.stub_bin.mkdir()
-        for tool in ("shellcheck", "actionlint", "zizmor", "gitleaks"):
+        for tool in ("shellcheck", "shfmt", "bats", "actionlint", "zizmor", "gitleaks"):
             p = self.stub_bin / tool
             p.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
             p.chmod(0o755)

@@ -36,7 +36,7 @@ jobs:
       - name: The check files must be the judge's copies
         uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@c88247fda0a059c8080d399f000f11c690f4c425
       - name: Enforce static PR guards (mixed-PR and epic-completeness)
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@3f2e3c872c1525802e05da137c4d86dd44f3c2da
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@96c7bfc39ff0d4150cd79b1b0087bb75a0e78c5f
         with:
           mode: static
           event-name: ${{ github.event_name }}
@@ -96,11 +96,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
-          tool: cargo-nextest@0.9.152,cargo-deny@0.22.3,typos@1.53.0
+          tool: cargo-nextest@0.9.152,cargo-deny@0.22.3,typos@1.53.0,shfmt@3.12.0
       - name: Download every dependency named in Cargo.lock
         run: cargo fetch --locked
       - name: Enforce deleted/ignored test ledger guard
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@3f2e3c872c1525802e05da137c4d86dd44f3c2da
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@96c7bfc39ff0d4150cd79b1b0087bb75a0e78c5f
         with:
           mode: test-ledger
           event-name: ${{ github.event_name }}
