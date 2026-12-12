@@ -1098,6 +1098,176 @@ class TestArenaLoopE2E(unittest.TestCase):
             )
         self.assertEqual(ctx_dp.exception.exit_code, 3)
 
+    # 12. Choice reversed/cyclic replay scoring detects flips & L1 shift + multiclass Brier (#110)
+    def test_choice_offline_scorer_detects_flips_l1_shift_and_multiclass_brier(self) -> None:
+        mt_spec = spec_mod.load_spec_file(DM_DIR / "specs" / "mutant-triage.json")
+        bank = calibration.load_control_bank(REPO_ROOT / "evals" / "controls")
+        mt_tuning, mt_held = arena_loop.split_control_cases([c for c in bank.cases if c.category == "mutant-triage"])
+        self.assertGreaterEqual(len(mt_tuning), 4)
+
+        # Clean checked-in mutant-triage controls -> 0 flips, small L1 shift, multiclass Brier
+        ev_clean = arena_loop.default_offline_glide_scorer(mt_spec, mt_tuning, shuffle_mode="reversed")
+        self.assertEqual((ev_clean.shuffle_tested_count, ev_clean.shuffle_flip_count, ev_clean.shuffle_flip_rate), (len(mt_tuning), 0, 0.0))
+        self.assertAlmostEqual(ev_clean.max_delta_prob_l1, 0.02, places=6)
+        self.assertAlmostEqual(ev_clean.mean_delta_prob_l1, 0.02, places=6)
+        self.assertGreater(ev_clean.effective_fitness, ev_clean.brier_score)
+        self.assertEqual(ev_clean.error_diagnostics, ())
+
+        # Cyclic replay with 1 flip + high L1 shift on case 1, stable on case 2
+        c_flip = calibration.ControlCase(
+            case_id="mt-cyc-flip", category="mutant-triage", spec_ref="s", tier="public", split="tuning",
+            kind="true_positive", question_type="choice", expected_band="pass", expected_outcome=1,
+            expected_choice="equivalent_mutant", expected_level_index=None, levels=(), pair_id=None, baseline_case_id=None,
+            input_data={}, replay={
+                "answers": {"classify_surviving_mutant": {"type": "choice", "choice": "equivalent_mutant", "probabilities": {"real_test_gap": 0.05, "equivalent_mutant": 0.89, "unreachable_code": 0.03, "uncertain": 0.03}}},
+                "shuffled_answers_list": [
+                    {"classify_surviving_mutant": {"type": "choice", "choice": "equivalent_mutant", "probabilities": {"real_test_gap": 0.06, "equivalent_mutant": 0.88, "unreachable_code": 0.03, "uncertain": 0.03}}},
+                    {"classify_surviving_mutant": {"type": "choice", "choice": "real_test_gap", "probabilities": {"real_test_gap": 0.88, "equivalent_mutant": 0.06, "unreachable_code": 0.03, "uncertain": 0.03}}},
+                ],
+            },
+        )
+        c_stable = mt_tuning[1]
+        c_stable_cyc = calibration.ControlCase(
+            **{**c_stable.__dict__, "replay": {**c_stable.replay, "shuffled_answers_list": [c_stable.replay["shuffled_answers"], c_stable.replay["shuffled_answers"]]}}
+        )
+        ev_cyc = arena_loop.default_offline_glide_scorer(mt_spec, [c_flip, c_stable_cyc], shuffle_mode="cyclic")
+        self.assertEqual((ev_cyc.shuffle_tested_count, ev_cyc.shuffle_flip_count), (2, 1))
+        self.assertAlmostEqual(ev_cyc.shuffle_flip_rate, 0.5, places=6)
+        self.assertAlmostEqual(ev_cyc.max_delta_prob_l1, 1.66, places=6)
+        self.assertEqual(len(ev_cyc.error_diagnostics), 1)
+        self.assertTrue(ev_cyc.error_diagnostics[0]["decision_flipped"])
+        self.assertEqual(ev_cyc.error_diagnostics[0]["permutations_tested"], 2)
+        self.assertEqual(ev_cyc.error_diagnostics[0]["flipped_permutations"], 1)
+
+        # Missing shuffled_answers fails closed on choice replay
+        c_missing = calibration.ControlCase(**{**c_stable.__dict__, "replay": {"answers": c_stable.replay["answers"]}})
+        ev_miss = arena_loop.default_offline_glide_scorer(mt_spec, [c_missing])
+        self.assertEqual((ev_miss.shuffle_tested_count, ev_miss.shuffle_flip_count, ev_miss.max_delta_prob_l1), (1, 1, 2.0))
+        self.assertTrue(mt_held)
+
+    # 13. --radar-diagnostics firewall (exit 3 on held_out/private_lockbox/nomination_pack/symlink), Stage 3 radar feedback, DeadEndsLedger shuffle_stability_failure, Stage 4 stability ablation, & Stage 5 read-only stability report (#110)
+    def test_radar_firewall_stability_ablation_dead_ends_and_stage5_report(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            good_radar = td_path / "radar_tuning.json"
+            good_radar.write_text(json.dumps({
+                "schema_version": 1, "artifact_kind": "arena_tuning_diagnostic_bundle", "split": "tuning", "tier": "public",
+                "diagnostics": [{"case_id": "mt-radar-01", "split": "tuning", "tier": "public", "decision_flipped": True, "delta_prob_l1": 0.42, "note": "order flip on equivalent_mutant"}],
+            }), encoding="utf-8")
+            loaded = arena_loop.load_radar_diagnostics(good_radar)
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]["case_id"], "mt-radar-01")
+
+            # held_out, private_lockbox, local_real, missing tier, nomination_pack, secret, & symlink ALL abort with exit 3
+            bad_payloads = [
+                {"split": "tuning", "tier": "public", "diagnostics": [{"case_id": "h1", "split": "held_out", "tier": "public"}]},
+                {"split": "tuning", "tier": "public", "diagnostics": [{"case_id": "p1", "split": "tuning", "tier": "private_lockbox"}]},
+                {"split": "tuning", "tier": "public", "diagnostics": [{"case_id": "l1", "split": "tuning", "tier": "local_real"}]},
+                {"split": "tuning", "tier": "public", "diagnostics": [{"case_id": "nt1", "split": "tuning"}]},
+                {"artifact_kind": "golden_bank_nomination_pack", "nominations": []},
+                {"private_count": 1, "tuning_sensitivity_radar": []},
+                {"split": "tuning", "tier": "public", "diagnostics": [{"case_id": "s1", "split": "tuning", "tier": "public", "note": "leak " + "fast_" + "sk_" + "radar_block"}]},
+            ]
+            loc_cli, _ = _make_local_binding()
+            for idx, bad in enumerate(bad_payloads):
+                fp = td_path / f"bad_{idx}.json"
+                fp.write_text(json.dumps(bad), encoding="utf-8")
+                with mock.patch.object(arena_loop, "parse_backend_spec", return_value=loc_cli):
+                    self.assertEqual(arena_loop.main(["--backend", "qwen4", "--radar-diagnostics", str(fp)]), 3, f"payload {idx}")
+
+            sym = td_path / "sym_radar.json"
+            os.symlink(good_radar, sym)
+            with mock.patch.object(arena_loop, "parse_backend_spec", return_value=loc_cli):
+                self.assertEqual(arena_loop.main(["--backend", "qwen4", "--radar-diagnostics", str(sym)]), 3)
+
+            # End-to-end: unstable candidate logged to DeadEndsLedger as shuffle_stability_failure,
+            # tuning-only radar enters Stage 3 sparring+critique, Stage 4 ablation keeps stability-critical clause,
+            # and Stage 5 reports read-only held-out stability metrics without leaking held_out to LLMs.
+            unstable_spec = _make_spec("qwen-unstable-s1", include=("policy", "diff_summary", "q_unstab"))
+            stable_qwen = _make_spec("qwen-stable-s1", include=("policy", "diff_summary", "q_stab"))
+            loc_b, qwen_calls = _make_local_binding(stage1_specs_fn=lambda _: [unstable_spec, stable_qwen])
+            ext_b, agy_calls = _make_cli_binding(cli="agy", backend_id="agy:opus", model="opus")
+            held_c = _make_case("HELD_OUT_STAB_991", split="held_out", tier="private_lockbox", expected_band="pass")
+            final_held_rubrics: dict[str, str] = {}
+
+            def _stability_scorer(sp: spec_mod.QuestionSpec, cs: Sequence[calibration.ControlCase]) -> arena_loop.SpecEvalResult:
+                sid = sp.spec_id
+                rubric = sp.policy.get("rubric", "")
+                if any(c.split == "held_out" for c in cs):
+                    final_held_rubrics[sid] = rubric
+                    probs = {c.case_id: 0.94 for c in cs}
+                    return arena_loop.SpecEvalResult(
+                        sid, sp.question_spec_hash, 0.0036, probs, len(cs), len(cs), 0, 0, (), "held_out",
+                        shuffle_tested_count=len(cs), shuffle_flip_count=0, shuffle_flip_rate=0.0,
+                        mean_delta_prob_l1=0.03, max_delta_prob_l1=0.05, p50_delta_prob_l1=0.03, p95_delta_prob_l1=0.05,
+                    )
+                if "unstable" in sid:
+                    probs = {c.case_id: (0.95 if c.expected_band == "pass" else 0.05) for c in cs}
+                    return arena_loop.SpecEvalResult(
+                        sid, sp.question_spec_hash, 0.0025, probs, len(cs), len(cs), 0, 0, (), "tuning",
+                        shuffle_tested_count=len(cs), shuffle_flip_count=1, shuffle_flip_rate=0.25,
+                        mean_delta_prob_l1=0.18, max_delta_prob_l1=0.45, p50_delta_prob_l1=0.15, p95_delta_prob_l1=0.45,
+                    )
+                if "tree" in sid:
+                    probs = {c.case_id: (0.95 if c.expected_band == "pass" else 0.05) for c in cs}
+                    # Removing the first (stability-critical) clause keeps Brier tiny (0.002) but causes flips & L1 shift!
+                    if "outside declared PR objective" not in rubric:
+                        return arena_loop.SpecEvalResult(
+                            sid, sp.question_spec_hash, 0.002, probs, len(cs), len(cs), 0, 0, (), "tuning",
+                            shuffle_tested_count=len(cs), shuffle_flip_count=1, shuffle_flip_rate=0.25,
+                            mean_delta_prob_l1=0.20, max_delta_prob_l1=0.35, p50_delta_prob_l1=0.20, p95_delta_prob_l1=0.35,
+                        )
+                    return arena_loop.SpecEvalResult(
+                        sid, sp.question_spec_hash, 0.0025, probs, len(cs), len(cs), 0, 0, (), "tuning",
+                        shuffle_tested_count=len(cs), shuffle_flip_count=0, shuffle_flip_rate=0.0,
+                        mean_delta_prob_l1=0.02, max_delta_prob_l1=0.04, p50_delta_prob_l1=0.02, p95_delta_prob_l1=0.04,
+                    )
+                prof = {"t1": 0.92, "t2": 0.10, "t3": 0.68, "t4": 0.08} if "qwen" in sid else {"t1": 0.68, "t2": 0.09, "t3": 0.93, "t4": 0.08}
+                probs = {c.case_id: prof.get(c.case_id, 0.92 if c.expected_band == "pass" else 0.08) for c in cs}
+                ys = [1 if c.expected_band == "pass" else 0 for c in cs]
+                ps = [probs[c.case_id] for c in cs]
+                return arena_loop.SpecEvalResult(
+                    sid, sp.question_spec_hash, calibration.compute_brier_binary(ps, ys), probs, len(cs), len(cs), 0, 0, (), "tuning",
+                    shuffle_tested_count=len(cs), shuffle_flip_count=0, shuffle_flip_rate=0.0,
+                    mean_delta_prob_l1=0.02, max_delta_prob_l1=0.04, p50_delta_prob_l1=0.02, p95_delta_prob_l1=0.04,
+                )
+
+            ledger = arena_loop.DeadEndsLedger(td_path / "dead_ends.jsonl")
+            rep = arena_loop.run_arena_loop(
+                backends=[loc_b, ext_b], failure_mode="scope-discipline", context_summary="Stability loop test",
+                tuning_cases=self.tuning_cases, held_out_cases=[held_c], radar_diagnostics=loaded,
+                dead_ends_ledger=ledger, glide_scorer=_stability_scorer,
+                max_rounds=1, max_frontier_calls=12, max_glide_calls=40, candidates_per_backend=1,
+            )
+            self.assertTrue(rep["ok"] and not rep["auto_promoted"])
+
+            # DeadEndsLedger recorded shuffle_stability_failure for qwen-unstable-s1
+            dead = ledger.load_entries()
+            stab_dead = [e for e in dead if e["reason_code"] == "shuffle_stability_failure"]
+            self.assertEqual(len(stab_dead), 1)
+            self.assertEqual(stab_dead[0]["spec_id"], "qwen-unstable-s1")
+
+            # Radar hard case entered Stage 3 sparring & critique; held-out NEVER leaked
+            self.assertTrue(any("mt-radar-01" in c["user_prompt"] for c in agy_calls if c["role"] == "sparring"))
+            self.assertTrue(any("mt-radar-01" in c["user_prompt"] for c in agy_calls if c["role"] == "critique"))
+            for c in qwen_calls + agy_calls:
+                self.assertNotIn("HELD_OUT_STAB_991", c["user_prompt"])
+                self.assertNotIn("private_lockbox", c["user_prompt"])
+
+            # Stage 4 ablation kept stability-critical clause while pruning redundant punctuation clause
+            tree_elites = [e for e in rep["archive_elites"] if "tree" in e["spec_id"]]
+            self.assertEqual(len(tree_elites), 1)
+            self.assertEqual(tree_elites[0]["tuning_shuffle_flip_rate"], 0.0)
+            self.assertAlmostEqual(tree_elites[0]["tuning_max_delta_prob_l1"], 0.04, places=6)
+            # Confirm the ablated tree spec in Stage 5 kept the stability-critical clause and pruned the redundant clause
+            tree_sid = tree_elites[0]["spec_id"]
+            self.assertIn("outside declared PR objective", final_held_rubrics[tree_sid])
+            self.assertNotIn("tidy punctuation", final_held_rubrics[tree_sid])
+            ho = rep["held_out_report"][tree_sid]
+            self.assertEqual((ho["shuffle_tested_count"], ho["shuffle_flip_count"], ho["shuffle_flip_rate"]), (1, 0, 0.0))
+            self.assertAlmostEqual(ho["max_delta_prob_l1"], 0.05, places=6)
+            self.assertEqual(ho["private_case_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -73,6 +73,25 @@ class SpecEvalResult(NamedTuple):
     unsure_count: int
     error_diagnostics: tuple[dict[str, Any], ...] = ()
     split_label: str = "tuning"
+    shuffle_tested_count: int = 0
+    shuffle_flip_count: int = 0
+    shuffle_flip_rate: float = 0.0
+    mean_delta_prob_l1: float = 0.0
+    max_delta_prob_l1: float = 0.0
+    p50_delta_prob_l1: float = 0.0
+    p95_delta_prob_l1: float = 0.0
+    fitness_score: float | None = None
+
+    @property
+    def effective_fitness(self) -> float:
+        if self.fitness_score is not None:
+            return float(self.fitness_score)
+        return arena_mod.compute_arena_fitness(
+            self.brier_score,
+            shuffle_flip_rate=self.shuffle_flip_rate,
+            mean_delta_prob_l1=self.mean_delta_prob_l1,
+            max_delta_prob_l1=self.max_delta_prob_l1,
+        )
 
 
 class _CaseOutcome(NamedTuple):
