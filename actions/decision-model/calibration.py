@@ -152,6 +152,11 @@ class CaseEvaluation:
     request_id: str = ""
     thresholds_applied: dict[str, Any] = field(default_factory=dict)
     input_tokens: int = 0
+    gated_band: str | None = None
+    gated_abstained_by_gate: bool = False
+    l1_shift_exceeded: bool = False
+    max_l1_shift: float | None = None
+    gated_consensus_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -247,6 +252,11 @@ class SplitMetrics:
     p50_delta_prob_l1: float = 0.0
     p95_delta_prob_l1: float = 0.0
     high_shift_count: int = 0
+    gated_confident_count: int = 0
+    gated_confident_errors: int = 0
+    gated_confident_error_rate: float = 0.0
+    gated_unsure_rate: float = 0.0
+    l1_shift_abstain_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -297,6 +307,10 @@ class CalibrationReport:
                     "question_type": c.question_type,
                     "expected_band": c.expected_band,
                     "predicted_band": c.predicted_band,
+                    "gated_band": c.gated_band,
+                    "gated_abstained_by_gate": c.gated_abstained_by_gate,
+                    "l1_shift_exceeded": c.l1_shift_exceeded,
+                    "max_l1_shift": c.max_l1_shift,
                     "confident": c.confident,
                     "correct": c.correct,
                     "serving_model": c.serving_model,
@@ -1120,6 +1134,7 @@ def _evaluate_noul_case(
             probabilities={},
             error_code=res.error_code,
             diagnostic=res.diagnostic,
+            gated_band="unsure",
         )
 
     cv = res.categories[case.category]
@@ -1154,6 +1169,7 @@ def _evaluate_noul_case(
         request_id=cv.request_id or res.request_id,
         thresholds_applied=cv.thresholds.to_dict(),
         input_tokens=int(res.usage.get("input_tokens") or 0),
+        gated_band=cv.band,
     )
 
 
@@ -1196,6 +1212,7 @@ def _evaluate_choice_case(
             probabilities={},
             error_code=error_code,
             diagnostic=diagnostic,
+            gated_band="unsure",
         )
 
     inp = case.input_data
@@ -1280,6 +1297,8 @@ def _evaluate_choice_case(
         )
 
     mv_orig = res_orig.mutants[0]
+    reversed_order = tuple(reversed(default_order))
+    mv_rev: triage_mod.MutantVerdict | None = None
     flipped_permutations = 0
     all_shuf_model_ok = True
     first_shuf_error_code: str | None = None
@@ -1323,6 +1342,8 @@ def _evaluate_choice_case(
             )
 
         mv_shuf = res_shuf.mutants[0]
+        if shuf_order == reversed_order:
+            mv_rev = mv_shuf
         delta_l1 = compute_l1_distance(mv_orig.probabilities, mv_shuf.probabilities)
         perm_flipped = (mv_orig.chosen_option != mv_shuf.chosen_option) or (mv_orig.band != mv_shuf.band)
         if perm_flipped:
@@ -1340,7 +1361,35 @@ def _evaluate_choice_case(
             worst_res_shuf = res_shuf
             worst_delta_l1 = delta_l1
 
-    assert worst_mv is not None and worst_res_shuf is not None
+    assert worst_mv is not None and worst_res_shuf is not None and mv_rev is not None
+    verdict_map = dict(qspec.questions[0].get("verdict_map") or qspec.policy.get("verdict_map") or {})
+    canon_ans = (
+        {"type": "choice", "choice": mv_orig.chosen_option, "probabilities": mv_orig.probabilities}
+        if mv_orig.error_code is None
+        else None
+    )
+    rev_ans = (
+        {"type": "choice", "choice": mv_rev.chosen_option, "probabilities": mv_rev.probabilities}
+        if mv_rev.error_code is None
+        else None
+    )
+    try:
+        consensus_dec = triage_mod.resolve_dual_order_consensus(
+            canon_ans,
+            rev_ans,
+            allowed_options=default_order,
+            verdict_map=verdict_map,
+            thresholds=res_orig.thresholds,
+        )
+    except checks_mod.ThresholdPolicyError as exc:
+        return _choice_error(
+            exc.error_code,
+            str(exc),
+            serving_model=mv_orig.serving_model,
+            serving_model_ok=(mv_orig.serving_model == client_mod.PINNED_SERVING_MODEL and all_shuf_model_ok),
+        )
+    gated_abstained = (mv_orig.band != "unsure") and (consensus_dec.band == "unsure")
+
     shuffle_res = ShuffleCaseResult(
         case_id=case.case_id,
         category=case.category,
@@ -1398,6 +1447,11 @@ def _evaluate_choice_case(
         request_id=mv_orig.request_id,
         thresholds_applied=res_orig.thresholds.to_dict(),
         input_tokens=int(res_orig.usage.get("input_tokens") or 0),
+        gated_band=consensus_dec.band,
+        gated_abstained_by_gate=gated_abstained,
+        l1_shift_exceeded=consensus_dec.l1_shift_exceeded,
+        max_l1_shift=consensus_dec.max_l1_shift,
+        gated_consensus_reason=consensus_dec.consensus_reason,
     )
 
 
@@ -1524,6 +1578,7 @@ def _evaluate_score_case(
         question_id=qid, retention_header=resp.retention, request_id=resp.request_id,
         thresholds_applied={"block_max": 0.15, "pass_min": 0.85},
         input_tokens=int(resp.usage.get("input_tokens") or 0),
+        gated_band=predicted_band,
     )
 
 
@@ -1599,6 +1654,33 @@ def _summarize_metrics(
     p95_l1 = compute_percentile(l1_values, 0.95) if l1_values else 0.0
     high_shift_n = sum(1 for v in l1_values if v >= DEFAULT_L1_HIGH_MIN)
 
+    gated_conf_count = 0
+    gated_conf_errors = 0
+    gated_unsure_count = 0
+    l1_abstain_count = 0
+    for r in results:
+        eff_gated_band = r.gated_band if r.gated_band is not None else r.predicted_band
+        if eff_gated_band != "unsure":
+            gated_conf_count += 1
+            if eff_gated_band == r.predicted_band:
+                gated_ok = r.correct
+            else:
+                gated_ok = (eff_gated_band == r.expected_band) and (
+                    (r.expected_choice is None) or (r.predicted_choice == r.expected_choice)
+                )
+            if not gated_ok:
+                gated_conf_errors += 1
+        else:
+            gated_unsure_count += 1
+        if r.gated_abstained_by_gate:
+            if r.gated_consensus_reason:
+                if r.gated_consensus_reason == "l1_shift_exceeded":
+                    l1_abstain_count += 1
+            elif r.l1_shift_exceeded:
+                l1_abstain_count += 1
+    gated_conf_err_rate = (gated_conf_errors / gated_conf_count) if gated_conf_count > 0 else 0.0
+    gated_unsure_rate = (gated_unsure_count / total) if total > 0 else 0.0
+
     return SplitMetrics(
         total_cases=total,
         tuning_count=tuning,
@@ -1629,6 +1711,11 @@ def _summarize_metrics(
         p50_delta_prob_l1=p50_l1,
         p95_delta_prob_l1=p95_l1,
         high_shift_count=high_shift_n,
+        gated_confident_count=gated_conf_count,
+        gated_confident_errors=gated_conf_errors,
+        gated_confident_error_rate=gated_conf_err_rate,
+        gated_unsure_rate=gated_unsure_rate,
+        l1_shift_abstain_count=l1_abstain_count,
     )
 
 
@@ -2090,6 +2177,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"unsure={ov.unsure_rate:.3f}, binom95_lb={ov.binomial_95_lower_bound:.4f}, "
             f"shuffle_flips={ov.shuffle_flip_count}/{ov.shuffle_tested_count}, "
             f"l1_shift(p50={ov.p50_delta_prob_l1:.3f},p95={ov.p95_delta_prob_l1:.3f},max={ov.max_delta_prob_l1:.3f}), "
+            f"gated(conf_err={ov.gated_confident_errors}/{ov.gated_confident_count},unsure={ov.gated_unsure_rate:.3f},l1_abstain={ov.l1_shift_abstain_count}), "
             f"model={','.join(report.observed_serving_models) or 'none'}"
         )
         if report.failures:

@@ -1167,15 +1167,19 @@ class WatchAgentsTests(unittest.TestCase):
         orig_run_cmd = watch.run_cmd
         orig_fetch_prs2 = watch.fetch_open_prs
         orig_fetch_closed2 = watch.fetch_closed_prs
+        orig_cleanup2 = watch.cleanup_after_merge
         recorded_cmds: list[list[str]] = []
         try:
             sha = "a" * 40
             def fake_run_ok(cmd, cwd=None, timeout=10.0):
-                recorded_cmds.append(list(cmd))
-                return 0, json.dumps({"sha": sha, "merged": True, "message": "Pull Request successfully merged"}), ""
+                if cmd and cmd[0] == "gh":
+                    recorded_cmds.append(list(cmd))
+                    return 0, json.dumps({"sha": sha, "merged": True, "message": "Pull Request successfully merged"}), ""
+                return orig_run_cmd(cmd, cwd=cwd, timeout=timeout)
             watch.run_cmd = fake_run_ok
             watch.fetch_open_prs = lambda _root: ("ok", [], "")
             watch.fetch_closed_prs = lambda _root: ("ok", [], "")
+            watch.cleanup_after_merge = lambda *_a, **_kw: (True, "")
             st4 = watch.LiveState(offline=False, sbx_enabled=False)
             st4.start_merge(watch.PendingMerge(120, "s51-lock", "main", sha), self.repo)
             deadline = time.monotonic() + 5.0
@@ -1227,6 +1231,7 @@ class WatchAgentsTests(unittest.TestCase):
             watch.run_cmd = orig_run_cmd
             watch.fetch_open_prs = orig_fetch_prs2
             watch.fetch_closed_prs = orig_fetch_closed2
+            watch.cleanup_after_merge = orig_cleanup2
 
     def test_plan_merge_order_topological_and_fail_closed(self) -> None:
         sha = "a" * 40
@@ -1363,7 +1368,9 @@ class WatchAgentsTests(unittest.TestCase):
         orig_run_cmd = watch.run_cmd
         orig_fetch_prs = watch.fetch_open_prs
         orig_fetch_closed = watch.fetch_closed_prs
+        orig_cleanup = watch.cleanup_after_merge
         try:
+            watch.cleanup_after_merge = lambda *_a, **_kw: (True, "")
             # 1. Stacked wave: #120 (main) -> #128 (main) -> #129 (retargets watch-markers -> main, UNKNOWN -> MERGEABLE)
             merged_cmds: list[list[str]] = []
             pr129_polls = iter([
@@ -1380,8 +1387,10 @@ class WatchAgentsTests(unittest.TestCase):
                     return next(pr129_polls)
                 return "error", None, "unexpected"
             def fake_run_1(cmd, cwd=None, timeout=10.0):
-                merged_cmds.append(list(cmd))
-                return 0, '{"merged": true}', ""
+                if cmd and cmd[0] == "gh":
+                    merged_cmds.append(list(cmd))
+                    return 0, '{"merged": true}', ""
+                return orig_run_cmd(cmd, cwd=cwd, timeout=timeout)
             watch.fetch_single_pr = fake_single_1
             watch.run_cmd = fake_run_1
             watch.fetch_open_prs = lambda _root: ("ok", [], "")
@@ -1423,8 +1432,10 @@ class WatchAgentsTests(unittest.TestCase):
                     return "ok", make_pr(122, branch="feat-indep", head_oid=sha2, mergeable="MERGEABLE"), ""
                 raise AssertionError(f"should not check child PR #{num}")
             def fake_run_2(cmd, cwd=None, timeout=10.0):
-                merged_cmds2.append(list(cmd))
-                return 0, '{"merged": true}', ""
+                if cmd and cmd[0] == "gh":
+                    merged_cmds2.append(list(cmd))
+                    return 0, '{"merged": true}', ""
+                return orig_run_cmd(cmd, cwd=cwd, timeout=timeout)
             watch.fetch_single_pr = fake_single_2
             watch.run_cmd = fake_run_2
 
@@ -1454,9 +1465,11 @@ class WatchAgentsTests(unittest.TestCase):
             def fake_single_3(_root, num):
                 return "ok", make_pr(num, branch=f"b-{num}", head_oid=sha1, mergeable="MERGEABLE"), ""
             def fake_run_3(cmd, cwd=None, timeout=10.0):
-                merged_cmds3.append(list(cmd))
-                st3.stop_merge_all()
-                return 0, '{"merged": true}', ""
+                if cmd and cmd[0] == "gh":
+                    merged_cmds3.append(list(cmd))
+                    st3.stop_merge_all()
+                    return 0, '{"merged": true}', ""
+                return orig_run_cmd(cmd, cwd=cwd, timeout=timeout)
             watch.fetch_single_pr = fake_single_3
             watch.run_cmd = fake_run_3
 
@@ -1531,6 +1544,7 @@ class WatchAgentsTests(unittest.TestCase):
             watch.run_cmd = orig_run_cmd
             watch.fetch_open_prs = orig_fetch_prs
             watch.fetch_closed_prs = orig_fetch_closed
+            watch.cleanup_after_merge = orig_cleanup
 
     def test_extract_gh_error_and_sticky_merged_state(self) -> None:
         # extract_gh_error: JSON message on stdout (sanitized), skipping Working... on stderr, fallback to out / exit rc
@@ -1899,8 +1913,9 @@ class WatchAgentsTests(unittest.TestCase):
         self.assertIn("aborted", t_out2 or "")
 
         # 2. start_merge_all on 2-PR stack where parent #128 is ALREADY merged externally -> child #133 proceeds & merges!
-        orig_single, orig_run, orig_open, orig_closed = watch.fetch_single_pr, watch.run_cmd, watch.fetch_open_prs, watch.fetch_closed_prs
+        orig_single, orig_run, orig_open, orig_closed, orig_clean = watch.fetch_single_pr, watch.run_cmd, watch.fetch_open_prs, watch.fetch_closed_prs, watch.cleanup_after_merge
         try:
+            watch.cleanup_after_merge = lambda *_a, **_kw: (True, "")
             merged_cmds: list[list[str]] = []
             pr133_polls = iter([
                 ("ok", make_pr(133, branch="watch-agents-tui", head_oid=sha2, mergeable="UNKNOWN") | {"baseRefName": "watch-markers"}, ""),
@@ -1913,8 +1928,10 @@ class WatchAgentsTests(unittest.TestCase):
                     return next(pr133_polls)
                 return "error", None, "unexpected"
             def fake_run(cmd, cwd=None, timeout=10.0):
-                merged_cmds.append(list(cmd))
-                return 0, '{"merged": true}', ""
+                if cmd and cmd[0] == "gh":
+                    merged_cmds.append(list(cmd))
+                    return 0, '{"merged": true}', ""
+                return orig_run(cmd, cwd=cwd, timeout=timeout)
             watch.fetch_single_pr = fake_single
             watch.run_cmd = fake_run
             watch.fetch_open_prs = lambda _r: ("ok", [], "")
@@ -1955,6 +1972,7 @@ class WatchAgentsTests(unittest.TestCase):
             watch.run_cmd = orig_run
             watch.fetch_open_prs = orig_open
             watch.fetch_closed_prs = orig_closed
+            watch.cleanup_after_merge = orig_clean
 
     def test_fetch_all_prs_graceful_degradation_on_closed_error(self) -> None:
         orig_open, orig_closed = watch.fetch_open_prs, watch.fetch_closed_prs
@@ -2150,6 +2168,185 @@ class WatchAgentsTests(unittest.TestCase):
         self.assertNotIn("gh", started)
         st.poll_due(115.5, self.repo, ns)
         self.assertIn("gh", started)
+
+    def _setup_bare_and_merge(self, bare: pathlib.Path, branch: str) -> str:
+        clone = self.tmp / f"rmerge-{branch}"
+        shutil.rmtree(clone, ignore_errors=True)
+        git(self.tmp, "clone", "-q", str(bare), str(clone))
+        for args in (("config", "user.name", "M"), ("config", "user.email", "m@e"), ("config", "commit.gpgsign", "false"),
+                     ("checkout", "-q", "main"), ("merge", "--no-ff", "-q", "-m", f"Merge {branch}", f"origin/{branch}"), ("push", "-q", "origin", "main")):
+            git(clone, *args)
+        return git(clone, "rev-parse", "main")
+
+    def test_post_merge_cleanup_dirty_refusal_sbx_and_done_persistence(self) -> None:
+        bare = self.tmp / "origin.git"
+        git(self.tmp, "init", "--bare", "-q", str(bare))
+        git(self.repo, "remote", "add", "origin", str(bare))
+        git(self.repo, "push", "-q", "-u", "origin", "main")
+
+        # 1. Clean + pushed worktree -> start_merge removes worktree, deletes branch, ff main, keeps DONE row
+        wt_ok = self._add_worktree("s144-clean")
+        sha_ok, _ = self._commit_file(wt_ok, "ok.txt", "ok\n", "feat ok")
+        git(wt_ok, "push", "-q", "-u", "origin", "s144-clean")
+        merged_tip = self._setup_bare_and_merge(bare, "s144-clean")
+        self.assertNotEqual(git(self.repo, "rev-parse", "main"), merged_tip)
+
+        orig_run, orig_single, orig_open, orig_closed = watch.run_cmd, watch.fetch_single_pr, watch.fetch_open_prs, watch.fetch_closed_prs
+        try:
+            watch.run_cmd = lambda cmd, cwd=None, timeout=10.0: (0, json.dumps({"merged": True, "sha": sha_ok}), "") if (cmd and cmd[0] == "gh") else orig_run(cmd, cwd=cwd, timeout=timeout)
+            watch.fetch_open_prs = lambda _r: ("ok", [], "")
+            watch.fetch_closed_prs = lambda _r: ("ok", [], "")
+            st = watch.LiveState(offline=False, sbx_enabled=False)
+            with st.lock:
+                st.gh_status, st.prs = "ok", [make_pr(144, branch="s144-clean", head_oid=sha_ok)]
+            st.start_merge(watch.PendingMerge(144, "s144-clean", "main", sha_ok), self.repo)
+            deadline = time.monotonic() + 5.0
+            while (144 in st.merging_prs or st.gh_fetching or st.local_fetching or "cleaning up" in st.toast) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            st.start_local_fetch(self.repo)
+            while st.local_fetching and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(wt_ok.exists())
+            self.assertEqual(git(self.repo, "branch", "--list", "s144-clean"), "")
+            self.assertEqual(git(self.repo, "rev-parse", "main"), merged_tip)
+            with st.lock:
+                self.assertIn(144, st.merged_prs)
+                self.assertIn("Merged PR #144", st.toast)
+                done_rows = [r for r in st.rows if r.branch == "s144-clean"]
+            self.assertEqual([(r.has_worktree, r.merge_green, r.now) for r in done_rows], [(False, "DONE", "MERGED #144")])
+
+            # 2. Dirty & unpushed worktree refusal + dirty main refusal (fail softly, never lose edits)
+            wt_dirty = self._add_worktree("s144-dirty")
+            sha_d, _ = self._commit_file(wt_dirty, "d.txt", "v1\n", "d1")
+            git(wt_dirty, "push", "-q", "-u", "origin", "s144-dirty")
+            tip2 = self._setup_bare_and_merge(bare, "s144-dirty")
+            (wt_dirty / "d.txt").write_text("uncommitted\n", encoding="utf-8")
+            (self.repo / "README.md").write_text("dirty-main\n", encoding="utf-8")
+            ok_d, msg_d = watch.cleanup_after_merge(self.repo, "s144-dirty")
+            self.assertFalse(ok_d)
+            self.assertIn("dirty", msg_d)
+            self.assertTrue(wt_dirty.exists())
+            self.assertEqual(git(self.repo, "rev-parse", "main"), merged_tip)  # dirty main NOT fast-forwarded
+            (self.repo / "README.md").write_text("seed\n", encoding="utf-8")
+            ok_d2, _ = watch.cleanup_after_merge(self.repo, "s144-dirty")
+            self.assertFalse(ok_d2)
+            self.assertEqual(git(self.repo, "rev-parse", "main"), tip2)  # clean main IS fast-forwarded
+
+            wt_unp = self._add_worktree("s144-unpushed")
+            self._commit_file(wt_unp, "u.txt", "u1\n", "unpushed")
+            ok_u, msg_u = watch.cleanup_after_merge(self.repo, "s144-unpushed")
+            self.assertFalse(ok_u)
+            self.assertIn("unpushed", msg_u)
+            self.assertTrue(wt_unp.exists())
+
+            # 3. Soft-fail in start_merge & start_merge_all: cleanup warning NEVER marks succeeded merge failed
+            st_w = watch.LiveState(offline=False, sbx_enabled=False)
+            st_w.start_merge(watch.PendingMerge(145, "s144-dirty", "main", sha_d), self.repo)
+            deadline = time.monotonic() + 5.0
+            while (145 in st_w.merging_prs or "cleaning up" in st_w.toast) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            with st_w.lock:
+                self.assertIn(145, st_w.merged_prs)
+                self.assertIn("cleanup warning", st_w.toast)
+
+            sha_p, sha_c = "4" * 40, "5" * 40
+            watch.fetch_single_pr = lambda _r, n: ("ok", make_pr(n, branch="s144-p" if n == 146 else "s144-c", head_oid=sha_p if n == 146 else sha_c), "")
+            orig_cl = watch.cleanup_after_merge
+            watch.cleanup_after_merge = lambda _r, br, **_kw: (False, "kept s144-p (dirty)") if br == "s144-p" else (True, "rm wt")
+            try:
+                st_ma = watch.LiveState(offline=True, sbx_enabled=False)
+                st_ma.start_merge_all((watch.PendingMerge(146, "s144-p", "main", sha_p), watch.PendingMerge(147, "s144-c", "s144-p", sha_c)), self.repo, wait_timeout=0.2, poll_interval=0.01)
+                while st_ma.merge_all_active and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                with st_ma.lock:
+                    self.assertEqual(st_ma.merged_prs, {146, 147})
+                    self.assertIn("Merge All done: 2 merged (cleanup warn:", st_ma.toast)
+            finally:
+                watch.cleanup_after_merge = orig_cl
+
+            # 4. sbx_enabled=True routes worktree cleanup through sbx exec <sandbox> (kills judge-<branch> tmux)
+            wt_sbx = self._add_worktree("s144-sbx")
+            self._commit_file(wt_sbx, "s.txt", "s1\n", "s1")
+            git(wt_sbx, "push", "-q", "-u", "origin", "s144-sbx")
+            self._setup_bare_and_merge(bare, "s144-sbx")
+            (self.repo / "scripts").mkdir(exist_ok=True)
+            shutil.copy2(REPO_ROOT / "scripts" / "agent.sh", self.repo / "scripts" / "agent.sh")
+            sbx_calls: list[list[str]] = []
+            watch.run_cmd = lambda cmd, cwd=None, timeout=10.0: (sbx_calls.append(list(cmd)), orig_run([str(self.repo / "scripts" / "agent.sh"), "rm", "s144-sbx"], cwd=self.repo, timeout=timeout))[1] if (cmd and cmd[0] == "sbx") else orig_run(cmd, cwd=cwd, timeout=timeout)
+            ok_s, _ = watch.cleanup_after_merge(self.repo, "s144-sbx", sbx_enabled=True, sbx_sandbox="my-sbx")
+            self.assertTrue(ok_s)
+            self.assertEqual(sbx_calls[0][:4], ["sbx", "exec", "my-sbx", "--"])
+            self.assertIn("scripts/agent.sh rm", " ".join(sbx_calls[0]))
+            self.assertFalse(wt_sbx.exists())
+        finally:
+            watch.run_cmd, watch.fetch_single_pr, watch.fetch_open_prs, watch.fetch_closed_prs = orig_run, orig_single, orig_open, orig_closed
+
+    def test_gc_keybinding_confirmation_execution_and_fallback(self) -> None:
+        _, p_off, t_off, a_off = watch.handle_key_event("g", [], None, None, set(), set(), offline=True)
+        self.assertEqual((p_off, a_off), (None, None))
+        self.assertIn("offline", t_off or "")
+        _, p_busy, t_busy, _ = watch.handle_key_event("g", [], None, None, {120}, set())
+        self.assertIsNone(p_busy)
+        self.assertIn("merge", (t_busy or "").lower())
+
+        _, p_gc, _, a_gc = watch.handle_key_event("g", [], None, None, set(), set(), sbx_enabled=True)
+        self.assertEqual((p_gc, a_gc), (watch.PendingGc(sbx_enabled=True), None))
+        rendered = watch.render_dashboard([], now_label="12:00:00 PST", gh_status="ok", gh_age=0.0, interactive=True, pending_merge=p_gc)
+        self.assertEqual({len(ln) for ln in rendered.splitlines()}, {116}, rendered)
+        self.assertIn("CONFIRM GC:", rendered)
+        self.assertIn("[g] gc", rendered)
+
+        self.assertEqual(watch.handle_key_event("ESC", [], None, p_gc, set(), set())[1:], (None, "GC cancelled", None))
+        _, p_go, _, a_go = watch.handle_key_event("y", [], None, p_gc, set(), set())
+        self.assertEqual((p_go, a_go), (None, ("gc", p_gc)))
+
+        # Graceful fallback when scripts/agent.sh lacks `gc` (main before #143), then local + sbx + LiveState.start_gc
+        (self.repo / "scripts").mkdir(exist_ok=True)
+        shutil.copy2(REPO_ROOT / "scripts" / "agent.sh", self.repo / "scripts" / "agent.sh")
+        ok_fb, msg_fb = watch.run_agent_gc(self.repo, sbx_enabled=False)
+        self.assertFalse(ok_fb)
+        self.assertIn("not available yet", msg_fb)
+
+        stub_agent = self.repo / "scripts" / "agent.sh"
+        stub_agent.write_text("#!/bin/sh\necho 'agent: gc pruned 2 worktrees'\n", encoding="utf-8")
+        stub_agent.chmod(0o755)
+        self.assertEqual(watch.run_agent_gc(self.repo, sbx_enabled=False), (True, "agent: gc pruned 2 worktrees"))
+
+        orig_run, orig_open, orig_closed = watch.run_cmd, watch.fetch_open_prs, watch.fetch_closed_prs
+        sbx_gc: list[list[str]] = []
+        try:
+            watch.run_cmd = lambda cmd, cwd=None, timeout=10.0: (sbx_gc.append(list(cmd)), (0, "agent: sbx gc ok\n", ""))[1] if (cmd and cmd[0] == "sbx") else orig_run(cmd, cwd=cwd, timeout=timeout)
+            watch.fetch_open_prs, watch.fetch_closed_prs = (lambda _r: ("ok", [], "")), (lambda _r: ("ok", [], ""))
+            self.assertEqual(watch.run_agent_gc(self.repo, sbx_enabled=True, sbx_sandbox="sbx-1"), (True, "agent: sbx gc ok"))
+            self.assertEqual(sbx_gc[0][:4], ["sbx", "exec", "sbx-1", "--"])
+            st = watch.LiveState(offline=False, sbx_enabled=False)
+            st.start_gc(self.repo)
+            deadline = time.monotonic() + 5.0
+            while (st.gc_active or st.local_fetching or st.gh_fetching) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            with st.lock:
+                self.assertFalse(st.gc_active)
+                self.assertIn("GC done: agent: gc pruned 2 worktrees", st.toast)
+        finally:
+            watch.run_cmd, watch.fetch_open_prs, watch.fetch_closed_prs = orig_run, orig_open, orig_closed
+
+    def test_orphan_worktree_detection_warning_badge_and_non_mutation(self) -> None:
+        self._add_worktree("s144-managed")
+        ext_wt = self.tmp / ".gemini" / "antigravity-cli" / "worktrees" / "subagent-99"
+        ext_wt.parent.mkdir(parents=True, exist_ok=True)
+        git(self.repo, "worktree", "add", "-q", "-b", "subagent-99", str(ext_wt), "main")
+        (ext_wt / "keep.txt").write_text("do-not-touch\n", encoding="utf-8")
+
+        orphans = watch.detect_orphan_worktrees(self.repo)
+        self.assertEqual([pathlib.Path(p).resolve() for p in orphans], [ext_wt.resolve()])
+        res_once = subprocess.run([sys.executable, "-B", str(WATCH_PY), "--once", "--offline", "--no-color", "--root", str(self.repo)], capture_output=True, text=True, env=clean_git_env(), timeout=10, check=True)
+        self.assertEqual({len(ln) for ln in res_once.stdout.splitlines()}, {116}, res_once.stdout)
+        self.assertIn("[!] 1 ORPHAN WT", res_once.stdout)
+        self.assertIn("outside .claude/worktrees/", res_once.stdout)
+
+        res_json = subprocess.run([sys.executable, "-B", str(WATCH_PY), "--json", "--offline", "--root", str(self.repo)], capture_output=True, text=True, env=clean_git_env(), timeout=10, check=True)
+        self.assertEqual(len(json.loads(res_json.stdout)["orphan_worktrees"]), 1)
+        self.assertEqual((ext_wt / "keep.txt").read_text(encoding="utf-8"), "do-not-touch\n")
 
 
 if __name__ == "__main__":

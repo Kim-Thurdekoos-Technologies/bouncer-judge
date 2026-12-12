@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 git config core.hooksPath .githooks
+git config fetch.prune true
 
 required=(bash python3 shellcheck shfmt bats actionlint zizmor gitleaks jq gh git tmux flock just)
 missing=()
@@ -29,4 +30,4 @@ if [ "$(git config --type=bool --get commit.gpgsign 2> /dev/null || true)" != tr
   echo "setup: warning: commit.gpgsign is not true. Commits on main must be signed." >&2
 fi
 
-echo "setup: ok (hooksPath=.githooks)"
+echo "setup: ok (hooksPath=.githooks, fetch.prune=true)"

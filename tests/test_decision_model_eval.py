@@ -1774,6 +1774,65 @@ class CalibrationMathAndHarnessTests(unittest.TestCase):
                 r.pop("recorded_at", None)
             self.assertEqual(inf4, inf_rows)
 
+    def test_calibration_post_gate_dual_order_catches_overconfident_error_with_zero_extra_calls(self) -> None:
+        base_rep = calibration.evaluate_calibration(mode="offline", controls_dir=REPO_ROOT / "evals" / "controls")
+        self.assertTrue(base_rep.passed, base_rep.failures)
+        self.assertEqual((base_rep.overall.gated_confident_count, base_rep.overall.gated_confident_errors, base_rep.overall.gated_confident_error_rate, base_rep.overall.l1_shift_abstain_count), (base_rep.overall.confident_count, 0, 0.0, 0))
+        self.assertAlmostEqual(base_rep.overall.gated_unsure_rate, base_rep.overall.unsure_rate, places=12)
+        mt_cases = [c for c in base_rep.case_results if c.category == "mutant-triage"]
+        self.assertTrue(len(mt_cases) == 10 and all(c.gated_band == c.predicted_band and not c.gated_abstained_by_gate and not c.l1_shift_exceeded and c.max_l1_shift == 0.20 for c in mt_cases))
+
+        ans_wrong = _choice_answer("equivalent_mutant", {"real_test_gap": 0.02, "equivalent_mutant": 0.94, "unreachable_code": 0.02, "uncertain": 0.02})
+        ans_right = _choice_answer("real_test_gap", {"real_test_gap": 0.92, "equivalent_mutant": 0.04, "unreachable_code": 0.02, "uncertain": 0.02})
+        ans_l1_c = _choice_answer("equivalent_mutant", {"real_test_gap": 0.005, "equivalent_mutant": 0.98, "unreachable_code": 0.01, "uncertain": 0.005})
+        ans_l1_r = _choice_answer("equivalent_mutant", {"real_test_gap": 0.125, "equivalent_mutant": 0.86, "unreachable_code": 0.01, "uncertain": 0.005})
+        orig_raw = json.loads((REPO_ROOT / "evals" / "controls" / "mutant-triage.json").read_text(encoding="utf-8"))
+        gap_idx = next(i for i, c in enumerate(orig_raw["cases"]) if c["expected_band"] == "block")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # 1. Offline overconfident canonical error caught by order flip (raw gates still fail) & by L1-shift cap.
+            for label, c_ans, r_ans, want_flips, want_l1_abstain in (
+                ("flip", ans_wrong, ans_right, 1, 0),
+                ("l1_cap", ans_l1_c, ans_l1_r, 0, 1),
+            ):
+                with self.subTest(offline_case=label):
+                    cdir = base / f"off-{label}"
+                    cdir.mkdir()
+                    raw = json.loads(json.dumps(orig_raw))
+                    raw["cases"][gap_idx]["replay"]["answers"] = c_ans
+                    raw["cases"][gap_idx]["replay"]["shuffled_answers"] = r_ans
+                    (cdir / "mutant-triage.json").write_text(json.dumps(raw), encoding="utf-8")
+                    rep = calibration.evaluate_calibration(mode="offline", controls_dir=cdir)
+                    self.assertFalse(rep.passed)
+                    self.assertEqual((rep.overall.shuffle_flip_count, rep.overall.confident_errors), (want_flips, 1))
+                    self.assertEqual((rep.overall.gated_confident_count, rep.overall.gated_confident_errors, rep.overall.gated_confident_error_rate, rep.overall.l1_shift_abstain_count), (rep.overall.confident_count - 1, 0, 0.0, want_l1_abstain))
+                    self.assertAlmostEqual(rep.overall.gated_unsure_rate, rep.overall.unsure_rate + (1.0 / rep.overall.total_cases), places=12)
+                    ev = rep.case_results[gap_idx]
+                    self.assertEqual((ev.predicted_band, ev.confident, ev.correct, ev.gated_band, ev.gated_abstained_by_gate, ev.l1_shift_exceeded, ev.max_l1_shift), ("pass", True, False, "unsure", True, True, 0.20))
+                    d = rep.to_dict()
+                    cs = d["case_summaries"][gap_idx]
+                    self.assertEqual((cs["gated_band"], cs["gated_abstained_by_gate"], cs["l1_shift_exceeded"], cs["max_l1_shift"]), ("unsure", True, True, 0.20))
+                    self.assertEqual((d["overall"]["gated_confident_errors"], d["overall"]["l1_shift_abstain_count"]), (0, want_l1_abstain))
+
+            # 2. Live stubbed calibration proves ZERO extra API calls (2 for reversed, 5 for cyclic).
+            one_dir = base / "live-one"
+            one_dir.mkdir()
+            one_raw = json.loads(json.dumps(orig_raw))
+            one_raw["cases"] = [dict(one_raw["cases"][gap_idx], split="held_out")]
+            (one_dir / "mutant-triage.json").write_text(json.dumps(one_raw), encoding="utf-8")
+
+            cli_rev, calls_rev = _stub_client_sequence([{"answers": ans_wrong}, {"answers": ans_right}])
+            rep_rev = calibration.evaluate_calibration(mode="live", controls_dir=one_dir, live_client=cli_rev, shuffle_mode="reversed", validate_splits=False)
+            self.assertEqual(len(calls_rev), 2)
+            self.assertEqual((rep_rev.overall.confident_errors, rep_rev.overall.gated_confident_errors, rep_rev.overall.gated_confident_count, rep_rev.overall.gated_unsure_rate), (1, 0, 0, 1.0))
+            self.assertTrue(rep_rev.case_results[0].gated_abstained_by_gate)
+
+            cli_cyc, calls_cyc = _stub_client_sequence([{"answers": ans_l1_c}, {"answers": ans_l1_r}, {"answers": ans_l1_c}, {"answers": ans_l1_c}, {"answers": ans_l1_c}])
+            rep_cyc = calibration.evaluate_calibration(mode="live", controls_dir=one_dir, live_client=cli_cyc, shuffle_mode="cyclic", validate_splits=False)
+            self.assertEqual(len(calls_cyc), 5)
+            self.assertEqual((rep_cyc.overall.confident_errors, rep_cyc.overall.gated_confident_errors, rep_cyc.overall.l1_shift_abstain_count, rep_cyc.case_results[0].gated_band), (1, 0, 1, "unsure"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

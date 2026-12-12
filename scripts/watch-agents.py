@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+AGENT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 ISSUE_BRANCH_RE = re.compile(r"^s([0-9]+)(?:-|$)")
 ISSUE_TITLE_RE = re.compile(r"(?:\(#([0-9]+)\)|#([0-9]+))")
 CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
@@ -63,6 +64,12 @@ class PendingMerge:
 @dataclass(frozen=True)
 class PendingMergeAll:
     items: tuple[PendingMerge, ...]
+
+@dataclass(frozen=True)
+class PendingGc:
+    sbx_enabled: bool = False
+
+PendingAction = PendingMerge | PendingMergeAll | PendingGc
 
 def is_int_not_bool(v: Any) -> bool:
     return isinstance(v, int) and not isinstance(v, bool)
@@ -272,14 +279,36 @@ def format_confirm_all_prompt(items: tuple[PendingMerge, ...], max_width: int = 
     trimmed = compact[: max(budget - 1, 0)] + "~" if budget > 1 else compact[:budget]
     return f"{prefix}{trimmed}{suffix}"
 
+def format_confirm_gc_prompt(pending: PendingGc) -> str:
+    scope = "agent.sh gc (sbx + local)" if pending.sbx_enabled else "agent.sh gc (local)"
+    return f"CONFIRM GC: run {scope}? [y] Run  [n/Esc] Cancel"
+
+def _gc_block_reason(offline: bool, gc_active: bool, merge_all_active: bool, merging_prs: set[int], *, prefix: str) -> str | None:
+    if offline:
+        return f"{prefix}: offline mode"
+    if gc_active:
+        return "GC already running"
+    if merge_all_active or merging_prs:
+        return f"{prefix}: merge in progress"
+    return None
+
 def handle_key_event(
     key: str, rows: list[AgentRow], selected_key: tuple[str, int | None] | None,
-    pending: PendingMerge | PendingMergeAll | None, merging_prs: set[int], merged_prs: set[int], *,
+    pending: PendingAction | None, merging_prs: set[int], merged_prs: set[int], *,
     offline: bool = False, merge_all_active: bool = False, default_branch: str = "main",
-) -> tuple[tuple[str, int | None] | None, PendingMerge | PendingMergeAll | None, str | None, tuple[str, Any] | None]:
+    gc_active: bool = False, sbx_enabled: bool = False,
+) -> tuple[tuple[str, int | None] | None, PendingAction | None, str | None, tuple[str, Any] | None]:
+    if isinstance(pending, PendingGc):
+        if key not in ("y", "Y"):
+            return selected_key, None, "GC cancelled", None
+        if reason := _gc_block_reason(offline, gc_active, merge_all_active, merging_prs, prefix="GC aborted"):
+            return selected_key, None, reason, None
+        return selected_key, None, "Running agent.sh gc...", ("gc", pending)
     if isinstance(pending, PendingMerge):
         if key not in ("y", "Y"):
             return selected_key, None, "Merge cancelled", None
+        if gc_active:
+            return selected_key, None, f"Merge #{pending.pr_number} aborted: GC is running", None
         match = next((r for r in rows if r.pr_number == pending.pr_number and r.branch == pending.branch), None)
         if match is not None and can_merge_row(match, merging_prs, merged_prs) and match.head_oid == pending.head_oid and match.base_ref == pending.base_ref:
             return selected_key, None, f"Merging PR #{pending.pr_number} ({pending.branch})...", ("merge", pending)
@@ -289,6 +318,8 @@ def handle_key_event(
             return selected_key, None, "Merge All cancelled", None
         if merge_all_active:
             return selected_key, None, "Merge All already running", None
+        if gc_active:
+            return selected_key, None, "Merge All aborted: GC is running", None
         cur_plan = plan_merge_order(rows, merging_prs, merged_prs, default_branch)
         cur_by_pr = {r.pr_number: r for r in cur_plan}
         valid = bool(pending.items) and all(
@@ -306,9 +337,15 @@ def handle_key_event(
         return selected_key, None, "Refreshing...", ("refresh", None)
     if key in ("t", "T") and not offline:
         return selected_key, None, None, ("toggle_sbx", None)
+    if key in ("g", "G"):
+        if reason := _gc_block_reason(offline, gc_active, merge_all_active, merging_prs, prefix="GC unavailable"):
+            return selected_key, None, reason, None
+        return selected_key, PendingGc(sbx_enabled=sbx_enabled), "", None
     plan = plan_merge_order(rows, merging_prs, merged_prs, default_branch)
     merge_all_avail = bool(plan) and not merge_all_active
     if key in ("a", "A") or (key in ("ENTER", " ", "m", "M") and selected_key == MERGE_ALL_KEY):
+        if gc_active:
+            return selected_key, None, "GC is running — wait before merging", None
         if merge_all_active:
             return MERGE_ALL_KEY, None, "Merge All already running", None
         if not plan:
@@ -319,6 +356,8 @@ def handle_key_event(
         return move_selection(rows, selected_key, direction=nav[0], merge_only=nav[1], merging_prs=merging_prs, merged_prs=merged_prs, merge_all_available=merge_all_avail), None, "", None
     if key not in ("ENTER", " ", "m", "M"):
         return selected_key, None, None, None
+    if gc_active:
+        return selected_key, None, "GC is running — wait before merging", None
     if merge_all_active:
         return selected_key, None, "Merge All is running — wait or press x/Esc to stop", None
     if (idx := resolve_selected_index(rows, selected_key)) is None:
@@ -576,6 +615,127 @@ def fetch_tmux_sessions(sandbox: str) -> tuple[str, set[str] | None, str]:
     rc, out, err = run_cmd(["sbx", "exec", sandbox, "--", "tmux", "list-sessions", "-F", "#{session_name}"], timeout=6.0)
     return ("ok", {ln.strip() for ln in out.splitlines() if ln.strip()}, "") if rc == 0 else (("ok", set(), "") if "no server running" in err.lower() else ("unavailable", None, err.strip().splitlines()[0] if err.strip() else f"exit {rc}"))
 
+def detect_orphan_worktrees(repo_root: pathlib.Path) -> list[str]:
+    """Return linked worktree paths outside .claude/worktrees/ (excluding the main checkout)."""
+    rc, out, _ = run_cmd(["git", "-C", str(repo_root), "worktree", "list", "--porcelain"], timeout=5.0)
+    if rc != 0:
+        return []
+    main_res = repo_root.resolve()
+    wt_dir_res = main_res / ".claude" / "worktrees"
+    orphans: list[str] = []
+    for ln in out.splitlines():
+        if not ln.startswith("worktree ") or not (raw := ln[9:].rstrip("\r\n")):
+            continue
+        p_res = pathlib.Path(raw).resolve()
+        if p_res != main_res and not (p_res != wt_dir_res and p_res.is_relative_to(wt_dir_res)):
+            orphans.append(raw)
+    return orphans
+
+def _first_err_line(out: str, err: str, rc: int) -> str:
+    for stream in (err, out):
+        for ln in stream.splitlines():
+            if clean := CTRL_RE.sub(" ", ln).strip():
+                return clean
+    return f"exit {rc}"
+
+def _remove_clean_worktree(repo_root: pathlib.Path, branch: str, sbx_enabled: bool, sbx_sandbox: str) -> tuple[str, str]:
+    """Check and remove .claude/worktrees/<branch> if clean & pushed. Returns (status, msg): 'none'|'removed'|'warn'."""
+    if "/" in branch or "\\" in branch or branch in (".", "..") or not (wt_root := safe_dir(repo_root, ".claude", "worktrees")):
+        return "none", ""
+    cand = wt_root / branch
+    if cand.is_symlink():
+        return "warn", f"kept {branch} (symlink)"
+    if not cand.exists() or not cand.is_dir():
+        return "none", ""
+    rc_cm, cm_out, _ = run_cmd(["git", "-C", str(repo_root), "rev-parse", "--path-format=absolute", "--git-common-dir"], timeout=5.0)
+    rc_rp, rp_out, _ = run_cmd(["git", "-C", str(cand), "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--git-dir"], timeout=5.0)
+    rp_lines = [ln.strip() for ln in rp_out.splitlines() if ln.strip()]
+    if not (rc_cm == 0 and cm_out.strip() and rc_rp == 0 and len(rp_lines) >= 3
+            and pathlib.Path(rp_lines[0]).resolve() == cand.resolve()
+            and pathlib.Path(rp_lines[1]).resolve() == pathlib.Path(cm_out.strip()).resolve()
+            and pathlib.Path(rp_lines[2]).resolve() != pathlib.Path(cm_out.strip()).resolve()):
+        return "warn", f"kept {branch} (not a worktree)"
+    rc_st, st_out, err_st = run_cmd(["git", "-C", str(cand), "status", "--porcelain=v2", "--branch"], timeout=5.0)
+    if rc_st != 0:
+        return "warn", f"kept {branch} ({_first_err_line(st_out, err_st, rc_st)[:32]})"
+    wt_branch, dirty = "", 0
+    for ln in st_out.splitlines():
+        if ln.startswith("# branch.head "):
+            wt_branch = ln[14:].strip()
+        elif ln and not ln.startswith("# "):
+            dirty += 1
+    if wt_branch != branch:
+        return "warn", f"kept {branch} (on {CTRL_RE.sub(' ', wt_branch) or 'detached'})"
+    if dirty > 0:
+        return "warn", f"kept {branch} (dirty)"
+    rc_up, up_out, _ = run_cmd(["git", "-C", str(cand), "rev-list", "--count", "HEAD", "--not", "--remotes"], timeout=5.0)
+    if rc_up != 0 or not up_out.strip().isdigit() or int(up_out.strip()) > 0:
+        return "warn", f"kept {branch} (unpushed)"
+    agent_sh = repo_root / "scripts" / "agent.sh"
+    use_agent = not agent_sh.is_symlink() and agent_sh.is_file() and bool(AGENT_NAME_RE.match(branch))
+    if sbx_enabled:
+        if not sbx_sandbox or sbx_sandbox.startswith("-"):
+            return "warn", f"rm {branch}: invalid sandbox"
+        if use_agent:
+            rc_rm, out_rm, err_rm = run_cmd(["sbx", "exec", sbx_sandbox, "--", "sh", "-c", 'cd "$1" && scripts/agent.sh rm "$2"', "_", str(repo_root), branch], cwd=repo_root, timeout=30.0)
+        else:
+            run_cmd(["sbx", "exec", sbx_sandbox, "--", "tmux", "kill-session", "-t", f"=judge-{branch}"], timeout=6.0)
+            rc_rm, out_rm, err_rm = run_cmd(["git", "-C", str(repo_root), "worktree", "remove", str(cand)], timeout=20.0)
+    elif use_agent:
+        rc_rm, out_rm, err_rm = run_cmd([str(agent_sh), "rm", branch], cwd=repo_root, timeout=30.0)
+    else:
+        rc_rm, out_rm, err_rm = run_cmd(["git", "-C", str(repo_root), "worktree", "remove", str(cand)], timeout=20.0)
+    return ("removed", "rm wt") if rc_rm == 0 else ("warn", f"rm {branch}: {_first_err_line(out_rm, err_rm, rc_rm)[:36]}")
+
+def cleanup_after_merge(
+    repo_root: pathlib.Path, branch: str, *, default_branch: str = "main",
+    sbx_enabled: bool = False, sbx_sandbox: str = "shell-bouncer-judge",
+) -> tuple[bool, str]:
+    """Safely fetch, remove clean/pushed .claude/worktrees/<branch>, delete merged branch, and ff clean main."""
+    if not branch or branch == default_branch or branch.startswith("-") or not default_branch or default_branch.startswith("-"):
+        return False, "invalid branch name"
+    git_r = lambda *a, t=5.0: run_cmd(["git", "-C", str(repo_root), *a], timeout=t)  # noqa: E731
+    warnings, actions = [], []
+    rc_f, out_f, err_f = git_r("fetch", "--prune", "--quiet", "origin", default_branch, t=20.0)
+    if rc_f != 0:
+        warnings.append(f"fetch: {_first_err_line(out_f, err_f, rc_f)[:40]}")
+    wt_st, wt_msg = _remove_clean_worktree(repo_root, branch, sbx_enabled, sbx_sandbox)
+    (actions if wt_st == "removed" else warnings).append(wt_msg) if wt_st != "none" else None
+    origin_ref = f"refs/remotes/origin/{default_branch}"
+    if git_r("rev-parse", "-q", "--verify", origin_ref)[0] == 0:
+        branch_ref = f"refs/heads/{branch}"
+        if wt_st != "warn" and git_r("rev-parse", "-q", "--verify", branch_ref)[0] == 0 and git_r("merge-base", "--is-ancestor", branch_ref, origin_ref)[0] == 0:
+            rc_d, out_d, err_d = git_r("branch", "-D", "--", branch, t=10.0)
+            actions.append("del br") if rc_d == 0 else warnings.append(f"del {branch}: {_first_err_line(out_d, err_d, rc_d)[:32]}")
+        rc_h, head_out, _ = git_r("symbolic-ref", "-q", "--short", "HEAD")
+        rc_ms, ms_out, _ = git_r("status", "--porcelain")
+        if rc_h == 0 and head_out.strip() == default_branch and rc_ms == 0 and not ms_out.strip():
+            rc_ff, out_ff, err_ff = git_r("merge", "--ff-only", "--quiet", origin_ref, t=15.0)
+            actions.append(f"ff {default_branch}") if rc_ff == 0 else warnings.append(f"ff {default_branch}: {_first_err_line(out_ff, err_ff, rc_ff)[:32]}")
+    return (False, "; ".join(warnings)) if warnings else (True, ", ".join(actions))
+
+def run_agent_gc(
+    repo_root: pathlib.Path, *, sbx_enabled: bool = False, sbx_sandbox: str = "shell-bouncer-judge",
+) -> tuple[bool, str]:
+    """Run scripts/agent.sh gc via sbx when enabled, else locally; fail softly if gc is unavailable."""
+    agent_sh = repo_root / "scripts" / "agent.sh"
+    if agent_sh.is_symlink() or not agent_sh.is_file():
+        return False, "scripts/agent.sh not found"
+    if sbx_enabled:
+        if not sbx_sandbox or sbx_sandbox.startswith("-"):
+            return False, "invalid sandbox name"
+        cmd = ["sbx", "exec", sbx_sandbox, "--", "sh", "-c", 'cd "$1" && scripts/agent.sh gc', "_", str(repo_root)]
+    else:
+        cmd = [str(agent_sh), "gc"]
+    rc, out, err = run_cmd(cmd, cwd=repo_root, timeout=60.0)
+    clean_err = CTRL_RE.sub(" ", err or "").strip()
+    if rc == 64 and "usage:" in clean_err.lower() and "gc" not in clean_err.lower():
+        return False, "scripts/agent.sh gc not available yet (pending #143)"
+    if rc != 0:
+        return False, _first_err_line(out, err, rc)
+    lines = [clean for ln in out.splitlines() if (clean := CTRL_RE.sub(" ", ln).strip())]
+    return True, (lines[-1] if lines else "clean")
+
 def _record_branch_oid(
     mapping: dict[tuple[str, str], tuple[int, str, str]], branch: str, oid: str, pr_num: Any, base_ref: str, issue: str
 ) -> None:
@@ -663,12 +823,14 @@ def render_dashboard(
     gh_age: float | None = None, gh_status: str = "offline", gh_error: str = "", gh_fetching: bool = False,
     sbx_enabled: bool = False, sbx_status: str = "off", sbx_sandbox: str = "shell-bouncer-judge",
     tmux_sessions: set[str] | None = None, interactive: bool = False, use_color: bool = False,
-    selected_key: tuple[str, int | None] | None = None, pending_merge: PendingMerge | PendingMergeAll | None = None,
+    selected_key: tuple[str, int | None] | None = None, pending_merge: PendingAction | None = None,
     merging_prs: set[int] | None = None, merged_prs: set[int] | None = None, toast: str = "", spinner_idx: int = 0,
     merge_all_active: bool = False, merge_all_progress: str = "",
+    gc_active: bool = False, orphan_worktrees: list[str] | None = None,
 ) -> str:
     inner, col = 114, (lambda s, c: f"\x1b[{c}m{s}\x1b[0m" if (use_color and c) else s)
     merging, merged = merging_prs or set(), merged_prs or set()
+    orphans = list(orphan_worktrees or ())
     eq, dash = "+" + "=" * inner + "+", "+" + "-" * inner + "+"
     total = len(rows)
     pr_open = sum(r.pr_number is not None and r.merge_green not in ("DONE", "CLSD") for r in rows)
@@ -679,9 +841,11 @@ def render_dashboard(
         tr_parts.append(f"{merged_done} MERGED")
     if active:
         tr_parts.append(f"{active} ACTIVE")
+    if orphans:
+        tr_parts.append(f"[!] {len(orphans)} ORPHAN WT")
     tl, tr = "  BOUNCER-JUDGE WORKFLOW MONITOR", "  |  ".join(tr_parts) + "  "
     hdr = f"{tl}{' ' * (inner - len(tl) - len(tr))}{tr}" if inner - len(tl) - len(tr) >= 1 else fit_text(f"{tl}  {tr.strip()}", inner)
-    keys, leg_l = ("[Tab] next [Enter/Spc] merge [a] all [r] ref [q] quit" if interactive else "Mode: --once (deterministic)"), "  [x] done [*] active [!] fail [ ] pending"
+    keys, leg_l = ("[Tab] next [Enter/Spc] merge [a] all [g] gc [r] ref [q] quit" if interactive else "Mode: --once (deterministic)"), "  [x] done [*] active [!] fail [ ] pending"
     lines = [
         eq, f"|{hdr}|", eq,
         f"|{fit_text('  Pipeline:  CODE --> CHK --> REV --> PASS --> PR  |  CYC: review rounds (cap 2)  |  MERGE: YES/NO  |  ACTION', inner)}|",
@@ -720,12 +884,20 @@ def render_dashboard(
         else:
             btn_raw, btn_col, rest_raw = " [ MERGE ALL (0) ] ", "2", "  (no merge-ready PRs on main)"
         lines.append(f"|  {col(btn_raw, btn_col)}{fit_text(rest_raw, max(inner - 2 - len(btn_raw), 0))}|")
-    spin = f" {SPINNER[spinner_idx % len(SPINNER)]}" if (gh_fetching or merging or merge_all_active) else ""
+    spin = f" {SPINNER[spinner_idx % len(SPINNER)]}" if (gh_fetching or merging or merge_all_active or gc_active) else ""
     gh_part = "gh: offline" if gh_status == "offline" else f"gh: refreshing...{spin}" if gh_fetching else f"gh: ERR ({CTRL_RE.sub(' ', gh_error)[:24]})" if gh_status == "error" else (f"gh: {int(gh_interval)}s ({int(gh_age)}s ago)" if gh_age is not None else f"gh: {int(gh_interval)}s")
     sbx_part = "tmux: off" if not sbx_enabled else (f"tmux: {sum(s.startswith('judge-') for s in tmux_sessions)} live ({sbx_sandbox})" if (sbx_status == "ok" and tmux_sessions is not None) else f"tmux: n/a ({sbx_sandbox})")
-    lines.append(f"|{fit_text(f'  Refresh: local {local_interval:g}s  |  {gh_part}' + (f'  |  merging {len(merging)}{spin}' if merging else '') + f'  |  {sbx_part}', inner)}|")
+    status_line = f"  Refresh: local {local_interval:g}s  |  {gh_part}" + (f"  |  merging {len(merging)}{spin}" if merging else "") + (f"  |  gc{spin}" if gc_active else "") + f"  |  {sbx_part}"
+    lines.append(f"|{fit_text(status_line, inner)}|")
+    if orphans:
+        sample = ", ".join(CTRL_RE.sub(" ", p) for p in orphans[:2])
+        extra = f" (+{len(orphans) - 2} more)" if len(orphans) > 2 else ""
+        warn_txt = f"  [!] ORPHAN WT ({len(orphans)}): outside .claude/worktrees/ — {sample}{extra}"
+        lines.append(f"|{col(fit_text(warn_txt, inner), '33;1')}|")
     if interactive and (pending_merge is not None or toast):
-        if isinstance(pending_merge, PendingMergeAll):
+        if isinstance(pending_merge, PendingGc):
+            lines.append(f"|{col(fit_text('  ' + format_confirm_gc_prompt(pending_merge), inner), '33;1')}|")
+        elif isinstance(pending_merge, PendingMergeAll):
             lines.append(f"|{col(fit_text('  ' + format_confirm_all_prompt(pending_merge.items, inner - 2), inner), '33;1')}|")
         elif isinstance(pending_merge, PendingMerge):
             lines.append(f"|{col(fit_text('  ' + format_confirm_prompt(pending_merge), inner), '33;1')}|")
@@ -734,7 +906,7 @@ def render_dashboard(
     lines.append(eq)
     return "\n".join(lines)
 
-def rows_to_json(rows: list[AgentRow], gh_status: str, gh_error: str) -> str:
+def rows_to_json(rows: list[AgentRow], gh_status: str, gh_error: str, orphan_worktrees: list[str] | None = None) -> str:
     return json.dumps({
         "schema": "bouncer-judge.watch.v1", "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "gh_status": gh_status, "gh_error": gh_error,
@@ -745,19 +917,22 @@ def rows_to_json(rows: list[AgentRow], gh_status: str, gh_error: str) -> str:
             "merged": sum(r.merge_green == "DONE" for r in rows),
             "closed": sum(r.merge_green == "CLSD" for r in rows),
         },
+        "orphan_worktrees": list(orphan_worktrees or ()),
         "agents": [{k: getattr(r, k) for k in JSON_ROW_KEYS} for r in rows],
     }, indent=2)
 
 class LiveState:
-    def __init__(self, offline: bool, sbx_enabled: bool) -> None:
+    def __init__(self, offline: bool, sbx_enabled: bool, sbx_sandbox: str = "shell-bouncer-judge") -> None:
         self.lock, self.redraw_event, self.prs, self.closed_prs, self.rows = threading.Lock(), threading.Event(), [], [], []
         self.gh_status, self.gh_error, self.gh_updated_at, self.gh_fetching = ("offline" if offline else "pending"), "", None, False
-        self.sbx_enabled, self.tmux_sessions, self.sbx_updated_at, self.sbx_fetching = sbx_enabled and not offline, None, None, False
+        self.sbx_enabled, self.sbx_sandbox, self.tmux_sessions, self.sbx_updated_at, self.sbx_fetching = sbx_enabled and not offline, sbx_sandbox, None, None, False
         self.sbx_status, self.local_updated_at, self.local_fetching, self.local_dirty, self.gh_dirty = ("pending" if self.sbx_enabled else "off"), None, False, True, False
         self.merging_prs, self.merged_prs, self.session_merged, self.toast = set(), set(), {}, ""
         self.seen_open_prs: dict[int, tuple[str, str, str]] = {}
         self.session_closed: dict[int, tuple[str, str, str]] = {}
         self.merge_all_active, self.merge_all_cancel, self.merge_all_progress = False, threading.Event(), ""
+        self.gc_active = False
+        self.orphan_worktrees: list[str] = []
 
     def start_fetch(self, kind: str, target: Any) -> None:
         with self.lock:
@@ -775,8 +950,10 @@ class LiveState:
             try:
                 if kind == "local" and snap is not None:
                     rows = collect_rows(target, snap[0], snap[1], snap[2], session_merged=snap[3], closed_prs=snap[4], session_closed=snap[5])
+                    orphans = detect_orphan_worktrees(target)
                     with self.lock:
                         self.rows = rows
+                        self.orphan_worktrees = orphans
                 else:
                     res = fetch_all_prs(target) if kind == "gh" else fetch_tmux_sessions(target)
                     with self.lock:
@@ -835,35 +1012,64 @@ class LiveState:
         issue = next((r.issue for r in self.rows if r.pr_number == pr_number), "") or extract_issue(branch, branch, None)
         self.session_merged[pr_number] = (branch, head_oid, issue)
         self.session_closed.pop(pr_number, None)
+        self.prs = [p for p in self.prs if p.get("number") != pr_number]
         self.gh_dirty = True
         self.local_dirty = True
 
-    def start_merge(self, pending: PendingMerge, repo_root: pathlib.Path) -> None:
+    def _run_cleanup_safe(self, repo_root: pathlib.Path, branch: str, default_branch: str, sbx_en: bool, sbx_name: str) -> tuple[bool, str]:
+        try:
+            c_ok, c_msg = cleanup_after_merge(repo_root, branch, default_branch=default_branch, sbx_enabled=sbx_en, sbx_sandbox=sbx_name)
+        except Exception as exc:
+            c_ok, c_msg = False, CTRL_RE.sub(" ", str(exc))[:48]
         with self.lock:
-            if self.merge_all_active or pending.pr_number in self.merging_prs or pending.pr_number in self.merged_prs:
+            self.local_dirty = True
+            if sbx_en:
+                self.sbx_updated_at = None
+            self.redraw_event.set()
+        return c_ok, c_msg
+
+    def start_merge(self, pending: PendingMerge, repo_root: pathlib.Path, *, default_branch: str = "main") -> None:
+        with self.lock:
+            if self.merge_all_active or self.gc_active or pending.pr_number in self.merging_prs or pending.pr_number in self.merged_prs:
                 return
             self.merging_prs.add(pending.pr_number)
             self.toast = f"Merging PR #{pending.pr_number} ({pending.branch})..."
             self.redraw_event.set()
         def worker() -> None:
+            merged_ok, sbx_en, sbx_name = False, False, self.sbx_sandbox
             try:
                 rc, out, err = run_cmd(build_merge_command(pending.pr_number, pending.head_oid), cwd=repo_root, timeout=30.0)
                 ok, reason = merge_succeeded(rc, out, err)
                 with self.lock:
                     if ok:
+                        merged_ok = True
                         self._record_merged_locked(pending.pr_number, pending.branch, pending.head_oid)
-                        self.toast = f"Merged PR #{pending.pr_number} ({pending.branch}) — refreshing GitHub..."
+                        sbx_en, sbx_name = self.sbx_enabled, self.sbx_sandbox
+                        self.toast = f"Merged PR #{pending.pr_number} ({pending.branch}) — cleaning up..."
+                        self.redraw_event.set()
                     else:
                         self.toast = f"Merge #{pending.pr_number} failed: {reason[:64]}"
+                if merged_ok:
+                    c_ok, c_msg = self._run_cleanup_safe(repo_root, pending.branch, default_branch, sbx_en, sbx_name)
+                    with self.lock:
+                        self.toast = (
+                            f"Merged PR #{pending.pr_number} ({pending.branch})" + (f" ({c_msg})" if c_msg else "")
+                            if c_ok else f"Merged PR #{pending.pr_number} — cleanup warning: {CTRL_RE.sub(' ', c_msg)[:48]}"
+                        )
             except Exception as exc:
                 with self.lock:
-                    self.toast = f"Merge #{pending.pr_number} failed: {CTRL_RE.sub(' ', str(exc))[:64]}"
+                    if not merged_ok:
+                        self.toast = f"Merge #{pending.pr_number} failed: {CTRL_RE.sub(' ', str(exc))[:64]}"
             finally:
                 with self.lock:
                     self.merging_prs.discard(pending.pr_number)
-                    self.gh_dirty, self.gh_updated_at = True, None
+                    self.gh_dirty, self.local_dirty, self.gh_updated_at = True, True, None
                     self.redraw_event.set()
                 self.start_fetch("gh", repo_root)
+                if merged_ok:
+                    self.start_fetch("local", repo_root)
+                    if sbx_en:
+                        self.start_fetch("sbx", sbx_name)
         threading.Thread(target=worker, daemon=True).start()
 
     def stop_merge_all(self) -> None:
@@ -875,7 +1081,7 @@ class LiveState:
         default_branch: str = "main", wait_timeout: float = 20.0, poll_interval: float = 2.0,
     ) -> None:
         with self.lock:
-            if self.merge_all_active or not items:
+            if self.merge_all_active or self.gc_active or not items:
                 return
             self.merge_all_active = True
             self.merge_all_cancel.clear()
@@ -886,8 +1092,10 @@ class LiveState:
         def worker() -> None:
             merged_count, cancelled_count, total = 0, 0, len(items)
             skipped: list[str] = []
+            cleanup_warns: list[str] = []
             failed_branches: set[str] = set()
             added_prs: set[int] = set()
+            ran_sbx = False
             try:
                 for idx, item in enumerate(items):
                     if self.merge_all_cancel.is_set():
@@ -961,7 +1169,13 @@ class LiveState:
                             merged_count += 1
                             with self.lock:
                                 self._record_merged_locked(item.pr_number, item.branch, item.head_oid)
+                                self.merge_all_progress = f"Merge All {idx + 1}/{total}: cleaning #{item.pr_number}..."
+                                sbx_en, sbx_name = self.sbx_enabled, self.sbx_sandbox
                                 self.redraw_event.set()
+                            ran_sbx = ran_sbx or sbx_en
+                            c_ok, c_msg = self._run_cleanup_safe(repo_root, item.branch, default_branch, sbx_en, sbx_name)
+                            if not c_ok:
+                                cleanup_warns.append(f"#{item.pr_number} {CTRL_RE.sub(' ', c_msg)[:28]}")
                             self.start_fetch("gh", repo_root)
                         else:
                             skipped.append(f"#{item.pr_number} {reason[:24]}")
@@ -981,13 +1195,50 @@ class LiveState:
                     summary = f"Merge All: {merged_count} merged, {len(skipped)} skipped ({details})"
                 else:
                     summary = f"Merge All done: {merged_count} merged"
+                if cleanup_warns:
+                    w_txt = ", ".join(cleanup_warns[:2]) + (", ..." if len(cleanup_warns) > 2 else "")
+                    summary += f" (cleanup warn: {w_txt})"
                 with self.lock:
                     self.merge_all_active, self.merge_all_progress = False, ""
                     self.merging_prs.difference_update(added_prs)
                     self.gh_dirty, self.local_dirty, self.gh_updated_at, self.toast = True, True, None, summary
+                    sbx_name = self.sbx_sandbox
                     self.redraw_event.set()
                 self.start_fetch("gh", repo_root)
+                if merged_count > 0:
+                    self.start_fetch("local", repo_root)
+                    if ran_sbx:
+                        self.start_fetch("sbx", sbx_name)
 
+        threading.Thread(target=worker, daemon=True).start()
+
+    def start_gc(self, repo_root: pathlib.Path) -> None:
+        with self.lock:
+            if self.gc_active or self.gh_status == "offline" or self.merge_all_active or self.merging_prs:
+                return
+            self.gc_active = True
+            sbx_en, sbx_name = self.sbx_enabled, self.sbx_sandbox
+            self.toast = "Running agent.sh gc..."
+            self.redraw_event.set()
+        def worker() -> None:
+            try:
+                ok, msg = run_agent_gc(repo_root, sbx_enabled=sbx_en, sbx_sandbox=sbx_name)
+                with self.lock:
+                    self.toast = f"GC done: {msg[:72]}" if ok else f"GC: {msg[:76]}"
+            except Exception as exc:
+                with self.lock:
+                    self.toast = f"GC failed: {CTRL_RE.sub(' ', str(exc))[:68]}"
+            finally:
+                with self.lock:
+                    self.gc_active = False
+                    self.local_dirty, self.gh_dirty = True, True
+                    if sbx_en:
+                        self.sbx_updated_at = None
+                    self.redraw_event.set()
+                self.start_fetch("local", repo_root)
+                self.start_fetch("gh", repo_root)
+                if sbx_en:
+                    self.start_fetch("sbx", sbx_name)
         threading.Thread(target=worker, daemon=True).start()
 
     def toggle_sbx(self) -> None:
@@ -1009,7 +1260,7 @@ class LiveState:
                 ("sbx", args.sandbox, self.sbx_enabled and not self.sbx_fetching and (self.sbx_updated_at is None or mono - self.sbx_updated_at >= args.sbx_interval)),
                 ("local", repo_root, not self.local_fetching and (self.local_dirty or self.local_updated_at is None or mono - self.local_updated_at >= args.interval)),
             ) if ok]
-            spinning = self.gh_fetching or bool(self.merging_prs) or self.merge_all_active
+            spinning = self.gh_fetching or bool(self.merging_prs) or self.merge_all_active or self.gc_active
         for k, tgt in due:
             self.start_fetch(k, tgt)
         return spinning
@@ -1023,6 +1274,7 @@ class LiveState:
                 "tmux_sessions": set(self.tmux_sessions) if self.tmux_sessions is not None else None,
                 "merging_prs": set(self.merging_prs), "merged_prs": set(self.merged_prs), "toast": self.toast,
                 "merge_all_active": self.merge_all_active, "merge_all_progress": self.merge_all_progress,
+                "gc_active": self.gc_active, "orphan_worktrees": list(self.orphan_worktrees),
             }
 
 def main(argv: list[str] | None = None) -> int:
@@ -1045,10 +1297,11 @@ def main(argv: list[str] | None = None) -> int:
         gh_s, prs, closed_prs, gh_e = ("offline", [], [], "") if args.offline else fetch_all_prs(repo_root)
         sbx_s, tmux = ("off", None) if (args.offline or args.no_sbx) else fetch_tmux_sessions(args.sandbox)[:2]
         rows = collect_rows(repo_root, prs, gh_s, tmux, closed_prs=closed_prs or [])
-        print(rows_to_json(rows, gh_s, gh_e) if args.json else render_dashboard(rows, now_label=datetime.datetime.now().astimezone().strftime("%H:%M %Z"), local_interval=args.interval, gh_interval=args.gh_interval, gh_age=0.0 if gh_s == "ok" else None, gh_status=gh_s, gh_error=gh_e, sbx_enabled=not args.no_sbx and not args.offline, sbx_status=sbx_s, sbx_sandbox=args.sandbox, tmux_sessions=tmux, use_color=use_color))
+        orphans = detect_orphan_worktrees(repo_root)
+        print(rows_to_json(rows, gh_s, gh_e, orphan_worktrees=orphans) if args.json else render_dashboard(rows, now_label=datetime.datetime.now().astimezone().strftime("%H:%M %Z"), local_interval=args.interval, gh_interval=args.gh_interval, gh_age=0.0 if gh_s == "ok" else None, gh_status=gh_s, gh_error=gh_e, sbx_enabled=not args.no_sbx and not args.offline, sbx_status=sbx_s, sbx_sandbox=args.sandbox, tmux_sessions=tmux, use_color=use_color, orphan_worktrees=orphans))
         return 0
 
-    state, stop_event = LiveState(offline=args.offline, sbx_enabled=not args.no_sbx), threading.Event()
+    state, stop_event = LiveState(offline=args.offline, sbx_enabled=not args.no_sbx, sbx_sandbox=args.sandbox), threading.Event()
     prev_int, prev_term = signal.signal(signal.SIGINT, lambda *_: stop_event.set()), signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
     stdin_tty, alt_screen, old_termios, entered_alt = sys.stdin.isatty(), sys.stdout.isatty(), None, False
     selected_key, pending_merge, spinner_idx, last_draw = None, None, 0, 0.0
@@ -1086,9 +1339,9 @@ def main(argv: list[str] | None = None) -> int:
                 stop_event.set()
                 continue
             with state.lock:
-                rows_snap, merging, merged, ma_active = list(state.rows), set(state.merging_prs), set(state.merged_prs), state.merge_all_active
+                rows_snap, merging, merged, ma_active, gc_act, sbx_en = list(state.rows), set(state.merging_prs), set(state.merged_prs), state.merge_all_active, state.gc_active, state.sbx_enabled
             selected_key, pending_merge, new_toast, action = handle_key_event(
-                key, rows_snap, selected_key, pending_merge, merging, merged, offline=args.offline, merge_all_active=ma_active
+                key, rows_snap, selected_key, pending_merge, merging, merged, offline=args.offline, merge_all_active=ma_active, gc_active=gc_act, sbx_enabled=sbx_en,
             )
             if new_toast is not None:
                 with state.lock:
@@ -1108,6 +1361,8 @@ def main(argv: list[str] | None = None) -> int:
                     state.start_merge_all(payload.items, repo_root)
                 elif kind == "stop_merge_all":
                     state.stop_merge_all()
+                elif kind == "gc":
+                    state.start_gc(repo_root)
             state.redraw_event.set()
     finally:
         with suppress(OSError):
