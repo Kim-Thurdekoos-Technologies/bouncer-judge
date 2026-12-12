@@ -18,14 +18,16 @@ One question decides the review: **would you, as the maintainer of `bouncer-judg
 
 ## Steps
 
-1. Run `just check` (and `just eval` when policy, fixture, or eval logic changed). If any check fails, verdict is `DO NOT MERGE`.
-2. Save `git diff <base>...HEAD` and check output under `.judge-dev/review/<tree>/`.
+1. Run `just check` (and `just eval` when policy, fixture, or eval logic changed). On a clean tree, `just check` automatically stamps `.judge-dev/review/<tree>/check.json`. If any check fails, verdict is `DO NOT MERGE`.
+2. Save `git diff <base>...HEAD` to `.judge-dev/review/<tree>/diff.patch` and the raw check output to `.judge-dev/review/<tree>/check.out`, then write `.judge-dev/review/<tree>/review.json` before launching subagents:
+   `{"schema":"bouncer-judge.review.v1","tree":"<tree>","round":<N>,"state":"REVIEWING","started_at":"<ISO-UTC>"}`
 3. Launch fresh blind `flash` subagent(s) with ONLY the diff and check output (no author summary):
    - **Docs-only or small workflow pin PRs:** 1 combined reviewer.
    - **Scripts, Python verifiers, actions, or workflows:** 2 blind reviewers in parallel:
      1. **Security & fail-closed correctness** (bypass vectors, secret leaks, workflow injection, unpinned actions, fail-open paths).
      2. **Contract, scope & tests** (matches issue requirements, tests actually fail when broken, shellcheck/zizmor/actionlint parity).
 4. For any candidate blocking finding, verify/refute it against the code before editing.
-5. Write the verdict to `.judge-dev/review/<tree>/verdict.md` (`MERGE`, `MERGE AFTER FIXES`, `DO NOT MERGE`, `SPLIT`, or `CANNOT ASSESS`) listing the tree hash, checks run, confirmed findings, and why the change leaves `bouncer-judge` better.
+5. Write BOTH `.judge-dev/review/<tree>/verdict.md` and `.judge-dev/review/<tree>/verdict.json` for **every** review round (including Round 1 `MERGE AFTER FIXES` or `DO NOT MERGE` before fixing). `verdict.md` lists the verdict (`MERGE`, `MERGE AFTER FIXES`, `DO NOT MERGE`, `SPLIT`, or `CANNOT ASSESS`), tree hash, checks run, confirmed findings, and why the change leaves `bouncer-judge` better. `verdict.json` uses:
+   `{"schema":"bouncer-judge.verdict.v1","tree":"<tree>","round":<N>,"verdict":"<VERDICT>","updated_at":"<ISO-UTC>"}`
 
 Never merge or approve on GitHub; Mia merges every pull request by hand.
