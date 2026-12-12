@@ -27,6 +27,10 @@ inputs:
     description: Directory containing Bats JUnit XML reports (required when mode is 'bats-junit')
     required: false
     default: ""
+  log-file:
+    description: Optional path outside the checkout to capture combined stdout/stderr for diagnostic summaries.
+    required: false
+    default: ""
 runs:
   using: composite
   steps:
@@ -39,4 +43,18 @@ runs:
         JUDGE_PR_HEAD_SHA: ${{ inputs.pr-head-sha }}
         JUDGE_PR_GUARDS_MODE: ${{ inputs.mode }}
         JUDGE_BATS_JUNIT_DIR: ${{ inputs.bats-junit-dir }}
-      run: '"$GITHUB_ACTION_PATH/run.sh"'
+        JUDGE_LOG_FILE: ${{ inputs.log-file }}
+      run: |
+        set -euo pipefail
+        if [ -n "${JUDGE_LOG_FILE:-}" ]; then
+          mkdir -p "$(dirname "$JUDGE_LOG_FILE")"
+          set +e
+          "$GITHUB_ACTION_PATH/run.sh" 2>&1 | tee "$JUDGE_LOG_FILE"
+          rc=${PIPESTATUS[0]}
+          tee_rc=${PIPESTATUS[1]}
+          set -e
+          [ "$rc" -eq 0 ] || exit "$rc"
+          exit "$tee_rc"
+        else
+          "$GITHUB_ACTION_PATH/run.sh"
+        fi
