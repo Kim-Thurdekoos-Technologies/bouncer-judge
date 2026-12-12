@@ -459,6 +459,23 @@ def _run_shadow_cohort(
                     break
                 if res.error_code:
                     errors, last_err = errors + 1, res.error_code
+            elif qspec.shape == "two_level_tree" and qspec.category_slot == mutant_triage_mod.CATEGORY_SLOT:
+                res_t = mutant_triage_mod.evaluate_mutant_tree(
+                    glide_client=glide_client, deterministic_evidence=deterministic_evidence,
+                    surviving_mutants=surviving_mutants, private_markers=private_markers,
+                    thresholds_path=thresholds_path, spec_path=raw_path, telemetry=telemetry,
+                    run_context=run_context, execution_mode="shadow",
+                )
+                evaluated += 1
+                last_model, last_ret = (res_t.serving_model or last_model), (res_t.retention or last_ret)
+                t_req = next((m.request_id for m in reversed(res_t.mutants) if m.request_id), "")
+                if t_req:
+                    last_req = t_req
+                if res_t.exit_code == 5:
+                    hard_stop, errors, last_err = True, errors + 1, res_t.error_code or "retention_unconfirmed"
+                    break
+                if res_t.error_code:
+                    errors, last_err = errors + 1, res_t.error_code
             elif qspec.shape in ("single_noul", "parallel_noul", "per_item_noul") and qspec.category_slot in checks_mod.CATEGORY_SLOTS:
                 res_n = checks_mod.evaluate_noul_suite(
                     glide_client=glide_client, slice_contract=slice_contract, done_when_criteria=done_when_criteria,

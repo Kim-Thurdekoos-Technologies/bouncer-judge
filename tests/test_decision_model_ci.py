@@ -394,6 +394,39 @@ class DecisionModelCITests(unittest.TestCase):
         client = self._client(_make_glide_transport(calls=calls))
         with tempfile.TemporaryDirectory() as tmp:
             tel_dir = Path(tmp) / "tel"
+            unsupported_spec = Path(tmp) / "unsupported-score.json"
+            unsupported_spec.write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "spec_id": "shadow-score-v1",
+                    "category_slot": "scope-discipline",
+                    "lifecycle": "experimental",
+                    "calibrated_model": "glide_ro27",
+                    "phase": "post_deterministic_ci",
+                    "deterministic_preconditions": ["deterministic_ci_checks_green"],
+                    "why_not_deterministic": "Blast radius scoring needs semantic context.",
+                    "short_circuit_when": [{"condition": "deterministic_prerequisites_failed", "verdict": "block"}],
+                    "state_slice": {"include": ["policy", "diff"], "untrusted_fields": [], "max_packet_tokens": 4000},
+                    "policy": {
+                        "rubric": "Score blast radius of candidate changes.",
+                        "positive_example": "Isolated helper edit.",
+                        "negative_example": "Cross-cutting API rewrite.",
+                        "thresholds": {"block_max": 0.15, "pass_min": 0.85},
+                    },
+                    "shape": "score",
+                    "questions": [{
+                        "id": "blast_radius",
+                        "type": "score",
+                        "instructions": "Rate the behavioral blast radius of this candidate change.",
+                        "levels": ["isolated_helper", "module_internal", "public_contract"],
+                    }],
+                    "tree": None,
+                    "aggregation": "single",
+                    "lineage": {},
+                    "control_refs": [],
+                }),
+                encoding="utf-8",
+            )
             report = run_ci.run_ci_checks(
                 glide_client=client,
                 slice_contract=SAMPLE_CONTRACT,
@@ -403,7 +436,7 @@ class DecisionModelCITests(unittest.TestCase):
                 surviving_mutants=(),
                 shadow_spec_paths=(
                     DM_DIR / "specs" / "scope-discipline.baseline.json",
-                    DM_DIR / "specs" / "mutant-triage.tree.json",  # unsupported shape -> neutral, never blocks
+                    unsupported_spec,  # unsupported score shape -> neutral, never blocks
                 ),
                 telemetry_dir=tel_dir,
                 head_sha=HEAD_SHA,
@@ -414,10 +447,172 @@ class DecisionModelCITests(unittest.TestCase):
             self.assertEqual(calls[3]["questions"], ["scope_discipline__scope_disciplined"])
             shadow_cr = report["check_runs"][4]
             self.assertEqual(shadow_cr["name"], run_ci.SHADOW_CHECK_NAME)
-            self.assertIn(shadow_cr["conclusion"], ("neutral", "success"))
+            self.assertEqual(shadow_cr["conclusion"], "neutral")
             self.assertIn("shadow_specs_evaluated: 1", shadow_cr["output"]["summary"])
+            self.assertIn("shadow_errors: 1", shadow_cr["output"]["summary"])
             inf_rows = [json.loads(line) for line in (tel_dir / "inferences.jsonl").read_text(encoding="utf-8").splitlines()]
             self.assertTrue(any(r["execution_mode"] == "shadow" for r in inf_rows))
+
+    def test_shadow_cohort_executes_two_level_tree_specs_and_propagates_exit_5(self) -> None:
+        # 1. Both 2-level and 3-level mutant-triage tree specs execute strictly in non-blocking shadow mode,
+        # while blocking decision-model / mutant-triage stays on flat mutant-triage-v1.
+        seen_questions: list[list[str]] = []
+
+        def tree_transport(url: str, body: bytes, headers: Mapping[str, str], timeout: float) -> client_mod.TransportResponse:
+            req = json.loads(body.decode("utf-8"))
+            qs = req["questions"]
+            seen_questions.append(list(qs.keys()))
+            if "classify_surviving_mutant" in qs:
+                answers = _make_choice_answers(qs, choice="equivalent_mutant", top_p=0.94)
+            elif "context_sufficient" in qs:
+                answers = {"context_sufficient": {"type": "noul", "noul": 0.95}}
+            elif "observable_behavior_change" in qs:
+                answers = {"observable_behavior_change": {"type": "noul", "noul": 0.04}}
+            elif "classify_benign_survivor" in qs:
+                answers = {
+                    "classify_benign_survivor": {
+                        "type": "choice",
+                        "choice": "equivalent_mutant",
+                        "probabilities": {"equivalent_mutant": 0.92, "unreachable_code": 0.04, "uncertain": 0.04},
+                    }
+                }
+            else:
+                answers = _make_noul_answers(questions=qs)
+            payload = json.dumps({
+                "model": "glide_ro27",
+                "request_id": f"req-sh-{len(seen_questions)}",
+                "answers": answers,
+                "usage": {"input_tokens": 120, "output_tokens": 0},
+            }).encode("utf-8")
+            return client_mod.TransportResponse(
+                status=200,
+                headers=(("X-Fastino-Data-Retention", "not-stored"), ("X-Request-Id", f"req-sh-{len(seen_questions)}")),
+                body=payload,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tel_dir = Path(tmp) / "tel-tree"
+            report = run_ci.run_ci_checks(
+                glide_client=self._client(tree_transport),
+                slice_contract=SAMPLE_CONTRACT,
+                done_when_criteria=SAMPLE_CRITERIA,
+                deterministic_evidence=SAMPLE_EVIDENCE,
+                diff_files=SAMPLE_DIFF,
+                surviving_mutants=(SAMPLE_MUTANT,),
+                shadow_spec_paths=(
+                    DM_DIR / "specs" / "mutant-triage.tree.json",
+                    DM_DIR / "specs" / "mutant-triage.gated-tree.json",
+                ),
+                telemetry_dir=tel_dir,
+                head_sha=HEAD_SHA,
+            )
+            self.assertTrue(report["ruleset_b_passed"])
+            self.assertEqual(report["exit_code"], 0)
+            self.assertEqual(report["mutant_result"]["spec_id"], "mutant-triage-v1")
+            shadow_cr = report["check_runs"][4]
+            self.assertEqual(shadow_cr["name"], run_ci.SHADOW_CHECK_NAME)
+            self.assertEqual(shadow_cr["conclusion"], "success")
+            self.assertIn("shadow_specs_evaluated: 2", shadow_cr["output"]["summary"])
+            self.assertIn("shadow_errors: 0", shadow_cr["output"]["summary"])
+            # Tree questions executed: 2-level (2 calls) + 3-level gated (3 calls) = 5 shadow calls
+            self.assertIn(["context_sufficient"], seen_questions)
+            self.assertIn(["observable_behavior_change"], seen_questions)
+            self.assertIn(["classify_benign_survivor"], seen_questions)
+            inf_rows = [json.loads(ln) for ln in (tel_dir / "inferences.jsonl").read_text(encoding="utf-8").splitlines()]
+            tree_inf = [r for r in inf_rows if r["spec_id"] in ("mutant-triage-tree-v1", "mutant-triage-gated-tree-v1")]
+            self.assertEqual(len(tree_inf), 5)
+            self.assertTrue(all(r["execution_mode"] == "shadow" for r in tree_inf))
+
+        # 1b. Shadow tree blocking verdict (L1 observable_behavior_change=true -> block) NEVER blocks Ruleset B.
+        def tree_block_transport(url: str, body: bytes, headers: Mapping[str, str], timeout: float) -> client_mod.TransportResponse:
+            req = json.loads(body.decode("utf-8"))
+            qs = req["questions"]
+            if "classify_surviving_mutant" in qs:
+                answers = _make_choice_answers(qs, choice="equivalent_mutant", top_p=0.94)
+            elif "observable_behavior_change" in qs:
+                answers = {"observable_behavior_change": {"type": "noul", "noul": 0.95}}
+            else:
+                answers = _make_noul_answers(questions=qs)
+            payload = json.dumps({
+                "model": "glide_ro27", "request_id": "req-sh-blk", "answers": answers,
+                "usage": {"input_tokens": 120, "output_tokens": 0},
+            }).encode("utf-8")
+            return client_mod.TransportResponse(
+                status=200,
+                headers=(("X-Fastino-Data-Retention", "not-stored"), ("X-Request-Id", "req-sh-blk")),
+                body=payload,
+            )
+
+        report_blk = run_ci.run_ci_checks(
+            glide_client=self._client(tree_block_transport),
+            slice_contract=SAMPLE_CONTRACT,
+            done_when_criteria=SAMPLE_CRITERIA,
+            deterministic_evidence=SAMPLE_EVIDENCE,
+            diff_files=SAMPLE_DIFF,
+            surviving_mutants=(SAMPLE_MUTANT,),
+            shadow_spec_paths=(DM_DIR / "specs" / "mutant-triage.tree.json",),
+            head_sha=HEAD_SHA,
+        )
+        self.assertTrue(report_blk["ruleset_b_passed"])
+        self.assertEqual(report_blk["exit_code"], 0)
+        self.assertEqual(report_blk["check_runs"][3]["conclusion"], "success")
+        self.assertEqual(report_blk["check_runs"][4]["name"], run_ci.SHADOW_CHECK_NAME)
+
+        # 2. Shadow tree exit-5 retention hard-stop propagates exit_code=5 and aborts remaining shadow specs.
+        hs_seen: list[list[str]] = []
+
+        def tree_hs_transport(url: str, body: bytes, headers: Mapping[str, str], timeout: float) -> client_mod.TransportResponse:
+            req = json.loads(body.decode("utf-8"))
+            qs = req["questions"]
+            hs_seen.append(list(qs.keys()))
+            ret = "not-stored"
+            if "classify_surviving_mutant" in qs:
+                answers = _make_choice_answers(qs, choice="equivalent_mutant", top_p=0.94)
+            elif "observable_behavior_change" in qs:
+                answers = {"observable_behavior_change": {"type": "noul", "noul": 0.04}}
+            elif "classify_benign_survivor" in qs:
+                ret = "stored"
+                answers = {
+                    "classify_benign_survivor": {
+                        "type": "choice",
+                        "choice": "equivalent_mutant",
+                        "probabilities": {"equivalent_mutant": 0.92, "unreachable_code": 0.04, "uncertain": 0.04},
+                    }
+                }
+            else:
+                answers = _make_noul_answers(questions=qs)
+            payload = json.dumps({
+                "model": "glide_ro27",
+                "request_id": f"req-hs-{len(hs_seen)}",
+                "answers": answers,
+                "usage": {"input_tokens": 120, "output_tokens": 0},
+            }).encode("utf-8")
+            return client_mod.TransportResponse(
+                status=200,
+                headers=(("X-Fastino-Data-Retention", ret), ("X-Request-Id", f"req-hs-{len(hs_seen)}")),
+                body=payload,
+            )
+
+        report_hs = run_ci.run_ci_checks(
+            glide_client=self._client(tree_hs_transport),
+            slice_contract=SAMPLE_CONTRACT,
+            done_when_criteria=SAMPLE_CRITERIA,
+            deterministic_evidence=SAMPLE_EVIDENCE,
+            diff_files=SAMPLE_DIFF,
+            surviving_mutants=(SAMPLE_MUTANT,),
+            shadow_spec_paths=(
+                DM_DIR / "specs" / "mutant-triage.tree.json",
+                DM_DIR / "specs" / "mutant-triage.gated-tree.json",
+            ),
+            head_sha=HEAD_SHA,
+        )
+        self.assertTrue(report_hs["retention_hard_stop"])
+        self.assertEqual(report_hs["exit_code"], 5)
+        shadow_hs_cr = report_hs["check_runs"][4]
+        self.assertEqual(shadow_hs_cr["conclusion"], "neutral")
+        self.assertIn("RETENTION UNCONFIRMED — HARD STOP", shadow_hs_cr["output"]["summary"])
+        # Gated tree spec MUST NOT run after tree.json hit exit-5 hard-stop.
+        self.assertNotIn(["context_sufficient"], hs_seen)
 
     def test_public_summary_isolation_blocks_leaks(self) -> None:
         # Clean check runs must leak zero secrets, diffs, or private markers even when PR text contains them.
