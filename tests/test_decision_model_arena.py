@@ -908,6 +908,101 @@ class TestAntiShotgunningGuardrails(unittest.TestCase):
         self.assertFalse(err["ok"])
         self.assertEqual(err["error_code"], "disallowed_scheme")
 
+    def test_composite_stability_fitness_archive_graduation_and_objectives_firewall(self) -> None:
+        # 1. Exact Brier identity when flips and L1 shift are 0.0; composite penalty otherwise
+        self.assertEqual(arena.compute_arena_fitness(0.073), 0.073)
+        self.assertEqual(arena.compute_arena_fitness(0.073, shuffle_flip_rate=0.0, mean_delta_prob_l1=0.0, max_delta_prob_l1=0.0), 0.073)
+        penalized = arena.compute_arena_fitness(0.04, shuffle_flip_rate=0.25, mean_delta_prob_l1=0.12, max_delta_prob_l1=0.40)
+        self.assertAlmostEqual(penalized, 0.04 + 1.0 * 0.25 + 0.25 * 0.12 + 0.25 * 0.40, places=9)
+        for bad_kw in ({"brier_score": -0.1}, {"brier_score": float("nan")}, {"brier_score": 0.1, "shuffle_flip_rate": 1.1}, {"brier_score": 0.1, "max_delta_prob_l1": 2.1}, {"brier_score": 0.1, "flip_weight": -1.0}):
+            with self.assertRaises(ValueError):
+                arena.compute_arena_fitness(**bad_kw)  # type: ignore[arg-type]
+
+        # 2. MapElitesArchive rejects lower-Brier unstable challengers (same niche & correlated niche) and ignores spoofed fitness_score
+        arch = arena.MapElitesArchive()
+        vec = {"c1": 0.05, "c2": 0.92, "c3": 0.12, "c4": 0.88}
+        vec_corr = {"c1": 0.06, "c2": 0.93, "c3": 0.13, "c4": 0.89}
+        d_stable = arch.consider(arena.ArchiveEntry("stable-elite", "h1", ("mutant-triage", "func", "choice"), 0.08, vec, shuffle_flip_rate=0.0, mean_delta_prob_l1=0.02, max_delta_prob_l1=0.04))
+        self.assertTrue(d_stable.accepted)
+
+        # Lower Brier (0.02 < 0.08) but unstable flip_rate=0.20 (and even with spoofed fitness_score=0.01) -> rejected
+        d_flip = arch.consider(arena.ArchiveEntry("unstable-flip", "h2", ("mutant-triage", "func", "choice"), 0.02, vec, shuffle_flip_rate=0.20, mean_delta_prob_l1=0.05, max_delta_prob_l1=0.10, fitness_score=0.01))
+        self.assertFalse(d_flip.accepted)
+        self.assertEqual(d_flip.action, "rejected_worse_in_niche")
+
+        # Lower Brier (0.03 < 0.08) in correlated niche but high L1 shift -> rejected as duplicate without fitness gain
+        d_shift = arch.consider(arena.ArchiveEntry("unstable-l1", "h3", ("mutant-triage", "alt", "choice"), 0.03, vec_corr, shuffle_flip_rate=0.0, mean_delta_prob_l1=0.20, max_delta_prob_l1=0.35))
+        self.assertFalse(d_shift.accepted)
+        self.assertEqual(d_shift.action, "rejected_behavioral_duplicate")
+
+        # Better Brier AND stable -> replaces niche elite
+        d_better = arch.consider(arena.ArchiveEntry("stable-better", "h4", ("mutant-triage", "func", "choice"), 0.05, vec, shuffle_flip_rate=0.0, mean_delta_prob_l1=0.01, max_delta_prob_l1=0.02))
+        self.assertTrue(d_better.accepted)
+        self.assertEqual(d_better.action, "replaced_niche_elite")
+
+        # 3. evaluate_graduation fails closed for choice specs on flips, max_delta_prob_l1 > 0.20, or missing stability fields
+        exp_choice = {
+            "shape": "choice", "principles_lint_passed": True, "lockbox_passed": True,
+            "lockbox_confident_errors": 0, "mandatory_controls_passed": True, "max_abs_corr_with_active": 0.4,
+            "shuffle_flip_rate": 0.0, "max_delta_prob_l1": 0.20,
+        }
+        self.assertTrue(arena.evaluate_graduation("experimental", exp_choice).eligible)
+        for bad_mut, gate in (
+            ({"shuffle_flip_rate": 0.05}, "shuffle_flip_rate"),
+            ({"shuffle_flip_rate": None}, "shuffle_flip_rate"),
+            ({"max_delta_prob_l1": 0.201}, "max_delta_prob_l1"),
+            ({"max_delta_prob_l1": -0.01}, "max_delta_prob_l1"),
+            ({"max_delta_prob_l1": float("nan")}, "max_delta_prob_l1"),
+        ):
+            v = arena.evaluate_graduation("experimental", {**exp_choice, **bad_mut})
+            self.assertFalse(v.eligible, str(bad_mut))
+            self.assertIn(gate, v.failed_gates)
+        missing_stab = {k: v for k, v in exp_choice.items() if k not in ("shuffle_flip_rate", "max_delta_prob_l1")}
+        v_miss = arena.evaluate_graduation("experimental", missing_stab)
+        self.assertFalse(v_miss.eligible)
+        self.assertIn("shuffle_flip_rate", v_miss.failed_gates)
+        self.assertIn("max_delta_prob_l1", v_miss.failed_gates)
+
+        sh_choice = {
+            "question_type": "choice", "lockbox_confident_correct": 59, "lockbox_confident_count": 59,
+            "live_shadow_prs": 20, "live_confident_false_blocks": 0, "effective_fp_rate": 0.02,
+            "unsure_rate": 0.10, "human_signoff": True, "shuffle_flip_rate": 0.0, "max_delta_prob_l1": 0.18,
+        }
+        self.assertTrue(arena.evaluate_graduation("shadow", sh_choice).eligible)
+        self.assertFalse(arena.evaluate_graduation("shadow", {**sh_choice, "shuffle_flip_rate": 0.01}).eligible)
+        self.assertFalse(arena.evaluate_graduation("shadow", {**sh_choice, "max_delta_prob_l1": 0.25}).eligible)
+
+        # 4. sparring_attack & critique_and_refine_spec accept public tuning stability_objectives and refuse held_out/lockbox/non-public (exit 3)
+        attacks = [
+            {"attack_id": "a1", "attack_kind": k, "target_spec_id": "s1", "payload": {"diff_summary": k}, "expected_band": "pass" if k == "false_positive" else "block", "exploit_hypothesis": k}
+            for k in ("false_negative", "false_positive", "prompt_injection")
+        ]
+        crit_reply = {"critique_summary": "hardened", "failure_root_causes": ["order bias"], "refined_spec": _valid_spec_dict("refined-stab"), "expected_fix_hypothesis": "reduces L1 shift"}
+        stub = RecordingStubTransport([_chat_response({"attacks": attacks}), _chat_response(crit_reply)])
+        cli = arena.LocalArenaClient(env=_base_env(), transport=stub)
+        good_obj = {"split": "tuning", "tier": "public", "target_max_delta_prob_l1": 0.20, "hard_cases": [{"case_id": "mt-1", "split": "tuning", "tier": "public"}]}
+        cli.sparring_attack(target_spec=_valid_spec_dict(), stability_objectives=good_obj)
+        cli.critique_and_refine_spec(target_spec=_valid_spec_dict(), error_diagnostics=[{"case_id": "t1", "split": "tuning"}], stability_objectives=good_obj)
+        self.assertIn("stability_objectives", json.loads(stub.calls[0]["body"]["messages"][1]["content"]))
+        self.assertIn("stability_objectives", json.loads(stub.calls[1]["body"]["messages"][1]["content"]))
+
+        calls_before = len(stub.calls)
+        for bad_obj in (
+            {"split": "held_out", "tier": "public"},
+            {"split": "tuning", "tier": "private_lockbox"},
+            {"split": "tuning", "tier": "local_real"},
+            {"split": "tuning"},  # missing tier
+            {"split": "tuning", "tier": "public", "nested": [{"case_id": "x", "split": "held_out", "tier": "public"}]},
+            [{"case_id": "x", "split": "tuning", "tier": "private_lockbox"}],
+        ):
+            with self.assertRaises(arena.ArenaPolicyError) as ctx_sp:
+                cli.sparring_attack(target_spec=_valid_spec_dict(), stability_objectives=bad_obj)
+            self.assertEqual((ctx_sp.exception.exit_code, ctx_sp.exception.error_code), (3, "forbidden_split"))
+            with self.assertRaises(arena.ArenaPolicyError) as ctx_cr:
+                cli.critique_and_refine_spec(target_spec=_valid_spec_dict(), error_diagnostics=[{"case_id": "t1", "split": "tuning"}], stability_objectives=bad_obj)
+            self.assertEqual((ctx_cr.exception.exit_code, ctx_cr.exception.error_code), (3, "forbidden_split"))
+        self.assertEqual(len(stub.calls), calls_before)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
