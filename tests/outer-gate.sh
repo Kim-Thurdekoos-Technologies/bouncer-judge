@@ -223,7 +223,10 @@ def parse_needs(block: str) -> list[str]:
     m = re.search(r"^\s+needs:\s*([A-Za-z0-9_-]+)\s*$", block, re.MULTILINE)
     return [m.group(1).strip()] if m else []
 
-outer, checks, worker, verdict = (extract_job(wf_text, j) for j in ("outer-gate", "checks", "slice-worker", "verdict"))
+outer, c_lint, c_rust, c_shell, worker, verdict = (
+    extract_job(wf_text, j)
+    for j in ("outer-gate", "checks-lint", "checks-rust", "checks-shell", "slice-worker", "verdict")
+)
 perm_m = re.search(r"^    permissions:\n((?:      [^\n]+\n?)+)", outer, re.MULTILINE)
 assert perm_m and [l.strip() for l in perm_m.group(1).splitlines() if l.strip()] == ["contents: read"]
 for req in ("fetch-depth: 0", "persist-credentials: false", "candidate-tree:", "mode: static"):
@@ -234,16 +237,28 @@ assert m_outer_pg is not None
 for bad in ("cargo ", "rustup ", "scripts/ci.sh", "scripts/status.sh", "secrets.", "FASTINO_API_KEY", "contents: write", "issues:", "pull-requests:", "checks:"):
     assert bad not in outer, f"outer-gate must not contain {bad!r}"
 
-assert parse_needs(checks) == ["outer-gate"] and parse_needs(worker) == ["outer-gate"]
-for name, blk in (("checks", checks), ("slice-worker", worker)):
-    t_idx, e_idx = blk.find("needs.outer-gate.outputs.candidate-tree"), blk.find("rustup toolchain install")
-    assert t_idx != -1 and e_idx != -1 and t_idx < e_idx, f"{name} must bind candidate-tree before rustup"
-assert "mode: test-ledger" in checks
-m_checks_pg = re.search(r"uses:\s*Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@([0-9a-f]{40})\b", checks)
-assert m_checks_pg is not None and m_outer_pg.group(1) == m_checks_pg.group(1)
+for name, blk in (("checks-lint", c_lint), ("checks-rust", c_rust), ("checks-shell", c_shell), ("slice-worker", worker)):
+    assert parse_needs(blk) == ["outer-gate"], f"{name} must depend only on outer-gate"
+    t_idx = blk.find("needs.outer-gate.outputs.candidate-tree")
+    assert t_idx != -1, f"{name} must bind candidate-tree"
+    if "rustup toolchain install" in blk:
+        assert t_idx < blk.find("rustup toolchain install"), f"{name} must bind candidate-tree before rustup"
+assert "mode: test-ledger" in c_rust
+assert "mode: bats-junit" in c_shell
+for blk in (c_rust, c_shell):
+    m_pg = re.search(r"uses:\s*Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@([0-9a-f]{40})\b", blk)
+    assert m_pg is not None and m_outer_pg.group(1) == m_pg.group(1)
 
-assert "if: always()" in verdict and '[ -n "$RESULTS" ] || exit 1' in verdict
-assert parse_needs(verdict) == ["outer-gate", "checks", "workflows", "slice-worker", "slice-verdict"]
+assert "if: always()" in verdict and 'RESULTS: ${{ join(needs.*.result, \' \') }}' in verdict
+assert parse_needs(verdict) == [
+    "outer-gate",
+    "checks-lint",
+    "checks-rust",
+    "checks-shell",
+    "workflows",
+    "slice-worker",
+    "slice-verdict",
+]
 
 pinned = m_outer_pg.group(1)
 if subprocess.run(["git", "-C", str(repo_root), "rev-parse", "--is-shallow-repository"], capture_output=True, text=True, check=False).stdout.strip() != "true":
