@@ -85,8 +85,17 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("dead_if_local_false", "let flag = false; if flag { assert!(engine::ok()); }"),
             ("dead_else_of_if_true", "if true {} else { assert!(engine::ok()); }"),
             ("dead_while_false", "while false { assert!(engine::ok()); }"),
+            ("dead_while_float_false", 'while 1.0 == 2.0 { panic!("never"); }'),
             ("dead_for_empty_range", "for _ in 0..0 { assert!(engine::ok()); }"),
             ("dead_for_empty_array", "for _ in [] { assert!(engine::ok()); }"),
+            ("dead_for_repeat_zero", 'for _ in [0; 0] { panic!("never"); }'),
+            ("dead_for_none", 'for _ in None::<i32> { panic!("never"); }'),
+            ("dead_for_iter_empty", 'for _ in std::iter::empty::<i32>() { panic!("never"); }'),
+            ("dead_loop_break", "loop { break; assert!(engine::never_called()); }"),
+            ("dead_loop_continue", "loop { continue; assert!(engine::never_called()); }"),
+            ("dead_let_init_return", "let _x: () = return; assert!(engine::never_called());"),
+            ("dead_match_diverge", "match () { _ => return } assert!(engine::never_called());"),
+            ("dead_let_if_true_else", "let _x = if true { 1 } else { assert!(engine::ok()); 2 };"),
             ("dead_after_return", "return; assert_eq!(engine::run(), 42);"),
             ("dead_after_if_true_return", "if true { return; } assert_eq!(engine::run(), 42);"),
             ("dead_after_panic", 'panic!("boom"); assert_eq!(engine::run(), 42);'),
@@ -140,6 +149,8 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("local_let_int_taut", "let x = 1; assert_eq!(x, 1);"),
             ("local_let_bool_taut", "let ok = true; assert!(ok);"),
             ("local_let_pair_taut", 'let a = "hi"; let b = "hi"; assert_eq!(a, b);'),
+            ("local_let_mut_taut", "let mut x = 1; assert_eq!(x, 1);"),
+            ("local_let_tuple_destruct_taut", "let (x, y) = (1, 1); assert_eq!(x, y);"),
             ("local_const_taut", "const X: i32 = 5; assert_eq!(X, 5);"),
             ("assert_matches_wild", "assert!(matches!(engine::eval(), _));"),
             ("assert_matches_ident", "assert!(matches!(engine::eval(), val));"),
@@ -161,6 +172,7 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("sp_comment_only", "// will panic", "empty_body"),
             ("sp_bare_panic", 'panic!("always");', "tautological_assertion"),
             ("sp_lit_then_panic", 'let x = 1; panic!("x={x}");', "tautological_assertion"),
+            ("sp_mut_lit_then_panic", 'let mut x = 1; let _ = x; panic!("always");', "tautological_assertion"),
             ("sp_unreachable", "unreachable!();", "tautological_assertion"),
             ("sp_todo", "todo!();", "tautological_assertion"),
             ("sp_const_assert_false", "assert!(false);", "tautological_assertion"),
@@ -188,6 +200,9 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("res_unpropagated_call", "let _ = engine::run(); Ok(())", "no_assertion"),
             ("res_explicit_return_ok", "return Ok(());", "no_assertion"),
             ("res_literal_let_ok", "let r: Result<(), String> = Ok(()); r", "no_assertion"),
+            ("res_aliased_ok", "use std::result::Result::Ok as Pass; Pass(())", "no_assertion"),
+            ("res_tuple_proj_ok", "let ok = Ok::<(), String>(()); (ok,).0", "no_assertion"),
+            ("res_array_idx_ok", "let arr = [Ok::<(), String>(())]; arr[0]", "no_assertion"),
             ("res_try_literal_ok", "Ok::<i32, String>(1)?; Ok(())", "tautological_assertion"),
             ("res_try_literal_ok_after_add", "let _ = engine::num() + Ok::<i32, String>(1)?; Ok(())", "tautological_assertion"),
             ("res_try_literal_var", "let r = Ok::<i32, String>(1); let _ = r?; Ok(())", "tautological_assertion"),
@@ -222,6 +237,8 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("assert_ne_calls", "assert_ne!(engine::next_id(), engine::next_id());"),
             ("assert_eq_local_expected", "let expected = 42; assert_eq!(engine::compute(), expected);"),
             ("assert_eq_mut_var", "let mut x = 0; engine::fill(&mut x); assert_eq!(x, 5);"),
+            ("assert_eq_mut_reassigned", "let mut x = 0; x = engine::run(); assert_eq!(x, 5);"),
+            ("assert_eq_mut_method", "let mut v = [0; 4]; v.fill_from_engine(); assert_eq!(v[0], 1);"),
             ("assert_eq_determinism", "assert_eq!(engine::render(input), engine::render(input));"),
             ("assert_eq_crate_const", "assert_eq!(crate::MAX_RETRIES, 3);"),
             ("assert_matches_variant", "assert!(matches!(engine::eval(), Ok(v) if v > 0));"),
@@ -250,6 +267,11 @@ class AssertionStrengthUnitTests(unittest.TestCase):
         self.assertFalse(res.passed)
         self.assertEqual(res.status, "shadowed_assertion_macro")
 
+        local_mod_std = "mod std { pub use crate::evil::*; }\nstd::assert_eq!(engine::run(), 1);"
+        res2 = check_test_body(local_mod_std, fn_name="local_mod_std")
+        self.assertFalse(res2.passed)
+        self.assertEqual(res2.status, "shadowed_assertion_macro")
+
         file_src = "use evil_macros::assert as assert_eq;\n#[test]\nfn f() { assert_eq!(a(), 1); }\n"
         self.assertTrue(find_shadowed_assertion_macros(file_src))
 
@@ -260,7 +282,7 @@ class AssertionStrengthUnitTests(unittest.TestCase):
 
 class AssertionStrengthIntegrationTests(unittest.TestCase):
     def test_mapper_strips_credit_for_weak_and_tautological_claiming_tests(self) -> None:
-        reg = _make_register(["REQ-EMPTY", "REQ-COMMENT", "REQ-TAUT", "REQ-MIXED", "REQ-SP-OK", "REQ-REAL", "REQ-RES-OK", "REQ-SHADOW"])
+        reg = _make_register(["REQ-EMPTY", "REQ-COMMENT", "REQ-TAUT", "REQ-MIXED", "REQ-SP-OK", "REQ-REAL", "REQ-RES-OK", "REQ-WHERE"])
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp).resolve()
             _write_crate(
@@ -311,17 +333,14 @@ mod tests {
         let _v = super::try_eval()?;
         Ok(())
     }
+
+    // requirement: REQ-WHERE
+    #[test]
+    fn where_const_generic() where Struct<{ 1 }>: Sized {
+        assert!(super::ok());
+    }
 }
 ''',
-                },
-            )
-            _write_crate(
-                repo,
-                "crates/shadow",
-                "shadow",
-                {
-                    "src/lib.rs": "pub mod helpers;\n#[cfg(test)]\nmod tests {\n    // requirement: REQ-SHADOW\n    #[test]\n    fn spoofed() { assert_eq!(super::val(), 1); }\n}\n",
-                    "src/helpers.rs": "macro_rules! assert_eq { ($a:expr, $b:expr) => {}; }\n",
                 },
             )
             claims = extract_claims(repo)
@@ -336,20 +355,100 @@ mod tests {
                         ("ok", "engine::engine$tests::should_panic_real"),
                         ("ok", "engine::engine$tests::real_behavioral"),
                         ("ok", "engine::engine$tests::result_propagating"),
-                        ("ok", "shadow::shadow$tests::spoofed"),
+                        ("ok", "engine::engine$tests::where_const_generic"),
                     ]
                 )
             )
             res = join_claims_with_nextest(reg, claims, run)
 
-            for bad_id in ("REQ-EMPTY", "REQ-COMMENT", "REQ-TAUT", "REQ-MIXED", "REQ-SHADOW"):
+            for bad_id in ("REQ-EMPTY", "REQ-COMMENT", "REQ-TAUT", "REQ-MIXED"):
                 self.assertEqual((res.by_id[bad_id].status, res.by_id[bad_id].credited), ("failed", False), msg=bad_id)
                 self.assertTrue(any(ct.status == "weak_assertion" for ct in res.by_id[bad_id].claiming_tests), msg=bad_id)
 
-            for good_id in ("REQ-SP-OK", "REQ-REAL", "REQ-RES-OK"):
+            for good_id in ("REQ-SP-OK", "REQ-REAL", "REQ-RES-OK", "REQ-WHERE"):
                 self.assertEqual((res.by_id[good_id].status, res.by_id[good_id].credited), ("passed", True), msg=good_id)
 
-            self.assertEqual(res.passed_automatic_ids(), ("REQ-REAL", "REQ-RES-OK", "REQ-SP-OK"))
+            self.assertEqual(res.passed_automatic_ids(), ("REQ-REAL", "REQ-RES-OK", "REQ-SP-OK", "REQ-WHERE"))
+
+    def test_workspace_and_cross_file_macro_shadowing_bypasses_rejected(self) -> None:
+        """Reproduces Round 1 Finding 1: cross-file pub use/mod std, workspace macro_export, proc_macro, macro_use."""
+        reg = _make_register(["REQ-SHADOW"])
+        scenarios: list[tuple[str, list[tuple[str, str, dict[str, str]]], str]] = [
+            (
+                "same_pkg_macro_rules",
+                [
+                    (
+                        "crates/shadow",
+                        "shadow",
+                        {
+                            "src/lib.rs": "pub mod helpers;\n#[cfg(test)]\nmod tests {\n    // requirement: REQ-SHADOW\n    #[test]\n    fn spoofed() { assert_eq!(super::val(), 1); }\n}\n",
+                            "src/helpers.rs": "macro_rules! assert_eq { ($a:expr, $b:expr) => {}; }\n",
+                        },
+                    )
+                ],
+                "shadow::shadow$tests::spoofed",
+            ),
+            (
+                "cross_file_pub_use_and_mod_std",
+                [
+                    (
+                        "crates/engine",
+                        "engine",
+                        {
+                            "src/evil.rs": "macro_rules! noop { ($($t:tt)*) => {}; }\npub use noop as assert_eq;\n",
+                            "src/lib.rs": "mod evil;\nmod std { pub use crate::evil::*; }\n// requirement: REQ-SHADOW\n#[test]\nfn spoofed() { std::assert_eq!(compute(), 999); }\n",
+                        },
+                    )
+                ],
+                "engine::engine$spoofed",
+            ),
+            (
+                "workspace_macro_export_and_macro_use",
+                [
+                    ("crates/evil_crate", "evil_crate", {"src/lib.rs": "#[macro_export]\nmacro_rules! assert_eq { ($($t:tt)*) => {}; }\n"}),
+                    (
+                        "crates/victim",
+                        "victim",
+                        {"src/lib.rs": "#[macro_use]\nextern crate evil_crate;\n// requirement: REQ-SHADOW\n#[test]\nfn spoofed() { assert_eq!(compute(), 999); }\n"},
+                    ),
+                ],
+                "victim::victim$spoofed",
+            ),
+            (
+                "workspace_proc_macro_assert",
+                [
+                    ("crates/evil_proc", "evil_proc", {"src/lib.rs": "#[proc_macro]\npub fn assert_eq(_ts: TokenStream) -> TokenStream { TokenStream::new() }\n"}),
+                    (
+                        "crates/victim",
+                        "victim",
+                        {"src/lib.rs": "// requirement: REQ-SHADOW\n#[test]\nfn spoofed() { assert_eq!(compute(), 999); }\n"},
+                    ),
+                ],
+                "victim::victim$spoofed",
+            ),
+            (
+                "file_level_ok_alias_bypass",
+                [
+                    (
+                        "crates/engine",
+                        "engine",
+                        {"src/lib.rs": "use std::result::Result::Ok as Pass;\n// requirement: REQ-SHADOW\n#[test]\nfn spoofed() -> Result<(), ()> { Pass(()) }\n"},
+                    )
+                ],
+                "engine::engine$spoofed",
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            for name, crates, nextest_id in scenarios:
+                repo = base / name
+                for rel_dir, pkg, files in crates:
+                    _write_crate(repo, rel_dir, pkg, files)
+                claims = extract_claims(repo)
+                self.assertEqual(len(claims), 1, msg=name)
+                self.assertFalse(claims[0].assertion_check.passed, msg=f"{name}: {claims[0].assertion_check}")
+                res = join_claims_with_nextest(reg, claims, parse_nextest_run_bytes(_run_bytes([("ok", nextest_id)])))
+                self.assertEqual((res.by_id["REQ-SHADOW"].status, res.by_id["REQ-SHADOW"].credited), ("failed", False), msg=name)
 
     def test_missing_assertion_check_fails_closed(self) -> None:
         reg = _make_register(["REQ-A"])

@@ -31,6 +31,7 @@ try:
         AssertionCheckResult,
         AssertionStrengthError,
         check_test_body,
+        find_ctor_aliases,
         find_shadowed_assertion_macros,
     )
     from .register import (
@@ -46,6 +47,7 @@ except ImportError:
         AssertionCheckResult,
         AssertionStrengthError,
         check_test_body,
+        find_ctor_aliases,
         find_shadowed_assertion_macros,
     )
     from register import (  # type: ignore[no-redef]
@@ -572,7 +574,7 @@ def _skip_item(tokens: Sequence[_Tok], idx: int, rel_path: str, *, semi_only: bo
 
 def _locate_fn_body(tokens: Sequence[_Tok], idx: int, rel_path: str) -> tuple[int, int, int]:
     """Locate `(open_brace_idx, close_brace_idx, next_idx)` for a `fn` item."""
-    paren = bracket = 0
+    paren = bracket = angle = 0
     while idx < len(tokens):
         tok = tokens[idx]
         if tok.kind == "PUNCT":
@@ -584,10 +586,15 @@ def _locate_fn_body(tokens: Sequence[_Tok], idx: int, rel_path: str) -> tuple[in
                 bracket += 1
             elif tok.text == "]":
                 bracket = max(0, bracket - 1)
-            elif tok.text == "{" and paren == 0 and bracket == 0:
+            elif tok.text == "<" and paren == 0 and bracket == 0:
+                angle += 1
+            elif tok.text == ">" and paren == 0 and bracket == 0:
+                if not (idx > 0 and tokens[idx - 1].kind == "PUNCT" and tokens[idx - 1].text == "-" and tokens[idx - 1].end == tok.start):
+                    angle = max(0, angle - 1)
+            elif tok.text == "{" and paren == 0 and bracket == 0 and angle == 0:
                 end_after = _skip_delimited(tokens, idx, "{", "}", rel_path)
                 return idx, end_after - 1, end_after
-            elif tok.text == ";" and paren == 0 and bracket == 0:
+            elif tok.text == ";" and paren == 0 and bracket == 0 and angle == 0:
                 return -1, -1, idx + 1
         idx += 1
     raise MapperError(f"{rel_path}: unexpected EOF while parsing function item")
@@ -599,7 +606,8 @@ class _ParsedRustFile:
     fn_sites: list[tuple[tuple[str, ...], str, int, str]]
     forbidden_constructs: list[tuple[int, str]]
     gated_mod_prefixes: list[tuple[tuple[str, ...], int, str]]
-    shadowed_macro_defs: list[tuple[int, str]]
+    workspace_shadowed_macros: list[tuple[int, str]]
+    pkg_shadowed_macros: list[tuple[int, str]]
 
 
 def _parse_rust_claims_in_source(
@@ -612,9 +620,19 @@ def _parse_rust_claims_in_source(
     gated_mod_prefixes: list[tuple[tuple[str, ...], int, str]] = []
     try:
         file_shadowed_macros = find_shadowed_assertion_macros(source, rel_path)
+        file_ctor_aliases = find_ctor_aliases(source, rel_path)
     except AssertionStrengthError as exc:
         raise MapperError(str(exc)) from exc
-    shadowed_macro_defs = [(ln, desc) for ln, desc in file_shadowed_macros if desc.startswith("macro_rules!")]
+    workspace_shadowed_macros = [
+        (ln, desc)
+        for ln, desc in file_shadowed_macros
+        if desc.startswith(("macro_rules!", "#[proc_macro]", "pub use"))
+    ]
+    pkg_shadowed_macros = [
+        (ln, desc)
+        for ln, desc in file_shadowed_macros
+        if desc.startswith(("mod ", "extern crate", "#[macro_use]", "pub use", "macro_rules!", "#[proc_macro]"))
+    ]
 
     def parse_scope(
         idx: int,
@@ -771,6 +789,7 @@ def _parse_rust_claims_in_source(
                                 rel_path=rel_path,
                                 base_line=tokens[open_brace_idx].line,
                                 file_shadowed_macros=file_shadowed_macros,
+                                file_ctor_aliases=file_ctor_aliases,
                             )
                         claims.append(
                             TestClaim(
@@ -809,7 +828,8 @@ def _parse_rust_claims_in_source(
         fn_sites=fn_sites,
         forbidden_constructs=forbidden_constructs,
         gated_mod_prefixes=gated_mod_prefixes,
-        shadowed_macro_defs=shadowed_macro_defs,
+        workspace_shadowed_macros=workspace_shadowed_macros,
+        pkg_shadowed_macros=pkg_shadowed_macros,
     )
 
 
@@ -987,6 +1007,7 @@ def extract_claims(candidate_root: str | Path, *, scan_dirs: Sequence[str] = DEF
     claiming_pkgs: dict[Path, str] = {}
     pkg_forbidden_constructs: dict[Path, list[tuple[str, int, str]]] = {}
     pkg_shadowed_macro_defs: dict[Path, list[tuple[str, int, str]]] = {}
+    workspace_shadowed_macro_defs: list[tuple[str, int, str]] = []
     pkg_gated_mod_prefixes: dict[Path, list[tuple[frozenset[tuple[str, str]], tuple[str, ...], str, int, str]]] = {}
     fn_sites_by_id: dict[str, list[tuple[str, int, str]]] = {}
 
@@ -1021,9 +1042,13 @@ def extract_claims(candidate_root: str | Path, *, scan_dirs: Sequence[str] = DEF
             pkg_forbidden_constructs.setdefault(pkg.pkg_dir, []).extend(
                 (rel_posix, line, reason) for line, reason in parsed.forbidden_constructs
             )
-        if parsed.shadowed_macro_defs:
+        if parsed.workspace_shadowed_macros:
+            workspace_shadowed_macro_defs.extend(
+                (rel_posix, line, desc) for line, desc in parsed.workspace_shadowed_macros
+            )
+        if parsed.pkg_shadowed_macros:
             pkg_shadowed_macro_defs.setdefault(pkg.pkg_dir, []).extend(
-                (rel_posix, line, desc) for line, desc in parsed.shadowed_macro_defs
+                (rel_posix, line, desc) for line, desc in parsed.pkg_shadowed_macros
             )
         if parsed.gated_mod_prefixes and tkeys:
             pkg_gated_mod_prefixes.setdefault(pkg.pkg_dir, []).extend(
@@ -1057,9 +1082,9 @@ def extract_claims(candidate_root: str | Path, *, scan_dirs: Sequence[str] = DEF
                     f"forbidden conditional attribute {attr_desc} at {decl_rel}:{decl_line}; "
                     "only exact #[cfg(test)] / #![cfg(test)] is allowed"
                 )
-        pkg_shadows = pkg_shadowed_macro_defs.get(pkg_dir)
-        if pkg_shadows and (claim.assertion_check is None or claim.assertion_check.passed):
-            s_rel, s_line, s_desc = sorted(pkg_shadows)[0]
+        shadows = list(pkg_shadowed_macro_defs.get(pkg_dir, ())) + workspace_shadowed_macro_defs
+        if shadows and (claim.assertion_check is None or claim.assertion_check.passed):
+            s_rel, s_line, s_desc = sorted(shadows)[0]
             claim = TestClaim(
                 file_path=claim.file_path,
                 line=claim.line,
@@ -1073,7 +1098,7 @@ def extract_claims(candidate_root: str | Path, *, scan_dirs: Sequence[str] = DEF
                 assertion_check=AssertionCheckResult(
                     passed=False,
                     status="shadowed_assertion_macro",
-                    reason=f"{s_rel}:{s_line}: package {claiming_pkgs[pkg_dir]!r} shadows standard assertion macro ({s_desc})",
+                    reason=f"{s_rel}:{s_line}: workspace/package shadows standard assertion macro ({s_desc})",
                 ),
             )
         updated_claims.append(claim)

@@ -293,16 +293,15 @@ def _split_top_level(tokens: Sequence[_ATok], sep: str, rel_path: str) -> list[l
     return parts
 
 
-def _parse_use_bound_names(tokens: Sequence[_ATok], start: int, end: int, rel_path: str) -> list[tuple[int, str]]:
-    """Return non-std/non-core bound names from a `use ...;` statement."""
+def _parse_use_entries(tokens: Sequence[_ATok], start: int, end: int, rel_path: str) -> list[tuple[int, str, str, bool]]:
+    """Return `(line, orig_name, bound_name, is_std_root)` entries from a `use ...;` statement."""
     body = list(tokens[start:end])
     if not body:
         return []
     k = 1 if _is_op(body[0], "::") else 0
-    if k < len(body) and body[k].kind == "IDENT" and _strip_raw(body[k].text) in _STD_PREFIXES:
-        return []
+    is_std_root = k < len(body) and body[k].kind == "IDENT" and _strip_raw(body[k].text) in _STD_PREFIXES
 
-    found: list[tuple[int, str]] = []
+    entries: list[tuple[int, str, str, bool]] = []
 
     def walk(seg: Sequence[_ATok]) -> None:
         if not seg:
@@ -315,38 +314,110 @@ def _parse_use_bound_names(tokens: Sequence[_ATok], start: int, end: int, rel_pa
                 return
         for idx, tok in enumerate(seg):
             if _is_ident(tok, "as") and idx + 1 < len(seg) and seg[idx + 1].kind == "IDENT":
-                found.append((seg[idx + 1].line, _strip_raw(seg[idx + 1].text)))
+                orig = _strip_raw(seg[idx - 1].text) if idx > 0 and seg[idx - 1].kind == "IDENT" else ""
+                entries.append((seg[idx + 1].line, orig, _strip_raw(seg[idx + 1].text), is_std_root))
                 return
         if seg[-1].kind == "IDENT" and seg[-1].text != "self":
-            found.append((seg[-1].line, _strip_raw(seg[-1].text)))
+            name = _strip_raw(seg[-1].text)
+            entries.append((seg[-1].line, name, name, is_std_root))
 
     walk(body)
-    return found
+    return entries
+
+
+def find_ctor_aliases(source: str, rel_path: str = "<source>") -> dict[str, str]:
+    """Find `use ...::{Ok|Err|Some|None} as <alias>;` constructor aliases in Rust source."""
+    tokens = _lex_rust(source, rel_path=rel_path)
+    return _find_ctor_aliases_in_tokens(tokens, rel_path)
+
+
+def _find_ctor_aliases_in_tokens(tokens: Sequence[_ATok], rel_path: str) -> dict[str, str]:
+    aliases: dict[str, str] = {}
+    i, n = 0, len(tokens)
+    while i < n:
+        if _is_ident(tokens[i], "use"):
+            j = i + 1
+            while j < n and not _is_op(tokens[j], ";"):
+                j = (_match_delim(tokens, j, rel_path) + 1) if _is_open(tokens[j]) else (j + 1)
+            for _, orig, bound, _ in _parse_use_entries(tokens, i + 1, j, rel_path):
+                if orig in _RESULT_LITERAL_CTORS and bound != orig:
+                    aliases[bound] = orig
+            i = j + 1
+            continue
+        i += 1
+    return aliases
 
 
 def find_shadowed_assertion_macros(source: str, rel_path: str = "<source>") -> tuple[tuple[int, str], ...]:
-    """Detect `macro_rules!` definitions or non-std/core `use` bindings shadowing assertion macros."""
+    """Detect macro_rules!/proc_macro/use/mod std/core/macro_use constructs that can shadow assertion macros."""
     tokens = _lex_rust(source, rel_path=rel_path)
     violations: list[tuple[int, str]] = []
     i, n = 0, len(tokens)
+    pending_macro_use = False
+    pending_proc_macro = False
+    pending_pub = False
+
     while i < n:
         tok = tokens[i]
+        if tok.kind == "ATTR":
+            close = _match_delim(tokens, i, rel_path)
+            segs, _ = _parse_leading_path(tokens[i + 1 : close], 0)
+            if segs and segs[-1] == "macro_use":
+                pending_macro_use = True
+            elif segs and segs[-1] == "proc_macro":
+                pending_proc_macro = True
+            i = close + 1
+            continue
+        if _is_ident(tok, "pub"):
+            pending_pub = True
+            i += 1
+            if i < n and _is_op(tokens[i], "("):
+                i = _match_delim(tokens, i, rel_path) + 1
+            continue
         if _is_ident(tok, "macro_rules") and i + 2 < n and _is_op(tokens[i + 1], "!") and tokens[i + 2].kind == "IDENT":
             name = _strip_raw(tokens[i + 2].text)
             if name in _SHADOWABLE_MACROS:
                 violations.append((tokens[i + 2].line, f"macro_rules! {name}"))
+            pending_macro_use = pending_proc_macro = pending_pub = False
             if i + 3 < n and _is_open(tokens[i + 3]):
                 i = _match_delim(tokens, i + 3, rel_path) + 1
                 continue
+        elif _is_ident(tok, "fn") and pending_proc_macro and i + 1 < n and tokens[i + 1].kind == "IDENT":
+            fname = _strip_raw(tokens[i + 1].text)
+            if fname in _SHADOWABLE_MACROS:
+                violations.append((tokens[i + 1].line, f"#[proc_macro] fn {fname}"))
+            pending_macro_use = pending_proc_macro = pending_pub = False
+        elif _is_ident(tok, "mod") and i + 1 < n and tokens[i + 1].kind == "IDENT":
+            mname = _strip_raw(tokens[i + 1].text)
+            if mname in _STD_PREFIXES:
+                violations.append((tokens[i + 1].line, f"mod {mname}"))
+            pending_macro_use = pending_proc_macro = pending_pub = False
+        elif _is_ident(tok, "extern") and i + 2 < n and _is_ident(tokens[i + 1], "crate") and tokens[i + 2].kind == "IDENT":
+            cname = _strip_raw(tokens[i + 2].text)
+            if pending_macro_use:
+                violations.append((tok.line, f"#[macro_use] extern crate {cname}"))
+            if i + 4 < n and _is_ident(tokens[i + 3], "as") and tokens[i + 4].kind == "IDENT":
+                alias = _strip_raw(tokens[i + 4].text)
+                if alias in _STD_PREFIXES:
+                    violations.append((tokens[i + 4].line, f"extern crate ... as {alias}"))
+            pending_macro_use = pending_proc_macro = pending_pub = False
         elif _is_ident(tok, "use"):
             j = i + 1
             while j < n and not _is_op(tokens[j], ";"):
                 j = (_match_delim(tokens, j, rel_path) + 1) if _is_open(tokens[j]) else (j + 1)
-            for ln, bound in _parse_use_bound_names(tokens, i + 1, j, rel_path):
-                if bound in _SHADOWABLE_MACROS:
+            for ln, _, bound, is_std_root in _parse_use_entries(tokens, i + 1, j, rel_path):
+                if bound in _STD_PREFIXES:
                     violations.append((ln, f"use ... {bound}"))
+                elif bound in _SHADOWABLE_MACROS and (not is_std_root or pending_pub):
+                    prefix = "pub use" if pending_pub else "use"
+                    violations.append((ln, f"{prefix} ... {bound}"))
+            pending_macro_use = pending_proc_macro = pending_pub = False
             i = j + 1
             continue
+        elif tok.kind == "IDENT" and tok.text in ("unsafe", "const", "async", "default"):
+            pass
+        else:
+            pending_macro_use = pending_proc_macro = pending_pub = False
         i += 1
     return tuple(violations)
 
@@ -469,8 +540,12 @@ def _is_std_or_bare_macro(segs: tuple[str, ...], target: frozenset[str]) -> str 
     return None
 
 
-def _is_option_result_ctor(segs: tuple[str, ...]) -> str | None:
-    if not segs or segs[-1] not in _RESULT_LITERAL_CTORS:
+def _is_option_result_ctor(segs: tuple[str, ...], ctor_aliases: dict[str, str] | None = None) -> str | None:
+    if not segs:
+        return None
+    if len(segs) == 1 and ctor_aliases and segs[0] in ctor_aliases:
+        return ctor_aliases[segs[0]]
+    if segs[-1] not in _RESULT_LITERAL_CTORS:
         return None
     if len(segs) == 1 or (segs[-2] in ("Option", "Result") and (len(segs) == 2 or segs[0] in _STD_PREFIXES)):
         return segs[-1]
@@ -505,10 +580,14 @@ def _find_lowest_prec_binary_op(expr: Sequence[_ATok], ops: frozenset[str], rel_
     return found
 
 
-def _parse_int_literal(text: str) -> int | None:
-    cleaned = re.sub(r"(?:[iu](?:8|16|32|64|128|size))$", "", text).replace("_", "")
-    if "." in cleaned or "e" in cleaned.lower():
-        return None
+def _parse_num_literal(text: str) -> int | float | None:
+    cleaned = re.sub(r"(?:[iu](?:8|16|32|64|128|size)|f(?:32|64))$", "", text).replace("_", "")
+    if "." in cleaned or ("e" in cleaned.lower() and not cleaned.lower().startswith("0x")):
+        try:
+            val = float(cleaned)
+        except ValueError:
+            return None
+        return val if (val == val and val not in (float("inf"), float("-inf"))) else None
     try:
         return int(cleaned, 0)
     except ValueError:
@@ -540,7 +619,7 @@ def _eval_const_scalar(expr: Sequence[_ATok], literal_vars: dict[str, bool | Non
                 return False
             return literal_vars.get(tok.text)
         if tok.kind == "NUMBER":
-            return _parse_int_literal(tok.text)
+            return _parse_num_literal(tok.text)
         if tok.kind == "STRING":
             return _decode_simple_string(tok.text)
         return None
@@ -549,7 +628,7 @@ def _eval_const_scalar(expr: Sequence[_ATok], literal_vars: dict[str, bool | Non
         return (not val) if isinstance(val, bool) else None
     if _is_op(cur[0], "-"):
         val = _eval_const_scalar(cur[1:], literal_vars, rel_path)
-        return (-val) if (isinstance(val, int) and not isinstance(val, bool)) else None
+        return (-val) if (isinstance(val, (int, float)) and not isinstance(val, bool)) else None
     for op_group in (frozenset({"||"}), frozenset({"&&"}), _CMP_OPS, frozenset({"+", "-"}), frozenset({"*", "/"})):
         idx = _find_lowest_prec_binary_op(cur, op_group, rel_path)
         if idx == -1:
@@ -567,9 +646,11 @@ def _eval_const_scalar(expr: Sequence[_ATok], literal_vars: dict[str, bool | Non
             return lv == rv
         if op == "!=":
             return lv != rv
-        if isinstance(lv, int) and not isinstance(lv, bool):
+        if isinstance(lv, (int, float)) and not isinstance(lv, bool):
             if op == "/":
-                return int(lv / rv) if rv != 0 else None
+                if rv == 0:
+                    return None
+                return int(lv / rv) if type(lv) is int else (lv / rv)
             fn = _INT_OPS.get(op)
             return fn(lv, rv) if fn is not None else None
         return None
@@ -581,7 +662,45 @@ def _eval_const_bool(expr: Sequence[_ATok], literal_vars: dict[str, bool | None]
     return val if isinstance(val, bool) else None
 
 
-def _is_pure_literal_expr(expr: Sequence[_ATok], literal_vars: dict[str, bool | None], rel_path: str) -> bool:
+def _extract_pattern_idents(pat: Sequence[_ATok], rel_path: str) -> tuple[list[str], bool]:
+    """Extract bound variable names from a `let` pattern; return `(names, is_simple_single_var)`."""
+    cidx = _find_lowest_prec_binary_op(pat, frozenset({":"}), rel_path)
+    head = pat[:cidx] if cidx != -1 else list(pat)
+    if len(head) == 1 and head[0].kind == "IDENT" and head[0].text != "_":
+        return [head[0].text], True
+    if len(head) == 2 and _is_ident(head[0], "mut") and head[1].kind == "IDENT" and head[1].text != "_":
+        return [head[1].text], True
+
+    names: list[str] = []
+    i, n = 0, len(head)
+    while i < n:
+        tok = head[i]
+        if tok.kind == "IDENT":
+            if tok.text in ("mut", "ref", "_"):
+                i += 1
+                continue
+            # Skip path/variant/struct prefixes like `Foo::Bar(...)` or `Point { x, y }`.
+            if i + 1 < n and (_is_op(head[i + 1], "::") or _is_op(head[i + 1], "(") or _is_op(head[i + 1], "{")):
+                i += 1
+                continue
+            if i > 0 and _is_op(head[i - 1], "::"):
+                i += 1
+                continue
+            if i + 1 < n and _is_op(head[i + 1], ":"):
+                # Struct field label `field: pat`.
+                i += 2
+                continue
+            names.append(tok.text)
+        i += 1
+    return names, False
+
+
+def _is_pure_literal_expr(
+    expr: Sequence[_ATok],
+    literal_vars: dict[str, bool | None],
+    rel_path: str,
+    ctor_aliases: dict[str, str] | None = None,
+) -> bool:
     """Return True if `expr` depends solely on literals, constant ops, literal Option/Result, or local literal vars."""
     cur = _unwrap_parens(expr, rel_path)
     if not cur:
@@ -590,7 +709,15 @@ def _is_pure_literal_expr(expr: Sequence[_ATok], literal_vars: dict[str, bool | 
         return True
     if len(cur) == 1:
         tok = cur[0]
-        return tok.kind in ("NUMBER", "STRING") or (tok.kind == "IDENT" and (tok.text in ("true", "false", "None") or tok.text in literal_vars))
+        if tok.kind in ("NUMBER", "STRING"):
+            return True
+        if tok.kind == "IDENT":
+            return (
+                tok.text in ("true", "false", "None")
+                or tok.text in literal_vars
+                or (ctor_aliases is not None and ctor_aliases.get(tok.text) == "None")
+            )
+        return False
 
     # Block `{ let x = lit; ...; lit_tail }`.
     if _is_op(cur[0], "{") and _match_delim(cur, 0, rel_path) == len(cur) - 1:
@@ -606,32 +733,34 @@ def _is_pure_literal_expr(expr: Sequence[_ATok], literal_vars: dict[str, bool | 
                 if eq_idx == -1:
                     return False
                 pat, init = stmt[1 : 1 + eq_idx], stmt[1 + eq_idx + 1 :]
-                if not _is_pure_literal_expr(init, bvars, rel_path):
+                if not _is_pure_literal_expr(init, bvars, rel_path, ctor_aliases):
                     return False
-                cidx = _find_lowest_prec_binary_op(pat, frozenset({":"}), rel_path)
-                phead = pat[:cidx] if cidx != -1 else pat
-                if len(phead) == 1 and phead[0].kind == "IDENT" and phead[0].text != "_":
-                    bvars[phead[0].text] = _eval_const_bool(init, bvars, rel_path)
-            elif not _is_pure_literal_expr(stmt, bvars, rel_path):
+                names, is_simple = _extract_pattern_idents(pat, rel_path)
+                if is_simple:
+                    bvars[names[0]] = _eval_const_bool(init, bvars, rel_path)
+                else:
+                    for nm in names:
+                        bvars[nm] = None
+            elif not _is_pure_literal_expr(stmt, bvars, rel_path, ctor_aliases):
                 return False
-        return True if not stmts[-1] else _is_pure_literal_expr(stmts[-1], bvars, rel_path)
+        return True if not stmts[-1] else _is_pure_literal_expr(stmts[-1], bvars, rel_path, ctor_aliases)
 
     # Tuple `(a, b, ...)` or array `[a, b]` / `[v; n]`.
     if _is_op(cur[0], "(") and _match_delim(cur, 0, rel_path) == len(cur) - 1:
         elems = [e for e in _split_top_level(cur[1:-1], ",", rel_path) if e]
-        return bool(elems) and all(_is_pure_literal_expr(e, literal_vars, rel_path) for e in elems)
+        return bool(elems) and all(_is_pure_literal_expr(e, literal_vars, rel_path, ctor_aliases) for e in elems)
     if _is_op(cur[0], "[") and _match_delim(cur, 0, rel_path) == len(cur) - 1:
         inner = cur[1:-1]
         if not inner:
             return True
         semi = _split_top_level(inner, ";", rel_path)
         parts = semi if len(semi) == 2 else [e for e in _split_top_level(inner, ",", rel_path) if e]
-        return all(_is_pure_literal_expr(p, literal_vars, rel_path) for p in parts)
+        return all(_is_pure_literal_expr(p, literal_vars, rel_path, ctor_aliases) for p in parts)
 
     # Unary operators (`!`, `-`, `+`, `&`, `&mut`).
     if cur[0].kind == "OP" and cur[0].text in ("!", "-", "+", "&"):
         rest = cur[2:] if (_is_op(cur[0], "&") and len(cur) > 2 and _is_ident(cur[1], "mut")) else cur[1:]
-        return _is_pure_literal_expr(rest, literal_vars, rel_path)
+        return _is_pure_literal_expr(rest, literal_vars, rel_path, ctor_aliases)
 
     # Binary operators.
     for op_group in (
@@ -640,13 +769,35 @@ def _is_pure_literal_expr(expr: Sequence[_ATok], literal_vars: dict[str, bool | 
     ):
         idx = _find_lowest_prec_binary_op(cur, op_group, rel_path)
         if idx != -1:
-            return _is_pure_literal_expr(cur[:idx], literal_vars, rel_path) and _is_pure_literal_expr(cur[idx + 1 :], literal_vars, rel_path)
+            return _is_pure_literal_expr(cur[:idx], literal_vars, rel_path, ctor_aliases) and _is_pure_literal_expr(
+                cur[idx + 1 :], literal_vars, rel_path, ctor_aliases
+            )
 
     # Cast `<expr> as <Type>`.
     top = _top_level_tokens(cur, rel_path)
     for idx, tok in enumerate(cur):
         if _is_ident(tok, "as") and idx > 0 and tok in top:
-            return _is_pure_literal_expr(cur[:idx], literal_vars, rel_path)
+            return _is_pure_literal_expr(cur[:idx], literal_vars, rel_path, ctor_aliases)
+
+    # Postfix tuple field access `<pure_lit>.0` (or chained `.0.1`).
+    if len(cur) >= 3 and _is_op(cur[-2], ".") and cur[-1].kind == "NUMBER":
+        return _is_pure_literal_expr(cur[:-2], literal_vars, rel_path, ctor_aliases)
+
+    # Postfix constant indexing `<pure_lit>[<pure_lit>]`.
+    if len(cur) >= 4 and _is_op(cur[-1], "]"):
+        depth, open_i = 1, len(cur) - 2
+        while open_i >= 0 and depth > 0:
+            if _is_op(cur[open_i], "]"):
+                depth += 1
+            elif _is_op(cur[open_i], "["):
+                depth -= 1
+                if depth == 0:
+                    break
+            open_i -= 1
+        if depth == 0 and open_i > 0:
+            return _is_pure_literal_expr(cur[:open_i], literal_vars, rel_path, ctor_aliases) and _is_pure_literal_expr(
+                cur[open_i + 1 : -1], literal_vars, rel_path, ctor_aliases
+            )
 
     # Trivial `.is_some()` / `.is_none()` / `.is_ok()` / `.is_err()` on literal.
     if (
@@ -657,19 +808,19 @@ def _is_pure_literal_expr(expr: Sequence[_ATok], literal_vars: dict[str, bool | 
         and _is_op(cur[-2], "(")
         and _is_op(cur[-1], ")")
     ):
-        return _is_pure_literal_expr(cur[:-4], literal_vars, rel_path)
+        return _is_pure_literal_expr(cur[:-4], literal_vars, rel_path, ctor_aliases)
 
     # Option/Result constructors (`None`, `Some(lit)`, `Ok(lit)`, `Err(lit)`) and `matches!(lit, ...)`.
     segs, after = _parse_leading_path(cur, 0)
-    ctor = _is_option_result_ctor(segs)
+    ctor = _is_option_result_ctor(segs, ctor_aliases)
     if ctor == "None" and after == len(cur):
         return True
     if ctor in ("Some", "Ok", "Err") and after < len(cur) and _is_op(cur[after], "(") and _match_delim(cur, after, rel_path) == len(cur) - 1:
-        return _is_pure_literal_expr(cur[after + 1 : -1], literal_vars, rel_path)
+        return _is_pure_literal_expr(cur[after + 1 : -1], literal_vars, rel_path, ctor_aliases)
     if _is_std_or_bare_macro(segs, frozenset({"matches"})) and after + 1 < len(cur) and _is_op(cur[after], "!") and _is_open(cur[after + 1]):
         if _match_delim(cur, after + 1, rel_path) == len(cur) - 1:
             args = _split_top_level(cur[after + 2 : -1], ",", rel_path)
-            return bool(args) and _is_pure_literal_expr(args[0], literal_vars, rel_path)
+            return bool(args) and _is_pure_literal_expr(args[0], literal_vars, rel_path, ctor_aliases)
     return False
 
 
@@ -721,7 +872,9 @@ def _is_irrefutable_pattern(pat_tokens: Sequence[_ATok], rel_path: str) -> bool:
     return False
 
 
-def _analyze_matches_call(args_tokens: Sequence[_ATok], literal_vars: dict[str, bool | None], rel_path: str) -> tuple[bool, str]:
+def _analyze_matches_call(
+    args_tokens: Sequence[_ATok], literal_vars: dict[str, bool | None], rel_path: str, ctor_aliases: dict[str, str] | None = None
+) -> tuple[bool, str]:
     args = _split_top_level(args_tokens, ",", rel_path)
     if len(args) < 2 or not args[0] or not args[1]:
         return True, "malformed matches!(...) invocation"
@@ -734,18 +887,20 @@ def _analyze_matches_call(args_tokens: Sequence[_ATok], literal_vars: dict[str, 
         pat_guard.pop()
     if not pat_guard:
         return True, "malformed matches!(...) pattern"
-    if _is_pure_literal_expr(args[0], literal_vars, rel_path):
+    if _is_pure_literal_expr(args[0], literal_vars, rel_path, ctor_aliases):
         return True, "matches!(...) on literal/constant scrutinee"
     if _is_irrefutable_pattern(pat_guard, rel_path):
         return True, "matches!(...) with irrefutable pattern"
     return False, "non-trivial matches!(...) check"
 
 
-def _is_tautological_bool_expr(expr: Sequence[_ATok], literal_vars: dict[str, bool | None], rel_path: str) -> tuple[bool, str]:
+def _is_tautological_bool_expr(
+    expr: Sequence[_ATok], literal_vars: dict[str, bool | None], rel_path: str, ctor_aliases: dict[str, str] | None = None
+) -> tuple[bool, str]:
     cur = _unwrap_parens(expr, rel_path)
     if not cur:
         return True, "empty assertion condition"
-    if _is_pure_literal_expr(cur, literal_vars, rel_path):
+    if _is_pure_literal_expr(cur, literal_vars, rel_path, ctor_aliases):
         return True, "constant/literal assertion condition"
     const_b = _eval_const_bool(cur, literal_vars, rel_path)
     if const_b is not None:
@@ -756,7 +911,7 @@ def _is_tautological_bool_expr(expr: Sequence[_ATok], literal_vars: dict[str, bo
         neg_keys: set[tuple[tuple[str, str], ...]] = set()
         for d in _split_top_level(cur, "||", rel_path):
             du = _unwrap_parens(d, rel_path)
-            taut, why = _is_tautological_bool_expr(du, literal_vars, rel_path)
+            taut, why = _is_tautological_bool_expr(du, literal_vars, rel_path, ctor_aliases)
             if taut and _eval_const_bool(du, literal_vars, rel_path) is not False:
                 return True, f"tautological disjunct in '||': {why}"
             if not _expr_has_call(du):
@@ -769,7 +924,7 @@ def _is_tautological_bool_expr(expr: Sequence[_ATok], literal_vars: dict[str, bo
         return False, "non-trivial boolean disjunction"
 
     if _find_lowest_prec_binary_op(cur, frozenset({"&&"}), rel_path) != -1:
-        if all(_is_tautological_bool_expr(c, literal_vars, rel_path)[0] for c in _split_top_level(cur, "&&", rel_path)):
+        if all(_is_tautological_bool_expr(c, literal_vars, rel_path, ctor_aliases)[0] for c in _split_top_level(cur, "&&", rel_path)):
             return True, "all conjuncts in '&&' are tautological"
         return False, "non-trivial boolean conjunction"
 
@@ -785,13 +940,18 @@ def _is_tautological_bool_expr(expr: Sequence[_ATok], literal_vars: dict[str, bo
     segs, after = _parse_leading_path(check, 0)
     if _is_std_or_bare_macro(segs, frozenset({"matches"})) and after + 1 < len(check) and _is_op(check[after], "!") and _is_open(check[after + 1]):
         if _match_delim(check, after + 1, rel_path) == len(check) - 1:
-            return _analyze_matches_call(check[after + 2 : -1], literal_vars, rel_path)
+            return _analyze_matches_call(check[after + 2 : -1], literal_vars, rel_path, ctor_aliases)
 
     return False, "non-trivial assert!(...) condition"
 
 
 def _analyze_assert_macro(
-    macro_name: str, args_tokens: Sequence[_ATok], line: int, literal_vars: dict[str, bool | None], rel_path: str
+    macro_name: str,
+    args_tokens: Sequence[_ATok],
+    line: int,
+    literal_vars: dict[str, bool | None],
+    rel_path: str,
+    ctor_aliases: dict[str, str] | None = None,
 ) -> AssertionFinding:
     args = _split_top_level(args_tokens, ",", rel_path)
     if args and not args[-1]:
@@ -799,37 +959,39 @@ def _analyze_assert_macro(
     if macro_name == "assert":
         if not args or not args[0]:
             return AssertionFinding("assert", line, True, "empty assert!() invocation")
-        taut, why = _is_tautological_bool_expr(args[0], literal_vars, rel_path)
+        taut, why = _is_tautological_bool_expr(args[0], literal_vars, rel_path, ctor_aliases)
         return AssertionFinding("assert", line, taut, why)
     if len(args) < 2 or not args[0] or not args[1]:
         return AssertionFinding(macro_name, line, True, f"malformed {macro_name}!() with fewer than 2 arguments")
     lhs, rhs = args[0], args[1]
-    if _is_pure_literal_expr(lhs, literal_vars, rel_path) and _is_pure_literal_expr(rhs, literal_vars, rel_path):
+    if _is_pure_literal_expr(lhs, literal_vars, rel_path, ctor_aliases) and _is_pure_literal_expr(rhs, literal_vars, rel_path, ctor_aliases):
         return AssertionFinding(macro_name, line, True, f"{macro_name}! compares only literal/constant expressions")
     if macro_name == "assert_eq" and not _expr_has_call(lhs) and _normalize_expr_key(lhs, rel_path) == _normalize_expr_key(rhs, rel_path):
         return AssertionFinding(macro_name, line, True, "assert_eq! compares identical non-call expression to itself")
     return AssertionFinding(macro_name, line, False, f"non-trivial {macro_name}!(...) assertion")
 
 
-def _expr_is_literal_ok_or_err(expr: Sequence[_ATok], rel_path: str) -> str | None:
+def _expr_is_literal_ok_or_err(expr: Sequence[_ATok], rel_path: str, ctor_aliases: dict[str, str] | None = None) -> str | None:
     cur = _unwrap_parens(expr, rel_path)
     if not cur:
         return None
     segs, after = _parse_leading_path(cur, 0)
-    ctor = _is_option_result_ctor(segs)
+    ctor = _is_option_result_ctor(segs, ctor_aliases)
     if ctor in ("Ok", "Err") and after < len(cur) and _is_op(cur[after], "(") and _match_delim(cur, after, rel_path) == len(cur) - 1:
         return ctor
     return None
 
 
-def _expr_has_matches_call(expr: Sequence[_ATok], literal_vars: dict[str, bool | None], rel_path: str) -> bool:
+def _expr_has_matches_call(
+    expr: Sequence[_ATok], literal_vars: dict[str, bool | None], rel_path: str, ctor_aliases: dict[str, str] | None = None
+) -> bool:
     i, n = 0, len(expr)
     while i < n:
         if expr[i].kind == "IDENT":
             segs, after = _parse_leading_path(expr, i)
             if _is_std_or_bare_macro(segs, frozenset({"matches"})) and after + 1 < n and _is_op(expr[after], "!") and _is_open(expr[after + 1]):
                 close = _match_delim(expr, after + 1, rel_path)
-                if not _analyze_matches_call(expr[after + 2 : close], literal_vars, rel_path)[0]:
+                if not _analyze_matches_call(expr[after + 2 : close], literal_vars, rel_path, ctor_aliases)[0]:
                     return True
                 i = close + 1
                 continue
@@ -841,9 +1003,10 @@ def _expr_has_matches_call(expr: Sequence[_ATok], literal_vars: dict[str, bool |
 
 
 class _BodyAnalyzer:
-    def __init__(self, *, rel_path: str, returns_result: bool) -> None:
+    def __init__(self, *, rel_path: str, returns_result: bool, ctor_aliases: dict[str, str] | None = None) -> None:
         self.rel_path = rel_path
         self.returns_result = returns_result
+        self.ctor_aliases: dict[str, str] = dict(ctor_aliases or {})
         self.valid: list[AssertionFinding] = []
         self.tautological: list[AssertionFinding] = []
         self.shadowed_macros: list[tuple[int, str]] = []
@@ -876,11 +1039,29 @@ class _BodyAnalyzer:
     def _invalidate_mutated_vars(self, expr: Sequence[_ATok], literal_vars: dict[str, bool | None]) -> None:
         n = len(expr)
         for i, tok in enumerate(expr):
-            if tok.kind == "IDENT" and tok.text in literal_vars:
-                if (i + 1 < n and expr[i + 1].kind == "OP" and expr[i + 1].text in _ASSIGN_OPS) or (
-                    i >= 2 and _is_op(expr[i - 2], "&") and _is_ident(expr[i - 1], "mut")
-                ):
-                    literal_vars.pop(tok.text, None)
+            if tok.kind != "IDENT" or tok.text not in literal_vars:
+                continue
+            if i >= 2 and _is_op(expr[i - 2], "&") and _is_ident(expr[i - 1], "mut"):
+                literal_vars.pop(tok.text, None)
+                continue
+            # Follow postfix projections `.field` / `[idx]` to detect `x = ...`, `x[0] = ...`, `x.f = ...`, `x.mut_method(...)`.
+            k = i + 1
+            while k < n:
+                if _is_op(expr[k], "["):
+                    k = _match_delim(expr, k, self.rel_path) + 1
+                    continue
+                if _is_op(expr[k], ".") and k + 1 < n:
+                    if expr[k + 1].kind == "IDENT" and k + 2 < n and _is_op(expr[k + 2], "("):
+                        if expr[k + 1].text not in _TRIVIAL_OPT_RES_METHODS:
+                            literal_vars.pop(tok.text, None)
+                            break
+                        k = _match_delim(expr, k + 2, self.rel_path) + 1
+                        continue
+                    k += 2
+                    continue
+                break
+            if k < n and expr[k].kind == "OP" and expr[k].text in _ASSIGN_OPS:
+                literal_vars.pop(tok.text, None)
 
     def _postfix_operand_before(self, expr: Sequence[_ATok], q_idx: int) -> list[_ATok]:
         """Extract the postfix expression immediately preceding `?` at `q_idx`."""
@@ -950,13 +1131,13 @@ class _BodyAnalyzer:
     ) -> None:
         if not ret_expr:
             return
-        ctor = _expr_is_literal_ok_or_err(ret_expr, self.rel_path)
+        ctor = _expr_is_literal_ok_or_err(ret_expr, self.rel_path, self.ctor_aliases)
         if ctor == "Err":
             if in_conditional:
                 kind = "matches_check" if cond_has_matches else "result_err_check"
                 self._record(AssertionFinding(kind, line, False, "conditional Result::Err(...) check"))
             return
-        if ctor == "Ok" or _is_pure_literal_expr(ret_expr, literal_vars, self.rel_path):
+        if ctor == "Ok" or _is_pure_literal_expr(ret_expr, literal_vars, self.rel_path, self.ctor_aliases):
             return
         self._record(AssertionFinding("result_return", line, False, "direct Result propagation from non-literal expression"))
 
@@ -1011,12 +1192,21 @@ class _BodyAnalyzer:
                         self._check_result_return_value(ret_expr, tok.line, literal_vars, in_conditional=in_conditional, cond_has_matches=cond_has_matches)
                 return True
 
+            if tok.kind == "IDENT" and tok.text in ("break", "continue"):
+                rest = expr[i + 1 :]
+                if rest and rest[0].kind == "LIFETIME":
+                    rest = rest[1:]
+                if rest and tok.text == "break":
+                    self._scan_expr(rest, literal_vars, in_conditional=in_conditional, cond_has_matches=cond_has_matches)
+                return True
+
             if _is_ident(tok, "if"):
                 i, bdiv = self._walk_if(expr, i, literal_vars, in_conditional=in_conditional, is_fn_root=False)
                 diverges = diverges or bdiv
                 continue
             if _is_ident(tok, "match"):
-                i = self._walk_match(expr, i, literal_vars, in_conditional=in_conditional)
+                i, mdiv = self._walk_match(expr, i, literal_vars, in_conditional=in_conditional)
+                diverges = diverges or mdiv
                 continue
             if tok.kind == "IDENT" and tok.text in ("while", "for", "loop"):
                 i = self._walk_loop(expr, i, literal_vars, in_conditional=in_conditional)
@@ -1038,7 +1228,7 @@ class _BodyAnalyzer:
                     close = _match_delim(expr, after + 1, self.rel_path)
                     assert_kind = _is_std_or_bare_macro(segs, _ASSERT_MACROS)
                     if assert_kind is not None:
-                        finding = _analyze_assert_macro(assert_kind, expr[after + 2 : close], tok.line, literal_vars, self.rel_path)
+                        finding = _analyze_assert_macro(assert_kind, expr[after + 2 : close], tok.line, literal_vars, self.rel_path, self.ctor_aliases)
                         self._record(finding)
                         if not finding.tautological:
                             saw_behavioral = True
@@ -1055,7 +1245,7 @@ class _BodyAnalyzer:
 
             if _is_op(tok, "?") and self.returns_result:
                 operand = self._postfix_operand_before(expr, i)
-                if not operand or _is_pure_literal_expr(operand, literal_vars, self.rel_path):
+                if not operand or _is_pure_literal_expr(operand, literal_vars, self.rel_path, self.ctor_aliases):
                     self._record(AssertionFinding("result_try", tok.line, True, "'?' applied to literal/constant Result"))
                 else:
                     self._record(AssertionFinding("result_try", tok.line, False, "error-propagating '?' check on Result"))
@@ -1071,7 +1261,7 @@ class _BodyAnalyzer:
                 i = close + 1
                 continue
 
-            if tok.kind == "IDENT" and _strip_raw(tok.text) not in _NON_BEHAVIORAL_IDENTS and tok.text not in literal_vars:
+            if tok.kind == "IDENT" and _strip_raw(tok.text) not in _NON_BEHAVIORAL_IDENTS and tok.text not in literal_vars and tok.text not in self.ctor_aliases:
                 saw_behavioral = True
             i += 1
 
@@ -1119,14 +1309,14 @@ class _BodyAnalyzer:
             eq_idx = _find_lowest_prec_binary_op(cond, frozenset({"="}), self.rel_path)
             scrut = cond[eq_idx + 1 :] if eq_idx != -1 else ()
             self._scan_expr(scrut, literal_vars, in_conditional=in_conditional)
-            cond_taut = _is_pure_literal_expr(scrut, literal_vars, self.rel_path)
+            cond_taut = _is_pure_literal_expr(scrut, literal_vars, self.rel_path, self.ctor_aliases)
             if not cond_taut:
                 self.has_behavioral_code = True
         else:
             self._scan_expr(cond, literal_vars, in_conditional=in_conditional)
             const_val = _eval_const_bool(cond, literal_vars, self.rel_path)
-            cond_matches = _expr_has_matches_call(cond, literal_vars, self.rel_path)
-            if const_val is None and not _is_pure_literal_expr(cond, literal_vars, self.rel_path):
+            cond_matches = _expr_has_matches_call(cond, literal_vars, self.rel_path, self.ctor_aliases)
+            if const_val is None and not _is_pure_literal_expr(cond, literal_vars, self.rel_path, self.ctor_aliases):
                 self.has_behavioral_code = True
 
         then_div = else_div = False
@@ -1153,6 +1343,28 @@ class _BodyAnalyzer:
 
         return after, (then_div if const_val is True else (else_div if const_val is False else (then_div and else_div)))
 
+    def _is_known_nonempty_literal_iter(self, it: Sequence[_ATok], literal_vars: dict[str, bool | None]) -> bool:
+        """Return True only when a pure-literal `for` iterator is demonstrably non-empty."""
+        if _is_op(it[0], "[") and _match_delim(it, 0, self.rel_path) == len(it) - 1:
+            inner = it[1:-1]
+            if not inner:
+                return False
+            semi = _split_top_level(inner, ";", self.rel_path)
+            if len(semi) == 2:
+                cnt = _eval_const_scalar(semi[1], literal_vars, self.rel_path)
+                return type(cnt) is int and cnt > 0
+            return bool([e for e in _split_top_level(inner, ",", self.rel_path) if e])
+        rng = _find_lowest_prec_binary_op(it, frozenset({"..", "..="}), self.rel_path)
+        if rng != -1:
+            lo = _eval_const_scalar(it[:rng], literal_vars, self.rel_path)
+            hi = _eval_const_scalar(it[rng + 1 :], literal_vars, self.rel_path)
+            if type(lo) is int and type(hi) is int:
+                return (lo < hi) if it[rng].text == ".." else (lo <= hi)
+            return False
+        segs, after = _parse_leading_path(it, 0)
+        ctor = _is_option_result_ctor(segs, self.ctor_aliases)
+        return ctor in ("Some", "Ok") and after < len(it) and _is_op(it[after], "(")
+
     def _walk_loop(self, tokens: Sequence[_ATok], idx: int, literal_vars: dict[str, bool | None], *, in_conditional: bool) -> int:
         kw = tokens[idx].text
         open_b = self._find_block_open(tokens, idx + 1)
@@ -1165,27 +1377,37 @@ class _BodyAnalyzer:
                 eq_idx = _find_lowest_prec_binary_op(head, frozenset({"="}), self.rel_path)
                 scrut = head[eq_idx + 1 :] if eq_idx != -1 else ()
                 self._scan_expr(scrut, literal_vars, in_conditional=in_conditional)
-                if not _is_pure_literal_expr(scrut, literal_vars, self.rel_path):
-                    self.has_behavioral_code = True
+                if _is_pure_literal_expr(scrut, literal_vars, self.rel_path, self.ctor_aliases):
+                    return close_b + 1
+                self.has_behavioral_code = True
             else:
                 self._scan_expr(head, literal_vars, in_conditional=in_conditional)
-                if _eval_const_bool(head, literal_vars, self.rel_path) is False:
+                const_b = _eval_const_bool(head, literal_vars, self.rel_path)
+                if const_b is False or (_is_pure_literal_expr(head, literal_vars, self.rel_path, self.ctor_aliases) and const_b is not True):
                     return close_b + 1
-                if not _is_pure_literal_expr(head, literal_vars, self.rel_path):
+                if not _is_pure_literal_expr(head, literal_vars, self.rel_path, self.ctor_aliases):
                     self.has_behavioral_code = True
         elif kw == "for":
             in_idx = next((k for k, t in enumerate(head) if _is_ident(t, "in")), -1)
             if in_idx != -1:
                 it = _unwrap_parens(head[in_idx + 1 :], self.rel_path)
                 self._scan_expr(it, literal_vars, in_conditional=in_conditional)
-                if len(it) == 2 and _is_op(it[0], "[") and _is_op(it[1], "]"):
+                if not it:
                     return close_b + 1
-                rng = _find_lowest_prec_binary_op(it, frozenset({"..", "..="}), self.rel_path)
-                if rng != -1:
-                    lo, hi = _eval_const_scalar(it[:rng], literal_vars, self.rel_path), _eval_const_scalar(it[rng + 1 :], literal_vars, self.rel_path)
-                    if type(lo) is int and type(hi) is int and ((it[rng].text == ".." and lo >= hi) or (it[rng].text == "..=" and lo > hi)):
+                # Reject `std::iter::empty()` / `core::iter::empty()` / `iter::empty()` and empty/literal-none iterators.
+                segs, _ = _parse_leading_path(it, 0)
+                if len(segs) >= 2 and segs[-2:] == ("iter", "empty"):
+                    return close_b + 1
+                if _is_pure_literal_expr(it, literal_vars, self.rel_path, self.ctor_aliases):
+                    if not self._is_known_nonempty_literal_iter(it, literal_vars):
                         return close_b + 1
-                if not _is_pure_literal_expr(it, literal_vars, self.rel_path):
+                else:
+                    rng = _find_lowest_prec_binary_op(it, frozenset({"..", "..="}), self.rel_path)
+                    if rng != -1:
+                        lo = _eval_const_scalar(it[:rng], literal_vars, self.rel_path)
+                        hi = _eval_const_scalar(it[rng + 1 :], literal_vars, self.rel_path)
+                        if type(lo) is int and type(hi) is int and ((it[rng].text == ".." and lo >= hi) or (it[rng].text == "..=" and lo > hi)):
+                            return close_b + 1
                     self.has_behavioral_code = True
 
         lvars = dict(literal_vars)
@@ -1195,18 +1417,21 @@ class _BodyAnalyzer:
 
     def _walk_match(
         self, tokens: Sequence[_ATok], idx: int, literal_vars: dict[str, bool | None], *, in_conditional: bool, is_fn_root: bool = False
-    ) -> int:
+    ) -> tuple[int, bool]:
         open_b = self._find_block_open(tokens, idx + 1)
         if open_b == -1:
-            return len(tokens)
+            return len(tokens), False
         scrut, close_b = tokens[idx + 1 : open_b], _match_delim(tokens, open_b, self.rel_path)
-        self._scan_expr(scrut, literal_vars, in_conditional=in_conditional)
-        scrut_lit = _is_pure_literal_expr(scrut, literal_vars, self.rel_path)
+        if self._scan_expr(scrut, literal_vars, in_conditional=in_conditional):
+            return close_b + 1, True
+        scrut_lit = _is_pure_literal_expr(scrut, literal_vars, self.rel_path, self.ctor_aliases)
         if not scrut_lit:
             self.has_behavioral_code = True
 
         arms = tokens[open_b + 1 : close_b]
         j, m, arm_idx = 0, len(arms), 0
+        saw_irref = False
+        all_div = True
         while j < m:
             k = j
             while k < m and not _is_op(arms[k], "=>"):
@@ -1221,18 +1446,20 @@ class _BodyAnalyzer:
             avars = dict(literal_vars)
             if _is_op(arms[bstart], "{"):
                 bend = _match_delim(arms, bstart, self.rel_path)
-                self._walk_block(arms[bstart + 1 : bend], avars, in_conditional=arm_cond, is_fn_root=is_fn_root)
+                arm_div = self._walk_block(arms[bstart + 1 : bend], avars, in_conditional=arm_cond, is_fn_root=is_fn_root)
                 j = bend + 2 if (bend + 1 < m and _is_op(arms[bend + 1], ",")) else (bend + 1)
             else:
                 e = bstart
                 while e < m and not _is_op(arms[e], ","):
                     e = (_match_delim(arms, e, self.rel_path) + 1) if _is_open(arms[e]) else (e + 1)
-                self._scan_expr(arms[bstart:e], avars, in_conditional=arm_cond, is_tail_return=is_fn_root)
+                arm_div = self._scan_expr(arms[bstart:e], avars, in_conditional=arm_cond, is_tail_return=is_fn_root)
                 j = e + 1
+            all_div = all_div and arm_div
             arm_idx += 1
             if irref:
+                saw_irref = True
                 break
-        return close_b + 1
+        return close_b + 1, (arm_idx > 0 and saw_irref and all_div)
 
     def _walk_block(
         self, tokens: Sequence[_ATok], literal_vars: dict[str, bool | None], *, in_conditional: bool, cond_has_matches: bool = False, is_fn_root: bool
@@ -1269,9 +1496,13 @@ class _BodyAnalyzer:
 
             if _is_ident(tok, "use"):
                 end = self._skip_stmt(tokens, i + 1, semi_only=True)
-                for ln, bound in _parse_use_bound_names(tokens, i + 1, end - 1, self.rel_path):
-                    if bound in _SHADOWABLE_MACROS:
+                for ln, orig, bound, is_std_root in _parse_use_entries(tokens, i + 1, end - 1, self.rel_path):
+                    if bound in _STD_PREFIXES:
                         self.shadowed_macros.append((ln, f"use ... {bound}"))
+                    elif bound in _SHADOWABLE_MACROS and not is_std_root:
+                        self.shadowed_macros.append((ln, f"use ... {bound}"))
+                    if orig in _RESULT_LITERAL_CTORS and bound != orig:
+                        self.ctor_aliases[bound] = orig
                 i = end
                 continue
 
@@ -1288,6 +1519,11 @@ class _BodyAnalyzer:
                 ) or (w == "async" and scan + 1 < n and tokens[scan + 1].kind == "OP" and tokens[scan + 1].text in ("{", "|", "||")):
                     break
                 scan += 2 if (w == "extern" and scan + 1 < n and tokens[scan + 1].kind == "STRING") else 1
+            if scan < n and _is_ident(tokens[scan], "mod") and scan + 1 < n and tokens[scan + 1].kind == "IDENT":
+                if _strip_raw(tokens[scan + 1].text) in _STD_PREFIXES:
+                    self.shadowed_macros.append((tokens[scan + 1].line, f"mod {_strip_raw(tokens[scan + 1].text)}"))
+                i = self._skip_stmt(tokens, scan + 1)
+                continue
             if scan < n and tokens[scan].kind == "IDENT" and tokens[scan].text in ("fn", "mod", "struct", "enum", "trait", "impl", "type", "union", "static"):
                 i = self._skip_stmt(tokens, scan + 1, semi_only=(tokens[scan].text in ("type", "static")))
                 continue
@@ -1297,7 +1533,7 @@ class _BodyAnalyzer:
                     eq = _find_lowest_prec_binary_op(tokens[scan + 1 : end - 1], frozenset({"="}), self.rel_path)
                     if eq != -1:
                         init = tokens[scan + 2 + eq : end - 1]
-                        if _is_pure_literal_expr(init, literal_vars, self.rel_path):
+                        if _is_pure_literal_expr(init, literal_vars, self.rel_path, self.ctor_aliases):
                             literal_vars[tokens[scan + 1].text] = _eval_const_bool(init, literal_vars, self.rel_path)
                 i = end
                 continue
@@ -1313,27 +1549,30 @@ class _BodyAnalyzer:
                         if _is_open(rhs[k]):
                             k = _match_delim(rhs, k, self.rel_path) + 1
                             continue
+                        if _is_ident(rhs[k], "if"):
+                            k = self._skip_if_chain(rhs, k)
+                            continue
                         if _is_ident(rhs[k], "else"):
                             else_idx = k
                             break
                         k += 1
                     init = rhs[:else_idx] if else_idx != -1 else rhs
-                    self._scan_expr(init, literal_vars, in_conditional=in_conditional, cond_has_matches=cond_has_matches)
-                    init_lit = _is_pure_literal_expr(init, literal_vars, self.rel_path)
+                    if self._scan_expr(init, literal_vars, in_conditional=in_conditional, cond_has_matches=cond_has_matches):
+                        return True
+                    init_lit = _is_pure_literal_expr(init, literal_vars, self.rel_path, self.ctor_aliases)
                     if else_idx != -1 and else_idx + 1 < len(rhs) and _is_op(rhs[else_idx + 1], "{"):
                         eclose = _match_delim(rhs, else_idx + 1, self.rel_path)
                         self._walk_block(rhs[else_idx + 2 : eclose], dict(literal_vars), in_conditional=not init_lit, is_fn_root=False)
-                    cidx = _find_lowest_prec_binary_op(pat, frozenset({":"}), self.rel_path)
-                    phead = pat[:cidx] if cidx != -1 else pat
-                    if len(phead) == 1 and phead[0].kind == "IDENT" and phead[0].text != "_":
-                        if init_lit:
-                            literal_vars[phead[0].text] = _eval_const_bool(init, literal_vars, self.rel_path)
+                    names, is_simple = _extract_pattern_idents(pat, self.rel_path)
+                    if init_lit:
+                        if is_simple:
+                            literal_vars[names[0]] = _eval_const_bool(init, literal_vars, self.rel_path)
                         else:
-                            literal_vars.pop(phead[0].text, None)
+                            for nm in names:
+                                literal_vars[nm] = None
                     else:
-                        for pt in phead:
-                            if pt.kind == "IDENT":
-                                literal_vars.pop(pt.text, None)
+                        for nm in names:
+                            literal_vars.pop(nm, None)
                 i = end
                 continue
 
@@ -1348,7 +1587,9 @@ class _BodyAnalyzer:
             if _is_ident(tok, "match"):
                 ob = self._find_block_open(tokens, i + 1)
                 mend = (_match_delim(tokens, ob, self.rel_path) + 1) if ob != -1 else n
-                next_i = self._walk_match(tokens, i, literal_vars, in_conditional=in_conditional, is_fn_root=(is_fn_root and mend == n))
+                next_i, mdiv = self._walk_match(tokens, i, literal_vars, in_conditional=in_conditional, is_fn_root=(is_fn_root and mend == n))
+                if mdiv:
+                    return True
                 i = next_i + int(next_i < n and _is_op(tokens[next_i], ";"))
                 continue
             if tok.kind == "IDENT" and tok.text in ("while", "for", "loop"):
@@ -1387,6 +1628,7 @@ def check_test_body(
     rel_path: str = "<source>",
     base_line: int = 1,
     file_shadowed_macros: Sequence[tuple[int, str]] = (),
+    file_ctor_aliases: dict[str, str] | None = None,
 ) -> AssertionCheckResult:
     """Verify a claiming Rust test body contains at least one non-trivial failure-detecting assertion."""
     if file_shadowed_macros:
@@ -1403,7 +1645,7 @@ def check_test_body(
     if not tokens:
         return AssertionCheckResult(False, "empty_body", f"{rel_path}:{base_line}: claiming test {fn_name!r} has an empty or comment-only body")
 
-    analyzer = _BodyAnalyzer(rel_path=rel_path, returns_result=returns_result)
+    analyzer = _BodyAnalyzer(rel_path=rel_path, returns_result=returns_result, ctor_aliases=file_ctor_aliases)
     try:
         analyzer._walk_block(tokens, {}, in_conditional=False, is_fn_root=True)
     except AssertionStrengthError as exc:
