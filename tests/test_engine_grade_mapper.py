@@ -293,11 +293,43 @@ mod sub {
                 ("on_struct", "// requirement: REQ-KNOWN\nstruct S;\n", "must be attached"),
                 ("eof", "// requirement: REQ-KNOWN\n", "unattached at end of file"),
                 ("dup", "// requirement: REQ-KNOWN\n#[cfg(unix)]\n#[test]\nfn d() {}\n// requirement: REQ-KNOWN\n#[cfg(windows)]\n#[test]\nfn d() {}\n", "duplicate claiming test ID"),
+                (
+                    "shadow_unclaimed",
+                    "#[cfg(test)]\nmod tests {\n// requirement: REQ-KNOWN\n#[cfg(feature = \"off\")]\n#[test]\nfn v() { panic!(); }\n"
+                    "#[cfg(not(feature = \"off\"))]\n#[test]\nfn v() {}\n}\n",
+                    "duplicate claiming test ID",
+                ),
+                (
+                    "shadow_cfg_attr",
+                    "// requirement: REQ-KNOWN\n#[cfg(feature = \"off\")]\n#[test]\nfn v() {}\n"
+                    "#[cfg_attr(not(feature = \"off\"), test)]\nfn v() {}\n",
+                    "duplicate claiming test ID",
+                ),
+                (
+                    "shadow_mod",
+                    "#[cfg(feature = \"off\")]\nmod m { // requirement: REQ-KNOWN\n#[test]\nfn v() {} }\n"
+                    "#[cfg(not(feature = \"off\"))]\nmod m { #[test]\nfn v() {} }\n",
+                    "duplicate claiming test ID",
+                ),
             ]
             for name, src, pat in bad_sources:
                 _write_crate(base / name, "crates/a", "a", {"src/lib.rs": src})
                 with self.assertRaisesRegex(MapperError, pat, msg=name):
                     extract_claims(base / name)
+
+            # Non-claiming #[cfg] helper pairs must not trigger false positives.
+            _write_crate(
+                base / "ok_cfg_helpers",
+                "crates/a",
+                "a",
+                {
+                    "src/lib.rs": (
+                        "#[cfg(unix)]\nfn helper() {}\n#[cfg(windows)]\nfn helper() {}\n"
+                        "// requirement: REQ-KNOWN\n#[test]\nfn real() { helper(); }\n"
+                    )
+                },
+            )
+            self.assertEqual(len(extract_claims(base / "ok_cfg_helpers")), 1)
 
             outside = base / "outside.rs"
             outside.write_text("// requirement: REQ-KNOWN\n#[test]\nfn ext() {}\n", encoding="utf-8")
@@ -309,6 +341,13 @@ mod sub {
             _write_crate(base / "trav", "crates/a", "a", {"src/lib.rs": ""}, extra_toml='[lib]\npath = "../../outside.rs"\n')
             with self.assertRaisesRegex(MapperError, "traverse"):
                 extract_claims(base / "trav")
+
+            _write_crate(base / "bad_bin", "crates/a", "a", {"src/lib.rs": ""})
+            (base / "bad_bin/crates/a/Cargo.toml").write_text(
+                'bin = 123\n[package]\nname = "a"\nversion = "0.1.0"\nedition = "2021"\n', encoding="utf-8"
+            )
+            with self.assertRaisesRegex(MapperError, r"invalid Cargo\.toml"):
+                extract_claims(base / "bad_bin")
 
             for bad_json, pat in (
                 (b'{"rust-suites":{}}\n', "nextest list JSON"),

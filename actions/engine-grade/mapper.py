@@ -421,9 +421,10 @@ def _skip_item(tokens: Sequence[_Tok], idx: int, rel_path: str, *, semi_only: bo
 
 def _parse_rust_claims_in_source(
     source: str, *, rel_path: str, package_name: str, target_kind: str, binary_names: tuple[str, ...], file_mod_parts: tuple[str, ...]
-) -> list[TestClaim]:
+) -> tuple[list[TestClaim], list[tuple[tuple[str, ...], str, int, str]]]:
     tokens = _tokenize_rust(source, rel_path)
     claims: list[TestClaim] = []
+    fn_sites: list[tuple[tuple[str, ...], str, int, str]] = []
 
     def parse_scope(idx: int, mod_stack: tuple[str, ...], expect_brace_end: bool) -> int:
         pending_claims: list[tuple[int, str]] = []
@@ -495,10 +496,13 @@ def _parse_rust_claims_in_source(
                     if name_idx >= len(tokens) or tokens[name_idx].kind != "IDENT":
                         raise MapperError(f"{rel_path}:{fn_line}: expected function identifier after 'fn'")
                     fn_name = tokens[name_idx].text
+                    test_path = "::".join((*file_mod_parts, *mod_stack, fn_name))
+                    cand_ids = tuple(f"{package_name}::{b}${test_path}" for b in binary_names)
+                    if cand_ids:
+                        fn_sites.append((cand_ids, rel_path, fn_line, fn_name))
                     if pending_claims:
                         if not any(p == "test" or p.endswith("::test") for p in pending_attrs):
                             reject_pending(f"is attached to non-test function {fn_name!r} (missing #[test])")
-                        test_path = "::".join((*file_mod_parts, *mod_stack, fn_name))
                         claims.append(
                             TestClaim(
                                 file_path=rel_path,
@@ -507,7 +511,7 @@ def _parse_rust_claims_in_source(
                                 test_path=test_path,
                                 package_name=package_name,
                                 target_kind=target_kind,
-                                candidate_nextest_ids=tuple(f"{package_name}::{b}${test_path}" for b in binary_names),
+                                candidate_nextest_ids=cand_ids,
                                 requirement_ids=tuple(sorted({rid for _, rid in pending_claims})),
                                 ignored_in_source=any(p == "ignore" or p.endswith("::ignore") for p in pending_attrs),
                             )
@@ -529,7 +533,7 @@ def _parse_rust_claims_in_source(
         return idx
 
     parse_scope(0, (), expect_brace_end=False)
-    return claims
+    return claims, fn_sites
 
 
 # --- Cargo target resolution ---
@@ -575,18 +579,27 @@ def _load_cargo_package(pkg_dir: Path, root: Path, cache: dict[Path, _CargoPacka
         cache[pkg_dir] = None
         return None
     pkg_name = pkg["name"].strip()
-    lib_tbl = data.get("lib") if isinstance(data.get("lib"), dict) else {}
+    raw_lib = data.get("lib")
+    if raw_lib is not None and not isinstance(raw_lib, dict):
+        raise MapperError(f"invalid Cargo.toml [lib] table at {manifest}")
+    lib_tbl = raw_lib or {}
     lib_name = str(lib_tbl.get("name") or pkg_name.replace("-", "_"))
     lib_path = _norm_rel_posix(str(lib_tbl.get("path") or "src/lib.rs"), manifest=manifest)
 
     explicit_bins, explicit_tests, main_bin = {}, {}, pkg_name
-    for entry in data.get("bin") or []:
+    raw_bins = data.get("bin")
+    if raw_bins is not None and not isinstance(raw_bins, list):
+        raise MapperError(f"invalid Cargo.toml [[bin]] table at {manifest}")
+    for entry in raw_bins or []:
         if isinstance(entry, dict) and isinstance(entry.get("name"), str):
             bpath = _norm_rel_posix(str(entry.get("path") or f"src/bin/{entry['name']}.rs"), manifest=manifest)
             explicit_bins[bpath] = entry["name"]
             if bpath == "src/main.rs":
                 main_bin = entry["name"]
-    for entry in data.get("test") or []:
+    raw_tests = data.get("test")
+    if raw_tests is not None and not isinstance(raw_tests, list):
+        raise MapperError(f"invalid Cargo.toml [[test]] table at {manifest}")
+    for entry in raw_tests or []:
         if isinstance(entry, dict) and isinstance(entry.get("name"), str):
             tpath = _norm_rel_posix(str(entry.get("path") or f"tests/{entry['name']}.rs"), manifest=manifest)
             explicit_tests[tpath] = entry["name"]
@@ -685,6 +698,7 @@ def extract_claims(candidate_root: str | Path, *, scan_dirs: Sequence[str] = DEF
     root = Path(candidate_root)
     pkg_cache: dict[Path, _CargoPackage | None] = {}
     all_claims: list[TestClaim] = []
+    fn_sites_by_id: dict[str, list[tuple[str, int, str]]] = {}
 
     for rs_path in _walk_rust_files_no_symlinks(root, scan_dirs):
         rel_posix = rs_path.relative_to(root).as_posix()
@@ -696,7 +710,7 @@ def extract_claims(candidate_root: str | Path, *, scan_dirs: Sequence[str] = DEF
 
         pkg = _find_enclosing_package(rs_path, root, pkg_cache)
         if pkg is None:
-            orphan = _parse_rust_claims_in_source(
+            orphan, _ = _parse_rust_claims_in_source(
                 source, rel_path=rel_posix, package_name="", target_kind="orphan", binary_names=(), file_mod_parts=()
             )
             if orphan:
@@ -704,25 +718,25 @@ def extract_claims(candidate_root: str | Path, *, scan_dirs: Sequence[str] = DEF
             continue
 
         target_kind, binary_names, file_mod_parts = _resolve_rust_target(rs_path, pkg)
-        file_claims = _parse_rust_claims_in_source(
+        file_claims, file_fns = _parse_rust_claims_in_source(
             source, rel_path=rel_posix, package_name=pkg.name, target_kind=target_kind, binary_names=binary_names, file_mod_parts=file_mod_parts
         )
         if file_claims and not binary_names:
             raise MapperError(
                 f"{rel_posix}:{file_claims[0].line}: claiming test {file_claims[0].fn_name!r} is not in a compiled Cargo target ({target_kind})"
             )
+        for cand_ids, fpath, fline, fname in file_fns:
+            for nid in cand_ids:
+                fn_sites_by_id.setdefault(nid, []).append((fpath, fline, fname))
         all_claims.extend(file_claims)
 
     all_claims.sort(key=lambda c: (c.file_path, c.line, c.fn_name))
-    seen: dict[str, TestClaim] = {}
     for claim in all_claims:
         for nid in claim.candidate_nextest_ids:
-            if nid in seen:
-                prev = seen[nid]
-                raise MapperError(
-                    f"ambiguous duplicate claiming test ID {nid!r} in {prev.file_path}:{prev.line} and {claim.file_path}:{claim.line}"
-                )
-            seen[nid] = claim
+            sites = fn_sites_by_id.get(nid, ())
+            if len(sites) > 1:
+                locs = ", ".join(f"{fp}:{ln}" for fp, ln, _ in sorted(sites))
+                raise MapperError(f"ambiguous duplicate claiming test ID {nid!r} collides across {locs}")
     return tuple(all_claims)
 
 
