@@ -12,7 +12,7 @@ import stat
 import subprocess
 import sys
 import threading
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence, Union
 
@@ -22,6 +22,7 @@ try:
         client as client_mod,
         mutant_triage as triage_mod,
         principles_lint as lint_mod,
+        privacy as privacy_mod,
         spec as spec_mod,
         telemetry as telemetry_mod,
     )
@@ -30,6 +31,7 @@ except ImportError:  # pragma: no cover - direct sys.path / CLI invocation
     import client as client_mod  # type: ignore[no-redef]
     import mutant_triage as triage_mod  # type: ignore[no-redef]
     import principles_lint as lint_mod  # type: ignore[no-redef]
+    import privacy as privacy_mod  # type: ignore[no-redef]
     import spec as spec_mod  # type: ignore[no-redef]
     import telemetry as telemetry_mod  # type: ignore[no-redef]
 
@@ -46,6 +48,9 @@ DEFAULT_WORKERS = 1
 MAX_WORKERS = 16
 DEFAULT_SHUFFLE_MODE = "reversed"
 VALID_SHUFFLE_MODES = frozenset({"reversed", "cyclic"})
+DEFAULT_L1_LOW_MAX = 0.05
+DEFAULT_L1_HIGH_MIN = 0.20
+DEFAULT_RADAR_TOP_K = 10
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_CONTROLS_DIR = REPO_ROOT / "evals" / "controls"
 DEFAULT_PRIVATE_LOCKBOX_DIR = Path.home() / ".config" / "bouncer-judge" / "private-eval"
@@ -110,6 +115,12 @@ class ShuffleCaseResult:
     decision_flipped: bool
     permutations_tested: int = 1
     flipped_permutations: int = 0
+    shuffled_probabilities: dict[str, float] = field(default_factory=dict)
+    shuffled_packet_hash: str = ""
+    shuffled_serving_model: str = ""
+    shuffled_request_id: str = ""
+    shuffled_retention: str = ""
+    shuffled_input_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -134,6 +145,75 @@ class CaseEvaluation:
     error_code: str | None = None
     diagnostic: str = ""
     shuffle: ShuffleCaseResult | None = None
+    spec_id: str = ""
+    question_spec_hash: str = ""
+    question_id: str = ""
+    retention_header: str = ""
+    request_id: str = ""
+    thresholds_applied: dict[str, Any] = field(default_factory=dict)
+    input_tokens: int = 0
+
+
+@dataclass(frozen=True)
+class SensitivityGroupSummary:
+    tested_count: int
+    flip_count: int
+    flip_rate: float
+    mean_delta_prob_l1: float
+    p50_delta_prob_l1: float
+    p95_delta_prob_l1: float
+    max_delta_prob_l1: float
+    stable_count: int
+    moderate_count: int
+    high_shift_count: int
+
+
+@dataclass(frozen=True)
+class SensitivityStratification:
+    tested_count: int
+    flip_count: int
+    low_max: float
+    high_min: float
+    mean_delta_prob_l1: float
+    p50_delta_prob_l1: float
+    p95_delta_prob_l1: float
+    max_delta_prob_l1: float
+    stable: int
+    moderate: int
+    high_shift: int
+    by_split: dict[str, SensitivityGroupSummary]
+    by_expected_choice: dict[str, SensitivityGroupSummary]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **asdict(self),
+            "by_split": {k: asdict(v) for k, v in sorted(self.by_split.items())},
+            "by_expected_choice": {k: asdict(v) for k, v in sorted(self.by_expected_choice.items())},
+        }
+
+
+@dataclass(frozen=True)
+class TuningRadarEntry:
+    case_id: str
+    category: str
+    split: str
+    tier: str
+    kind: str
+    expected_band: str
+    expected_choice: str | None
+    predicted_band: str
+    predicted_choice: str | None
+    shuffled_band: str
+    shuffled_choice: str | None
+    delta_prob_l1: float
+    decision_flipped: bool
+    permutations_tested: int
+    flipped_permutations: int
+    original_order: tuple[str, ...]
+    shuffled_order: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**asdict(self), "original_order": list(self.original_order), "shuffled_order": list(self.shuffled_order)}
 
 
 @dataclass(frozen=True)
@@ -164,6 +244,9 @@ class SplitMetrics:
     shuffle_flip_rate: float
     max_delta_prob_l1: float
     mean_delta_prob_l1: float
+    p50_delta_prob_l1: float = 0.0
+    p95_delta_prob_l1: float = 0.0
+    high_shift_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -180,8 +263,16 @@ class CalibrationReport:
     overall: SplitMetrics
     per_category: dict[str, SplitMetrics]
     case_results: tuple[CaseEvaluation, ...]
+    sensitivity_stratification: SensitivityStratification | None = None
+    tuning_sensitivity_radar: tuple[TuningRadarEntry, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
+        _assert_tuning_radar_firewall(self.tuning_sensitivity_radar)
+        strat = (
+            self.sensitivity_stratification
+            if self.sensitivity_stratification is not None
+            else compute_sensitivity_stratification(self.case_results)
+        )
         return {
             "passed": self.passed,
             "mode": self.mode,
@@ -194,6 +285,8 @@ class CalibrationReport:
             "failures": list(self.failures),
             "overall": asdict(self.overall),
             "per_category": {k: asdict(v) for k, v in self.per_category.items()},
+            "sensitivity_stratification": strat.to_dict(),
+            "tuning_sensitivity_radar": [e.to_dict() for e in self.tuning_sensitivity_radar],
             "case_summaries": [
                 {
                     "case_id": c.case_id,
@@ -387,6 +480,124 @@ def compute_l1_distance(probs_a: Mapping[str, float], probs_b: Mapping[str, floa
     """Compute L1 distance between two discrete probability distributions."""
     keys = set(probs_a.keys()) | set(probs_b.keys())
     return sum(abs(float(probs_a.get(k, 0.0)) - float(probs_b.get(k, 0.0))) for k in keys)
+
+
+def compute_percentile(values: Sequence[float], q: float) -> float:
+    """Compute linear-interpolated (R-7) quantile q in [0.0, 1.0] over finite numeric values."""
+    if isinstance(q, bool) or not isinstance(q, (int, float)) or not math.isfinite(float(q)) or not (0.0 <= float(q) <= 1.0):
+        raise ValueError(f"q must be a finite float in [0.0, 1.0], got {q!r}")
+    if isinstance(values, (str, bytes, bytearray)) or not isinstance(values, Sequence):
+        raise ValueError("values must be a sequence of finite numbers")
+    if not values:
+        return 0.0
+    clean: list[float] = []
+    for raw in values:
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ValueError(f"percentile value must be numeric, got {raw!r}")
+        try:
+            fv = float(raw)
+        except OverflowError as exc:
+            raise ValueError(f"percentile value overflowed float: {raw!r}") from exc
+        if not math.isfinite(fv):
+            raise ValueError(f"percentile value must be finite, got {raw!r}")
+        clean.append(fv)
+    clean.sort()
+    if len(clean) == 1:
+        return clean[0]
+    pos = float(q) * (len(clean) - 1)
+    lo, hi = math.floor(pos), math.ceil(pos)
+    return clean[lo] if lo == hi else clean[lo] + (pos - lo) * (clean[hi] - clean[lo])
+
+
+def _summarize_sensitivity_group(
+    items: Sequence[CaseEvaluation], *, low_max: float, high_min: float
+) -> SensitivityGroupSummary:
+    shuffles = [r.shuffle for r in items if r.shuffle is not None]
+    count = len(shuffles)
+    if count == 0:
+        return SensitivityGroupSummary(0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0)
+    deltas = [s.delta_prob_l1 for s in shuffles]
+    flips = sum(1 for s in shuffles if s.decision_flipped)
+    high_n = sum(1 for d in deltas if d >= high_min)
+    stable_n = sum(1 for d in deltas if d <= low_max)
+    return SensitivityGroupSummary(
+        tested_count=count, flip_count=flips, flip_rate=flips / count,
+        mean_delta_prob_l1=sum(deltas) / count,
+        p50_delta_prob_l1=compute_percentile(deltas, 0.50),
+        p95_delta_prob_l1=compute_percentile(deltas, 0.95),
+        max_delta_prob_l1=max(deltas),
+        stable_count=stable_n, moderate_count=count - stable_n - high_n, high_shift_count=high_n,
+    )
+
+
+def compute_sensitivity_stratification(
+    results: Sequence[CaseEvaluation],
+    *,
+    low_max: float = DEFAULT_L1_LOW_MAX,
+    high_min: float = DEFAULT_L1_HIGH_MIN,
+) -> SensitivityStratification:
+    """Compute aggregate L1-shift strata, percentiles, and per-split/expected-choice summaries."""
+    for name, raw in (("low_max", low_max), ("high_min", high_min)):
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+            raise ValueError(f"{name} must be a finite float in [0.0, 2.0], got {raw!r}")
+    lo_f, hi_f = float(low_max), float(high_min)
+    if not (0.0 <= lo_f < hi_f <= 2.0):
+        raise ValueError(f"require 0.0 <= low_max < high_min <= 2.0, got low_max={lo_f}, high_min={hi_f}")
+    tested = [r for r in results if r.shuffle is not None]
+    for r in tested:
+        assert r.shuffle is not None
+        d = r.shuffle.delta_prob_l1
+        if isinstance(d, bool) or not isinstance(d, (int, float)) or not math.isfinite(float(d)) or float(d) < 0.0:
+            raise ValueError(f"invalid delta_prob_l1 on case {r.case_id!r}: {d!r}")
+    overall = _summarize_sensitivity_group(tested, low_max=lo_f, high_min=hi_f)
+    by_split: dict[str, list[CaseEvaluation]] = {}
+    by_choice: dict[str, list[CaseEvaluation]] = {}
+    for r in tested:
+        by_split.setdefault(r.split, []).append(r)
+        by_choice.setdefault(r.expected_choice if r.expected_choice is not None else "unspecified", []).append(r)
+    return SensitivityStratification(
+        tested_count=overall.tested_count, flip_count=overall.flip_count, low_max=lo_f, high_min=hi_f,
+        mean_delta_prob_l1=overall.mean_delta_prob_l1, p50_delta_prob_l1=overall.p50_delta_prob_l1,
+        p95_delta_prob_l1=overall.p95_delta_prob_l1, max_delta_prob_l1=overall.max_delta_prob_l1,
+        stable=overall.stable_count, moderate=overall.moderate_count, high_shift=overall.high_shift_count,
+        by_split={k: _summarize_sensitivity_group(v, low_max=lo_f, high_min=hi_f) for k, v in sorted(by_split.items())},
+        by_expected_choice={k: _summarize_sensitivity_group(v, low_max=lo_f, high_min=hi_f) for k, v in sorted(by_choice.items())},
+    )
+
+
+def _assert_tuning_radar_firewall(entries: Sequence[TuningRadarEntry]) -> None:
+    """Fail-closed exit-3 guard: tuning_sensitivity_radar may ONLY contain split=='tuning' & tier=='public'."""
+    for entry in entries:
+        if entry.split != "tuning" or entry.tier != "public":
+            raise PrivateLockboxError(
+                f"3-tier split firewall violation in tuning_sensitivity_radar: "
+                f"case {entry.case_id!r} has split={entry.split!r}, tier={entry.tier!r}"
+            )
+
+
+def build_tuning_sensitivity_radar(
+    results: Sequence[CaseEvaluation], *, top_k: int = DEFAULT_RADAR_TOP_K
+) -> tuple[TuningRadarEntry, ...]:
+    """Return top-K public tuning-only shuffle cases sorted by (decision_flipped desc, delta_prob_l1 desc)."""
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+        raise ValueError(f"top_k must be an integer >= 1, got {top_k!r}")
+    candidates = [
+        TuningRadarEntry(
+            case_id=r.case_id, category=r.category, split=r.split, tier=r.tier, kind=r.kind,
+            expected_band=r.expected_band, expected_choice=r.expected_choice,
+            predicted_band=r.predicted_band, predicted_choice=r.predicted_choice,
+            shuffled_band=r.shuffle.shuffled_band, shuffled_choice=r.shuffle.shuffled_choice,
+            delta_prob_l1=r.shuffle.delta_prob_l1, decision_flipped=r.shuffle.decision_flipped,
+            permutations_tested=r.shuffle.permutations_tested, flipped_permutations=r.shuffle.flipped_permutations,
+            original_order=r.shuffle.original_order, shuffled_order=r.shuffle.shuffled_order,
+        )
+        for r in results
+        if r.split == "tuning" and r.tier == "public" and r.shuffle is not None
+    ]
+    candidates.sort(key=lambda e: (not e.decision_flipped, -e.delta_prob_l1, e.case_id))
+    selected = tuple(candidates[:top_k])
+    _assert_tuning_radar_firewall(selected)
+    return selected
 
 
 def _pearson_r(xs: Sequence[float], ys: Sequence[float]) -> float | None:
@@ -933,9 +1144,16 @@ def _evaluate_noul_case(
         correct=correct,
         packet_hash=cv.packet_sha256,
         probability=agg_prob,
-        probabilities={"yes": agg_prob, "no": 1.0 - agg_prob} if agg_prob is not None else {},
+        probabilities={"yes": agg_prob, "no": max(0.0, min(1.0, 1.0 - agg_prob))} if agg_prob is not None else {},
         error_code=cv.error_code,
         diagnostic=cv.diagnostic,
+        spec_id=cv.spec_id,
+        question_spec_hash=cv.question_spec_hash,
+        question_id=cv.questions[0].question_id if cv.questions else case.category,
+        retention_header=res.retention,
+        request_id=cv.request_id or res.request_id,
+        thresholds_applied=cv.thresholds.to_dict(),
+        input_tokens=int(res.usage.get("input_tokens") or 0),
     )
 
 
@@ -1039,6 +1257,7 @@ def _evaluate_choice_case(
         option_order=default_order,
         thresholds_path=thresholds_path,
         spec_path=spec_path,
+        dual_order=False,
     )
     if res_orig.exit_code == 5:
         if stop_event is not None:
@@ -1068,6 +1287,7 @@ def _evaluate_choice_case(
     worst_rank: tuple[int, float] | None = None
     worst_order: tuple[str, ...] = shuffle_orders[0]
     worst_mv: Any = None
+    worst_res_shuf: Any = None
     worst_delta_l1 = 0.0
 
     for shuf_order, cli_shuf in zip(shuffle_orders, shuf_clients):
@@ -1080,6 +1300,7 @@ def _evaluate_choice_case(
             option_order=shuf_order,
             thresholds_path=thresholds_path,
             spec_path=spec_path,
+            dual_order=False,
         )
         if res_shuf.exit_code == 5:
             if stop_event is not None:
@@ -1116,9 +1337,10 @@ def _evaluate_choice_case(
             worst_rank = rank
             worst_order = shuf_order
             worst_mv = mv_shuf
+            worst_res_shuf = res_shuf
             worst_delta_l1 = delta_l1
 
-    assert worst_mv is not None
+    assert worst_mv is not None and worst_res_shuf is not None
     shuffle_res = ShuffleCaseResult(
         case_id=case.case_id,
         category=case.category,
@@ -1132,6 +1354,12 @@ def _evaluate_choice_case(
         decision_flipped=(flipped_permutations > 0),
         permutations_tested=len(shuffle_orders),
         flipped_permutations=flipped_permutations,
+        shuffled_probabilities=dict(worst_mv.probabilities),
+        shuffled_packet_hash=worst_mv.packet_sha256,
+        shuffled_serving_model=worst_mv.serving_model,
+        shuffled_request_id=worst_mv.request_id,
+        shuffled_retention=worst_res_shuf.retention,
+        shuffled_input_tokens=int(worst_res_shuf.usage.get("input_tokens") or 0),
     )
 
     confident = mv_orig.band != "unsure"
@@ -1141,6 +1369,7 @@ def _evaluate_choice_case(
         mv_orig.serving_model == client_mod.PINNED_SERVING_MODEL
         and all_shuf_model_ok
     )
+    choice_qid = str(qspec.questions[0].get("id") or "classify_surviving_mutant")
     return CaseEvaluation(
         case_id=case.case_id,
         category=case.category,
@@ -1162,6 +1391,13 @@ def _evaluate_choice_case(
         error_code=mv_orig.error_code or first_shuf_error_code,
         diagnostic=mv_orig.diagnostic or first_shuf_diagnostic,
         shuffle=shuffle_res,
+        spec_id=res_orig.spec_id,
+        question_spec_hash=res_orig.question_spec_hash,
+        question_id=choice_qid,
+        retention_header=res_orig.retention,
+        request_id=mv_orig.request_id,
+        thresholds_applied=res_orig.thresholds.to_dict(),
+        input_tokens=int(res_orig.usage.get("input_tokens") or 0),
     )
 
 
@@ -1285,6 +1521,9 @@ def _evaluate_score_case(
         serving_model_ok=(resp.serving_model == client_mod.PINNED_SERVING_MODEL),
         confident=(predicted_band != "unsure"), correct=(predicted_band == case.expected_band),
         packet_hash=pkt_hash, probability=top_prob, probabilities=clean_probs,
+        question_id=qid, retention_header=resp.retention, request_id=resp.request_id,
+        thresholds_applied={"block_max": 0.15, "pass_min": 0.85},
+        input_tokens=int(resp.usage.get("input_tokens") or 0),
     )
 
 
@@ -1353,8 +1592,12 @@ def _summarize_metrics(
     shuf_count = len(shuffles)
     shuf_flips = sum(1 for s in shuffles if s.decision_flipped)
     shuf_rate = (shuf_flips / shuf_count) if shuf_count > 0 else 0.0
-    max_l1 = max((s.delta_prob_l1 for s in shuffles), default=0.0)
-    mean_l1 = (sum(s.delta_prob_l1 for s in shuffles) / shuf_count) if shuf_count > 0 else 0.0
+    l1_values = [s.delta_prob_l1 for s in shuffles]
+    max_l1 = max(l1_values, default=0.0)
+    mean_l1 = (sum(l1_values) / shuf_count) if shuf_count > 0 else 0.0
+    p50_l1 = compute_percentile(l1_values, 0.50) if l1_values else 0.0
+    p95_l1 = compute_percentile(l1_values, 0.95) if l1_values else 0.0
+    high_shift_n = sum(1 for v in l1_values if v >= DEFAULT_L1_HIGH_MIN)
 
     return SplitMetrics(
         total_cases=total,
@@ -1383,7 +1626,121 @@ def _summarize_metrics(
         shuffle_flip_rate=shuf_rate,
         max_delta_prob_l1=max_l1,
         mean_delta_prob_l1=mean_l1,
+        p50_delta_prob_l1=p50_l1,
+        p95_delta_prob_l1=p95_l1,
+        high_shift_count=high_shift_n,
     )
+
+
+def _sanitized_case_metadata(
+    ev: CaseEvaluation,
+    *,
+    shuffle_mode: str,
+    predicted_band: str | None = None,
+    predicted_choice: str | None = None,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "case_id": ev.case_id, "category": ev.category, "split": ev.split, "tier": ev.tier, "kind": ev.kind,
+        "expected_band": ev.expected_band, "expected_choice": ev.expected_choice,
+        "predicted_band": ev.predicted_band if predicted_band is None else predicted_band,
+        "predicted_choice": ev.predicted_choice if predicted_choice is None else predicted_choice,
+        "shuffle_mode": shuffle_mode,
+    }
+    if extra:
+        meta.update(extra)
+    return meta
+
+
+def _emit_calibration_telemetry(
+    telemetry: telemetry_mod.TelemetryWriter,
+    *,
+    mode: str,
+    shuffle_mode: str,
+    bank: ControlBank,
+    results: Sequence[CaseEvaluation],
+    case_map: Mapping[str, ControlCase],
+    spec_meta_by_cat: Mapping[str, tuple[str, str]],
+) -> None:
+    """Emit linked canonical/perturbed inferences.jsonl and controls.jsonl on the main thread."""
+    run_id, exec_mode = f"calibration-{mode}", f"calibration_{mode}"
+
+    for ev in results:
+        case = case_map[ev.case_id]
+        fb_spec_id, fb_spec_hash = spec_meta_by_cat.get(ev.category, (ev.category, ""))
+        spec_id, spec_hash, qid = ev.spec_id or fb_spec_id, ev.question_spec_hash or fb_spec_hash, ev.question_id or ev.category
+        canonical_pred_id = f"cal:{ev.case_id}:canonical"
+
+        if ev.probabilities:
+            telemetry.record_inference(
+                prediction_id=canonical_pred_id, run_id=run_id, packet_hash=ev.packet_hash,
+                spec_id=spec_id, question_spec_hash=spec_hash, question_id=qid, question_type=ev.question_type,
+                serving_model_id=ev.serving_model, retention_header=ev.retention_header, request_id=ev.request_id,
+                probs=ev.probabilities, execution_mode=exec_mode, thresholds_applied=ev.thresholds_applied,
+                hardened_decision=ev.predicted_band, abstained=(ev.predicted_band == "unsure"),
+                latency_ms=0.0, http_status=200, retry_count=0, input_tokens=ev.input_tokens,
+                cost_microcents=ev.input_tokens * checks_mod.MICROCENTS_PER_INPUT_TOKEN,
+                score_levels=case.levels if ev.question_type == "score" and case.levels else None,
+                extra=_sanitized_case_metadata(ev, shuffle_mode=shuffle_mode, extra={"variant": "canonical"}),
+            )
+
+        if ev.shuffle is not None:
+            shuf = ev.shuffle
+            shuffled_pred_id = f"cal:{ev.case_id}:shuffled"
+            if shuf.shuffled_probabilities:
+                telemetry.record_inference(
+                    prediction_id=shuffled_pred_id, run_id=run_id,
+                    packet_hash=shuf.shuffled_packet_hash or ev.packet_hash,
+                    spec_id=spec_id, question_spec_hash=spec_hash, question_id=qid, question_type=ev.question_type,
+                    serving_model_id=shuf.shuffled_serving_model or ev.serving_model,
+                    retention_header=shuf.shuffled_retention or ev.retention_header,
+                    request_id=shuf.shuffled_request_id or f"{ev.request_id}-shuf",
+                    probs=shuf.shuffled_probabilities, execution_mode=exec_mode,
+                    thresholds_applied=ev.thresholds_applied, hardened_decision=shuf.shuffled_band,
+                    abstained=(shuf.shuffled_band == "unsure"), latency_ms=0.0, http_status=200, retry_count=0,
+                    input_tokens=shuf.shuffled_input_tokens,
+                    cost_microcents=shuf.shuffled_input_tokens * checks_mod.MICROCENTS_PER_INPUT_TOKEN,
+                    extra=_sanitized_case_metadata(
+                        ev, shuffle_mode=shuffle_mode, predicted_band=shuf.shuffled_band,
+                        predicted_choice=shuf.shuffled_choice,
+                        extra={"variant": "shuffled", "option_order": list(shuf.shuffled_order)},
+                    ),
+                )
+            pert_payload: dict[str, Any] = (
+                {"op": "reverse_option_order", "order": list(shuf.shuffled_order)}
+                if shuffle_mode == "reversed"
+                else {"op": "cyclic_option_order", "order": list(shuf.shuffled_order), "permutations_tested": shuf.permutations_tested}
+            )
+            pert_hash = hashlib.sha256(json.dumps(pert_payload, sort_keys=True).encode("utf-8")).hexdigest()
+            telemetry.record_control(
+                control_event_id=f"shuffle:{ev.case_id}", prediction_id=shuffled_pred_id,
+                baseline_prediction_id=canonical_pred_id, run_id=run_id, control_kind="option_order_shuffle",
+                perturbation_spec_hash=pert_hash, expected_relation="invariant",
+                delta_prob_l1=shuf.delta_prob_l1, decision_flipped=shuf.decision_flipped,
+                relation_satisfied=(not shuf.decision_flipped),
+                extra=_sanitized_case_metadata(
+                    ev, shuffle_mode=shuffle_mode,
+                    extra={
+                        "shuffled_band": shuf.shuffled_band, "shuffled_choice": shuf.shuffled_choice,
+                        "permutations_tested": shuf.permutations_tested, "flipped_permutations": shuf.flipped_permutations,
+                    },
+                ),
+            )
+
+    ev_by_id = {r.case_id: r for r in results}
+    for case in bank.cases:
+        if case.baseline_case_id and case.baseline_case_id in ev_by_id:
+            base_ev, pert_ev = ev_by_id[case.baseline_case_id], ev_by_id[case.case_id]
+            delta_l1 = compute_l1_distance(base_ev.probabilities, pert_ev.probabilities)
+            flipped = base_ev.predicted_band != pert_ev.predicted_band
+            pert_hash = hashlib.sha256(f"{case.baseline_case_id}->{case.case_id}".encode("utf-8")).hexdigest()
+            telemetry.record_control(
+                control_event_id=f"inv:{case.case_id}", prediction_id=f"cal:{case.case_id}:canonical",
+                baseline_prediction_id=f"cal:{case.baseline_case_id}:canonical", run_id=run_id,
+                control_kind="inv_perturbation", perturbation_spec_hash=pert_hash, expected_relation="invariant",
+                delta_prob_l1=delta_l1, decision_flipped=flipped, relation_satisfied=(not flipped),
+                extra=_sanitized_case_metadata(pert_ev, shuffle_mode=shuffle_mode, extra={"baseline_case_id": base_ev.case_id}),
+            )
 
 
 def evaluate_calibration(
@@ -1405,6 +1762,8 @@ def evaluate_calibration(
     workers: int = DEFAULT_WORKERS,
     shuffle_mode: str = DEFAULT_SHUFFLE_MODE,
     min_category_held_out_binom_lb: float = 0.0,
+    max_l1_shift: float | None = None,
+    radar_top_k: int = DEFAULT_RADAR_TOP_K,
 ) -> CalibrationReport:
     """Run full golden/control calibration, split accounting, and option-order shuffle checks."""
     if mode not in ("offline", "live"):
@@ -1423,12 +1782,25 @@ def evaluate_calibration(
             f"min_category_held_out_binom_lb must be a finite float in [0.0, 1.0], got {min_category_held_out_binom_lb!r}"
         )
     min_cat_ho_lb = float(min_category_held_out_binom_lb)
+    max_l1_limit: float | None = None
+    if max_l1_shift is not None:
+        if (
+            isinstance(max_l1_shift, bool)
+            or not isinstance(max_l1_shift, (int, float))
+            or not math.isfinite(float(max_l1_shift))
+            or not (0.0 <= float(max_l1_shift) <= 2.0)
+        ):
+            raise ValueError(f"max_l1_shift must be a finite float in [0.0, 2.0], got {max_l1_shift!r}")
+        max_l1_limit = float(max_l1_shift)
+    if isinstance(radar_top_k, bool) or not isinstance(radar_top_k, int) or radar_top_k < 1:
+        raise ValueError(f"radar_top_k must be an integer >= 1, got {radar_top_k!r}")
 
     bank = load_control_bank(controls_dir, private_dir=private_dir, repo_roots=repo_roots)
     case_map = {c.case_id: c for c in bank.cases}
 
     # Lint all referenced specs fail-closed before evaluating cases.
     failures: list[str] = []
+    spec_meta_by_cat: dict[str, tuple[str, str]] = {}
     for cat, sref in sorted(bank.spec_refs.items()):
         if cat == triage_mod.CATEGORY_SLOT and mutant_spec_path is not None:
             spath = Path(mutant_spec_path)
@@ -1438,6 +1810,7 @@ def evaluate_calibration(
             spath = Path(sref) if Path(sref).is_absolute() else (REPO_ROOT / sref)
         try:
             qspec = spec_mod.load_spec_file(spath)
+            spec_meta_by_cat[cat] = (qspec.spec_id, qspec.question_spec_hash)
             lint_rep = lint_mod.lint_spec(qspec)
             if not lint_rep.passed:
                 failures.append(f"spec_lint_failed:{cat}:{','.join(v.code for v in lint_rep.violations)}")
@@ -1524,56 +1897,17 @@ def evaluate_calibration(
             raise client_mod.RetentionHardStopError(None)
         results = [item for item in results_by_idx if item is not None]
 
-    # Emit controls telemetry for option-order shuffle and INV perturbation pairs
-    # on the main thread in deterministic bank.cases order.
+    # Emit linked inferences + controls telemetry on the main thread in deterministic bank.cases order.
     if telemetry is not None:
-        for ev in results:
-            if ev.shuffle is not None:
-                shuf = ev.shuffle
-                pert_payload: dict[str, Any] = (
-                    {"op": "reverse_option_order", "order": list(shuf.shuffled_order)}
-                    if shuffle_mode == "reversed"
-                    else {
-                        "op": "cyclic_option_order",
-                        "order": list(shuf.shuffled_order),
-                        "permutations_tested": shuf.permutations_tested,
-                    }
-                )
-                pert_hash = hashlib.sha256(
-                    json.dumps(pert_payload, sort_keys=True).encode("utf-8")
-                ).hexdigest()
-                telemetry.record_control(
-                    control_event_id=f"shuffle:{ev.case_id}",
-                    prediction_id=f"cal:{ev.case_id}:shuffled",
-                    baseline_prediction_id=f"cal:{ev.case_id}:canonical",
-                    run_id=f"calibration-{mode}",
-                    control_kind="option_order_shuffle",
-                    perturbation_spec_hash=pert_hash,
-                    expected_relation="invariant",
-                    delta_prob_l1=shuf.delta_prob_l1,
-                    decision_flipped=shuf.decision_flipped,
-                    relation_satisfied=(not shuf.decision_flipped),
-                )
-        ev_by_id = {r.case_id: r for r in results}
-        for case in bank.cases:
-            if case.baseline_case_id and case.baseline_case_id in ev_by_id:
-                base_ev = ev_by_id[case.baseline_case_id]
-                pert_ev = ev_by_id[case.case_id]
-                delta_l1 = compute_l1_distance(base_ev.probabilities, pert_ev.probabilities)
-                flipped = base_ev.predicted_band != pert_ev.predicted_band
-                pert_hash = hashlib.sha256(f"{case.baseline_case_id}->{case.case_id}".encode("utf-8")).hexdigest()
-                telemetry.record_control(
-                    control_event_id=f"inv:{case.case_id}",
-                    prediction_id=f"cal:{case.case_id}",
-                    baseline_prediction_id=f"cal:{case.baseline_case_id}",
-                    run_id=f"calibration-{mode}",
-                    control_kind="inv_perturbation",
-                    perturbation_spec_hash=pert_hash,
-                    expected_relation="invariant",
-                    delta_prob_l1=delta_l1,
-                    decision_flipped=flipped,
-                    relation_satisfied=(not flipped),
-                )
+        _emit_calibration_telemetry(
+            telemetry,
+            mode=mode,
+            shuffle_mode=shuffle_mode,
+            bank=bank,
+            results=results,
+            case_map=case_map,
+            spec_meta_by_cat=spec_meta_by_cat,
+        )
 
     overall = _summarize_metrics(
         results,
@@ -1618,6 +1952,11 @@ def evaluate_calibration(
             f"shuffle_bias_detected: flip_rate={overall.shuffle_flip_rate:.3f} > {max_shuffle_flip_rate:.3f} "
             f"({overall.shuffle_flip_count}/{overall.shuffle_tested_count})"
         )
+    if max_l1_limit is not None and overall.max_delta_prob_l1 > max_l1_limit:
+        failures.append(
+            f"l1_shift_threshold_exceeded: max_delta_prob_l1={overall.max_delta_prob_l1:.4f} > {max_l1_limit:.4f} "
+            f"(p50={overall.p50_delta_prob_l1:.4f}, p95={overall.p95_delta_prob_l1:.4f}, high_shift={overall.high_shift_count})"
+        )
     if overall.confident_error_rate > max_confident_error_rate:
         failures.append(
             f"confident_error_rate_exceeded: {overall.confident_error_rate:.3f} > {max_confident_error_rate:.3f} "
@@ -1637,6 +1976,9 @@ def evaluate_calibration(
                     f"({sm.held_out_confident_correct}/{sm.held_out_confident_count})"
                 )
 
+    stratification = compute_sensitivity_stratification(results)
+    tuning_radar = build_tuning_sensitivity_radar(results, top_k=radar_top_k)
+
     return CalibrationReport(
         passed=(not failures),
         mode=mode,
@@ -1650,6 +1992,8 @@ def evaluate_calibration(
         overall=overall,
         per_category=per_cat,
         case_results=tuple(results),
+        sensitivity_stratification=stratification,
+        tuning_sensitivity_radar=tuning_radar,
     )
 
 
@@ -1683,6 +2027,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=0.0,
         help="Minimum per-category held-out Clopper-Pearson 95%% binomial lower bound in [0.0, 1.0] (default 0.0)",
     )
+    parser.add_argument(
+        "--max-l1-shift",
+        type=float,
+        default=None,
+        help="Optional maximum allowed worst-case L1 probability shift in [0.0, 2.0] (default None)",
+    )
     parser.add_argument("--report", action="store_true", help="Emit full structured JSON calibration report")
     args = parser.parse_args(argv)
 
@@ -1692,6 +2042,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error(
             f"--min-category-held-out-binom-lb must be a finite float in [0.0, 1.0], got {args.min_category_held_out_binom_lb}"
         )
+    if args.max_l1_shift is not None and (not math.isfinite(args.max_l1_shift) or not (0.0 <= args.max_l1_shift <= 2.0)):
+        parser.error(f"--max-l1-shift must be a finite float in [0.0, 2.0], got {args.max_l1_shift}")
 
     mode = "live" if args.live else "offline"
     try:
@@ -1708,6 +2060,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             workers=args.workers,
             shuffle_mode=args.shuffle_mode,
             min_category_held_out_binom_lb=args.min_category_held_out_binom_lb,
+            max_l1_shift=args.max_l1_shift,
         )
     except PrivateLockboxError as exc:
         print(json.dumps({"ok": False, "error": "private_lockbox_refused", "detail": str(exc)}, sort_keys=True), file=sys.stderr)
@@ -1716,6 +2069,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"ok": False, "error": "control_load_error", "detail": str(exc)}, sort_keys=True), file=sys.stderr)
         return exc.exit_code
     except client_mod.DecisionModelError as exc:
+        print(json.dumps({"ok": False, "error": exc.error_code, "detail": str(exc)}, sort_keys=True), file=sys.stderr)
+        return exc.exit_code
+    except privacy_mod.PrivacyBlockError as exc:
         print(json.dumps({"ok": False, "error": exc.error_code, "detail": str(exc)}, sort_keys=True), file=sys.stderr)
         return exc.exit_code
     except telemetry_mod.TelemetryError as exc:
@@ -1733,6 +2089,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"confident_acc={ov.confident_accuracy:.3f} ({ov.confident_correct}/{ov.confident_count}), "
             f"unsure={ov.unsure_rate:.3f}, binom95_lb={ov.binomial_95_lower_bound:.4f}, "
             f"shuffle_flips={ov.shuffle_flip_count}/{ov.shuffle_tested_count}, "
+            f"l1_shift(p50={ov.p50_delta_prob_l1:.3f},p95={ov.p95_delta_prob_l1:.3f},max={ov.max_delta_prob_l1:.3f}), "
             f"model={','.join(report.observed_serving_models) or 'none'}"
         )
         if report.failures:

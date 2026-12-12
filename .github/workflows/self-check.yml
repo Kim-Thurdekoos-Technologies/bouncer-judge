@@ -25,13 +25,16 @@ jobs:
           persist-credentials: false
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
-          tool: zizmor@1.33.1
-      - name: Install verified actionlint and ensure shellcheck
+          tool: zizmor@1.33.1,shfmt@3.12.0
+      - name: Install verified actionlint and ensure shellcheck and bats
         run: |
           set -euo pipefail
-          if ! command -v shellcheck > /dev/null; then
+          pkgs=()
+          command -v shellcheck > /dev/null || pkgs+=(shellcheck)
+          command -v bats > /dev/null || pkgs+=(bats)
+          if [ "${#pkgs[@]}" -gt 0 ]; then
             sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends shellcheck
+            sudo apt-get install -y -qq --no-install-recommends "${pkgs[@]}"
           fi
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
@@ -58,7 +61,7 @@ jobs:
           set -euo pipefail
           while IFS= read -r py_script; do
             python3 -B -c 'import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"), filename=sys.argv[1])' "$py_script"
-          done < <(find actions tests -type f -name '*.py' ! -path 'actions/judge/files/*' | LC_ALL=C sort)
+          done < <(find actions tests scripts -type f -name '*.py' ! -path 'actions/judge/files/*' | LC_ALL=C sort)
       - name: Lint workflow files with actionlint
         run: actionlint
       - name: Scan workflows with zizmor

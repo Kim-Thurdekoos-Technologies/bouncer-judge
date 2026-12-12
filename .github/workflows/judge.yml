@@ -18,7 +18,50 @@ env:
   CARGO_BUILD_BUILD_DIR: target
 
 jobs:
+  # Zero-execution preflight gate: validates protected files, Cargo/workflow policy, mixed-PR
+  # separation, and epic completeness before any untrusted CI or slice-worker job starts.
+  outer-gate:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      candidate-tree: ${{ steps.candidate-tree.outputs.candidate-tree }}
+    steps:
+      # The files of the change being judged, with full history for base comparisons.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The check files must be the judge's copies
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@63d9b201f47a72533253c85298722b80fcf3f170
+      - name: Enforce static PR guards (mixed-PR and epic-completeness)
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@96c7bfc39ff0d4150cd79b1b0087bb75a0e78c5f
+        with:
+          mode: static
+          event-name: ${{ github.event_name }}
+          repository: ${{ github.repository }}
+          base-sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          pr-number: ${{ github.event.pull_request.number }}
+          pr-head-sha: ${{ github.event.pull_request.head.sha }}
+      - name: Record verified candidate tree hash
+        id: candidate-tree
+        run: |
+          set -euo pipefail
+          if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+            echo "judge: FAIL  working tree is dirty after outer-gate preflight." >&2
+            exit 1
+          fi
+          tree=$(git rev-parse --verify 'HEAD^{tree}')
+          if [[ ! "$tree" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "judge: FAIL  invalid candidate tree hash: $tree" >&2
+            exit 1
+          fi
+          echo "judge: PASS  outer-gate verified candidate tree $tree"
+          printf 'candidate-tree=%s\n' "$tree" >> "$GITHUB_OUTPUT"
+
   checks:
+    needs: [outer-gate]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     permissions:
@@ -29,27 +72,70 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: The check files must be the judge's copies
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@c88247fda0a059c8080d399f000f11c690f4c425
+      - name: Verify checkout matches outer-gate candidate tree
+        env:
+          EXPECTED_TREE: ${{ needs.outer-gate.outputs.candidate-tree }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$EXPECTED_TREE" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "judge: FAIL  missing or invalid outer-gate candidate-tree: $EXPECTED_TREE" >&2
+            exit 1
+          fi
+          actual_tree=$(git rev-parse --verify 'HEAD^{tree}')
+          if [ "$actual_tree" != "$EXPECTED_TREE" ]; then
+            echo "judge: FAIL  checkout tree $actual_tree does not match outer-gate candidate-tree $EXPECTED_TREE" >&2
+            exit 1
+          fi
+          if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+            echo "judge: FAIL  checkout working tree is dirty before execution." >&2
+            exit 1
+          fi
+          echo "judge: PASS  verified candidate tree $actual_tree"
       - name: Install the toolchain named in rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
-          tool: cargo-nextest@0.9.152,cargo-deny@0.22.3,typos@1.53.0
+          tool: cargo-nextest@0.9.152,cargo-deny@0.22.3,typos@1.53.0,shfmt@3.12.0
+      - name: Ensure bats is installed
+        run: |
+          set -euo pipefail
+          if ! command -v bats > /dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends bats
+          fi
       - name: Download every dependency named in Cargo.lock
         run: cargo fetch --locked
-      - name: Enforce mixed-PR, epic-completeness, and deleted/ignored test guards
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@ed568069527457894b22275bd3167f8bd33f67dd
+      - name: Enforce deleted/ignored test ledger guard
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@96c7bfc39ff0d4150cd79b1b0087bb75a0e78c5f
+        with:
+          mode: test-ledger
+          event-name: ${{ github.event_name }}
+          repository: ${{ github.repository }}
+          base-sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          pr-number: ${{ github.event.pull_request.number }}
+          pr-head-sha: ${{ github.event.pull_request.head.sha }}
+      - name: Prepare Bats JUnit output directory
+        id: bats-junit
+        run: |
+          set -euo pipefail
+          junit_dir=$(mktemp -d "${RUNNER_TEMP}/bats-junit-XXXXXX")
+          printf 'dir=%s\n' "$junit_dir" >> "$GITHUB_OUTPUT"
+      # --force: a result file inside the change is never taken as a pass.
+      - name: Run the checks
+        env:
+          BOUNCER_BATS_JUNIT_DIR: ${{ steps.bats-junit.outputs.dir }}
+        run: scripts/ci.sh --force
+      - name: Verify Bats JUnit execution against base and head test ledgers
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@96c7bfc39ff0d4150cd79b1b0087bb75a0e78c5f
         with:
           event-name: ${{ github.event_name }}
           repository: ${{ github.repository }}
           base-sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           pr-number: ${{ github.event.pull_request.number }}
           pr-head-sha: ${{ github.event.pull_request.head.sha }}
-      # --force: a result file inside the change is never taken as a pass.
-      - name: Run the checks
-        run: scripts/ci.sh --force
+          mode: bats-junit
+          bats-junit-dir: ${{ steps.bats-junit.outputs.dir }}
       - name: Print the output of the steps that failed
         if: failure()
         run: scripts/status.sh || true
@@ -73,6 +159,7 @@ jobs:
   # no private negative controls, and no verdict storage access. Uses ubuntu-24.04 so prebuilt
   # verified cargo-mutants + cargo-nextest binaries install cleanly via taiki-e/install-action.
   slice-worker:
+    needs: [outer-gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -85,6 +172,25 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Verify checkout matches outer-gate candidate tree
+        env:
+          EXPECTED_TREE: ${{ needs.outer-gate.outputs.candidate-tree }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$EXPECTED_TREE" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "judge: FAIL  missing or invalid outer-gate candidate-tree: $EXPECTED_TREE" >&2
+            exit 1
+          fi
+          actual_tree=$(git rev-parse --verify 'HEAD^{tree}')
+          if [ "$actual_tree" != "$EXPECTED_TREE" ]; then
+            echo "judge: FAIL  checkout tree $actual_tree does not match outer-gate candidate-tree $EXPECTED_TREE" >&2
+            exit 1
+          fi
+          if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+            echo "judge: FAIL  checkout working tree is dirty before execution." >&2
+            exit 1
+          fi
+          echo "judge: PASS  verified candidate tree $actual_tree"
       - name: Install the toolchain named in rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -95,7 +201,7 @@ jobs:
         run: cargo fetch --locked
       - name: Collect isolated slice test evidence
         id: collect
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-worker@7be32acc4e07983246ef9ce9487cbfd86450096b
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-worker@ed568069527457894b22275bd3167f8bd33f67dd
         with:
           base-sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           pr-head-sha: ${{ github.event.pull_request.head.sha }}
@@ -127,7 +233,7 @@ jobs:
           name: slice-worker-evidence
           path: ${{ runner.temp }}/slice-worker-in
       - name: Verify slice provenance, authorization, and strength
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-verdict@7be32acc4e07983246ef9ce9487cbfd86450096b
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/slice-verdict@573367ce26c0b9f8476e55cf1e78efc9c6011f49
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
@@ -153,7 +259,7 @@ jobs:
   # The one result. In bouncer it shows as "judge / verdict".
   verdict:
     if: always()
-    needs: [checks, workflows, slice-worker, slice-verdict]
+    needs: [outer-gate, checks, workflows, slice-worker, slice-verdict]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 2
     permissions: {}
@@ -163,6 +269,7 @@ jobs:
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
           echo "results: $RESULTS"
+          [ -n "$RESULTS" ] || exit 1
           for result in $RESULTS; do
             [ "$result" = success ] || exit 1
           done
@@ -191,7 +298,7 @@ jobs:
           name: slice-verdict-public-summary
           path: ${{ runner.temp }}/slice-public-verdict
       - name: Evaluate decision-model checks and publish Check Runs
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/decision-model@67dc2c4b50a8716d7e51abcb360e2d7a14a0c811
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/decision-model@ba22e4706569aab9b186ca0cc6c0873cca5a8943
         env:
           FASTINO_API_KEY: ${{ secrets.FASTINO_API_KEY }}
           GITHUB_TOKEN: ${{ github.token }}

@@ -20,7 +20,8 @@
     },
     "mutant-triage": {
       "block_max": 0.15,
-      "pass_min": 0.85
+      "pass_min": 0.85,
+      "max_l1_shift": 0.20
     }
   }
 }

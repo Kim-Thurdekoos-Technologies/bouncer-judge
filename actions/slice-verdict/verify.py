@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -55,6 +56,9 @@ from trial_matrix import (  # noqa: E402
 ISSUE_SYNC_PRE = "_This text is kept in `"
 ISSUE_SYNC_POST = "` on `main`. An edit made here is overwritten._"
 SLICE_PATH_RE = re.compile(r"^issues/[a-z0-9][a-z0-9-]*/[0-9]{2}-[a-z0-9][a-z0-9-]*\.md$")
+MAIN_CLOSES_SLICE_RE = re.compile(r"^[ \t]*Closes-slice:[ \t]*(\S+)[ \t]*\r?$", re.MULTILINE)
+MAIN_HISTORY_MAX_PAGES = 10
+VERDICTS_ALLOWED_KEYS = frozenset({"schema_version", "verdicts", "completed_slices"})
 
 
 def _extract_issue_source_path(body: str) -> str:
@@ -366,21 +370,118 @@ def _gh_api_json(path: str, token: str) -> Any:
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             return json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+    ) as exc:
         raise VerdictError(f"GitHub API outage or error on {path}: {exc}") from exc
 
 
 def _gh_api_paginated(path: str, token: str, max_pages: int = 10) -> list[Any]:
+    if max_pages < 1:
+        raise VerdictError(f"max_pages must be >= 1, got {max_pages}")
     sep = "&" if "?" in path else "?"
     out: list[Any] = []
     for page in range(1, max_pages + 1):
         chunk = _gh_api_json(f"{path}{sep}per_page=100&page={page}", token)
-        if not isinstance(chunk, list) or not chunk:
+        if not isinstance(chunk, list):
+            raise VerdictError(f"GitHub API returned non-list payload on {path}")
+        if not chunk:
             break
         out.extend(chunk)
         if len(chunk) < 100:
             break
     return out
+
+
+def load_verdicts_completed_slices(verdicts_path: Path) -> list[str]:
+    """Load and strictly validate completed_slices from policy/verdicts.json (fail closed)."""
+    try:
+        raw = json.loads(verdicts_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise VerdictError(f"unreadable or invalid verdicts policy: {exc}") from exc
+
+    if not isinstance(raw, dict):
+        raise VerdictError("verdicts policy must be a JSON object")
+
+    unknown_keys = sorted(set(raw.keys()) - VERDICTS_ALLOWED_KEYS)
+    if unknown_keys:
+        raise VerdictError(f"verdicts policy contains unexpected keys: {unknown_keys}")
+
+    schema_version = raw.get("schema_version")
+    if type(schema_version) is not int or schema_version != 1:
+        raise VerdictError(f"verdicts policy has unsupported schema_version: {schema_version!r}")
+
+    if "verdicts" in raw:
+        verdicts_list = raw["verdicts"]
+        if not isinstance(verdicts_list, list):
+            raise VerdictError("verdicts policy field 'verdicts' must be a list")
+        for idx, entry in enumerate(verdicts_list):
+            if not isinstance(entry, dict):
+                raise VerdictError(f"verdicts policy entry at index {idx} must be an object")
+            if "slice_path" in entry:
+                sp = entry["slice_path"]
+                if not isinstance(sp, str) or not SLICE_PATH_RE.fullmatch(sp):
+                    raise VerdictError(f"verdicts policy entry {idx} has invalid slice_path: {sp!r}")
+
+    if "completed_slices" not in raw:
+        return []
+
+    raw_completed = raw["completed_slices"]
+    if not isinstance(raw_completed, list):
+        raise VerdictError("verdicts policy field 'completed_slices' must be a list")
+
+    completed: set[str] = set()
+    for idx, item in enumerate(raw_completed):
+        if not isinstance(item, str) or not SLICE_PATH_RE.fullmatch(item):
+            raise VerdictError(
+                f"verdicts policy completed_slices[{idx}] is not a valid slice path: {item!r}"
+            )
+        completed.add(item)
+    return sorted(completed)
+
+
+def collect_main_completed_slices(
+    *,
+    repo: str,
+    main_sha: str,
+    token: str,
+    exclude_shas: set[str] | None = None,
+    max_pages: int = MAIN_HISTORY_MAX_PAGES,
+) -> list[str]:
+    """Collect valid Closes-slice paths landed on main via paginated, bounded GitHub API calls."""
+    if not isinstance(main_sha, str) or not main_sha.strip():
+        raise VerdictError("main_sha must be a non-empty commit SHA")
+
+    commits = _gh_api_paginated(f"/repos/{repo}/commits?sha={main_sha}", token, max_pages=max_pages)
+    if not commits:
+        raise VerdictError(f"GitHub API returned no commits for main ref {main_sha}")
+
+    excluded = {s.strip() for s in (exclude_shas or set()) if s and s.strip()}
+    completed: set[str] = set()
+    for idx, commit_obj in enumerate(commits):
+        if not isinstance(commit_obj, dict):
+            raise VerdictError(f"GitHub API returned malformed commit at index {idx}")
+        sha = commit_obj.get("sha")
+        if not isinstance(sha, str) or not sha.strip():
+            raise VerdictError(f"GitHub API commit at index {idx} missing valid sha")
+        commit_meta = commit_obj.get("commit")
+        if not isinstance(commit_meta, dict):
+            raise VerdictError(f"GitHub API commit {sha} missing commit metadata")
+        message = commit_meta.get("message")
+        if not isinstance(message, str):
+            raise VerdictError(f"GitHub API commit {sha} missing string message")
+        if sha.strip() in excluded:
+            continue
+        for match in MAIN_CLOSES_SLICE_RE.finditer(message):
+            candidate = match.group(1)
+            if SLICE_PATH_RE.fullmatch(candidate):
+                completed.add(candidate)
+    return sorted(completed)
 
 
 def _load_live_context(args: argparse.Namespace, ev_path: Path) -> dict[str, Any]:
@@ -393,19 +494,34 @@ def _load_live_context(args: argparse.Namespace, ev_path: Path) -> dict[str, Any
     event_name = args.event_name
 
     commit_obj = _gh_api_json(f"/repos/{repo}/git/commits/{head_sha}", token)
-    authoritative_tree = str(commit_obj.get("tree", {}).get("sha", ""))
+    tree_obj = commit_obj.get("tree") if isinstance(commit_obj, dict) else None
+    authoritative_tree = str(tree_obj.get("sha", "")).strip() if isinstance(tree_obj, dict) else ""
     if not authoritative_tree:
         raise VerdictError("GitHub API returned no tree SHA for head commit")
 
     main_ref = _gh_api_json(f"/repos/{repo}/git/ref/heads/main", token)
-    main_sha = str(main_ref.get("object", {}).get("sha", ""))
+    ref_obj = main_ref.get("object") if isinstance(main_ref, dict) else None
+    main_sha = str(ref_obj.get("sha", "")).strip() if isinstance(ref_obj, dict) else ""
+    if not main_sha:
+        raise VerdictError("GitHub API returned no SHA for refs/heads/main")
 
     policy_assign = json.loads((POLICY_DIR / "assignments.json").read_text(encoding="utf-8"))
-    policy_verdicts = json.loads((POLICY_DIR / "verdicts.json").read_text(encoding="utf-8"))
+    verdicts_completed = load_verdicts_completed_slices(POLICY_DIR / "verdicts.json")
     policy_records = json.loads((POLICY_DIR / "trial-records.json").read_text(encoding="utf-8"))
+
+    completed_slices: set[str] = set(verdicts_completed)
+    if event_name in ("pull_request", "merge_group"):
+        completed_slices.update(
+            collect_main_completed_slices(
+                repo=repo,
+                main_sha=main_sha,
+                token=token,
+            )
+        )
+
     judge_policy = {
         **policy_assign,
-        "completed_slices": list(policy_verdicts.get("completed_slices", [])),
+        "completed_slices": sorted(completed_slices),
         "qualified_judge_revision": str(policy_records.get("qualified_judge_revision", "")),
     }
 

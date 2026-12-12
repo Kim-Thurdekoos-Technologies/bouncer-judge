@@ -5,7 +5,7 @@ cd "$(git rev-parse --show-toplevel)"
 
 git config core.hooksPath .githooks
 
-required=(bash python3 shellcheck actionlint zizmor gitleaks jq gh git tmux flock just)
+required=(bash python3 shellcheck shfmt bats actionlint zizmor gitleaks jq gh git tmux flock just)
 missing=()
 for tool in "${required[@]}"; do
   command -v "$tool" > /dev/null 2>&1 || missing+=("$tool")
