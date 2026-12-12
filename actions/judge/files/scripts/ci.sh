@@ -29,14 +29,61 @@ steps=(
   "test|cargo nextest run --workspace --locked --profile ci"
   "doctest|cargo test --workspace --doc --locked"
   "deny|cargo deny --offline check bans licenses sources"
-  "guards|scripts/tests/guards.sh"
-  "agent|scripts/tests/agent.sh"
-  "stack|scripts/tests/stack.sh"
-  "tree-hash|scripts/tests/tree-hash.sh"
-  "issue-check|scripts/tests/issue-check.sh"
-  "issue-sync|scripts/tests/issue-sync.sh"
+  "guards|shell_suite:guards"
+  "agent|shell_suite:agent"
+  "stack|shell_suite:stack"
+  "tree-hash|shell_suite:tree-hash"
+  "issue-check|shell_suite:issue-check"
+  "issue-sync|shell_suite:issue-sync"
+  "project-board-sync|shell_suite:project-board-sync"
   "issues|scripts/issue-check.sh"
 )
+
+run_shell_suite() {
+  local name=$1 suite stem rc=0
+  if [ -f "scripts/tests/$name.bats" ] && [ -f "scripts/tests/$name.sh" ]; then
+    echo "ci: ambiguous test suite for $name (both .bats and .sh exist)" >&2
+    return 1
+  fi
+  if [ "$name" = guards ]; then
+    local guards_bats=() guards_sh=()
+    while IFS= read -r suite; do
+      [ -n "$suite" ] && guards_bats+=("$suite")
+    done < <(find scripts/tests -maxdepth 1 -type f -name 'guards-*.bats' 2>/dev/null | LC_ALL=C sort)
+    while IFS= read -r suite; do
+      [ -n "$suite" ] && guards_sh+=("$suite")
+    done < <(find scripts/tests -maxdepth 1 -type f -name 'guards-*.sh' 2>/dev/null | LC_ALL=C sort)
+    if [ -f "scripts/tests/guards.bats" ] && { [ "${#guards_bats[@]}" -gt 0 ] || [ "${#guards_sh[@]}" -gt 0 ]; }; then
+      echo "ci: ambiguous guards suites (guards.bats cannot coexist with guards-*.bats/guards-*.sh)" >&2
+      return 1
+    fi
+    if [ "${#guards_bats[@]}" -gt 0 ]; then
+      if [ -f "scripts/tests/guards.sh" ] || [ "${#guards_sh[@]}" -gt 0 ]; then
+        echo "ci: ambiguous guards suites (guards-*.bats cannot coexist with guards.sh/guards-*.sh)" >&2
+        return 1
+      fi
+      for suite in "${guards_bats[@]}"; do
+        stem=$(basename "$suite" .bats)
+        mkdir -p "$junit_dir/$stem"
+        if ! env -u BOUNCER_BATS_JUNIT_DIR bats --formatter tap --report-formatter junit --output "$junit_dir/$stem" "$suite"; then
+          rc=1
+        fi
+      done
+      return "$rc"
+    fi
+  fi
+  if [ -f "scripts/tests/$name.bats" ]; then
+    mkdir -p "$junit_dir/$name"
+    env -u BOUNCER_BATS_JUNIT_DIR bats --formatter tap --report-formatter junit --output "$junit_dir/$name" "scripts/tests/$name.bats"
+    return $?
+  fi
+  if [ -f "scripts/tests/$name.sh" ]; then
+    "scripts/tests/$name.sh"
+    return $?
+  fi
+  echo "ci: missing test suite for $name" >&2
+  return 1
+}
 
 export CARGO_TERM_COLOR=never NO_COLOR=1
 
@@ -54,14 +101,25 @@ work=".bouncer-dev/ci/.run-$tree-$$"
 trap 'rm -rf "$work"' EXIT
 rm -rf "$work"
 mkdir -p "$work"
+if [ -n "${BOUNCER_BATS_JUNIT_DIR:-}" ]; then
+  junit_dir="$BOUNCER_BATS_JUNIT_DIR"
+else
+  junit_dir="$work/junit"
+fi
+unset BOUNCER_BATS_JUNIT_DIR
 : > "$work/steps.tsv"
 failed=0
 for step in "${steps[@]}"; do
   name=${step%%|*}
   cmd=${step#*|}
   start=$(date +%s)
-  bash -c "$cmd" > "$work/$name.log" 2>&1
-  code=$?
+  if [[ "$cmd" == shell_suite:* ]]; then
+    run_shell_suite "${cmd#shell_suite:}" > "$work/$name.log" 2>&1
+    code=$?
+  else
+    bash -c "$cmd" > "$work/$name.log" 2>&1
+    code=$?
+  fi
   secs=$(( $(date +%s) - start ))
   printf '%s\t%s\t%s\t%s\n' "$name" "$code" "$secs" "$cmd" >> "$work/steps.tsv"
   if [ "$code" = 0 ]; then

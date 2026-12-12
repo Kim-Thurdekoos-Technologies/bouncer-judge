@@ -34,7 +34,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: The check files must be the judge's copies
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@c88247fda0a059c8080d399f000f11c690f4c425
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@63d9b201f47a72533253c85298722b80fcf3f170
       - name: Enforce static PR guards (mixed-PR and epic-completeness)
         uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@96c7bfc39ff0d4150cd79b1b0087bb75a0e78c5f
         with:
@@ -97,6 +97,13 @@ jobs:
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-nextest@0.9.152,cargo-deny@0.22.3,typos@1.53.0,shfmt@3.12.0
+      - name: Ensure bats is installed
+        run: |
+          set -euo pipefail
+          if ! command -v bats > /dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends bats
+          fi
       - name: Download every dependency named in Cargo.lock
         run: cargo fetch --locked
       - name: Enforce deleted/ignored test ledger guard
@@ -108,9 +115,27 @@ jobs:
           base-sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           pr-number: ${{ github.event.pull_request.number }}
           pr-head-sha: ${{ github.event.pull_request.head.sha }}
+      - name: Prepare Bats JUnit output directory
+        id: bats-junit
+        run: |
+          set -euo pipefail
+          junit_dir=$(mktemp -d "${RUNNER_TEMP}/bats-junit-XXXXXX")
+          printf 'dir=%s\n' "$junit_dir" >> "$GITHUB_OUTPUT"
       # --force: a result file inside the change is never taken as a pass.
       - name: Run the checks
+        env:
+          BOUNCER_BATS_JUNIT_DIR: ${{ steps.bats-junit.outputs.dir }}
         run: scripts/ci.sh --force
+      - name: Verify Bats JUnit execution against base and head test ledgers
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/pr-guards@96c7bfc39ff0d4150cd79b1b0087bb75a0e78c5f
+        with:
+          event-name: ${{ github.event_name }}
+          repository: ${{ github.repository }}
+          base-sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          pr-number: ${{ github.event.pull_request.number }}
+          pr-head-sha: ${{ github.event.pull_request.head.sha }}
+          mode: bats-junit
+          bats-junit-dir: ${{ steps.bats-junit.outputs.dir }}
       - name: Print the output of the steps that failed
         if: failure()
         run: scripts/status.sh || true
