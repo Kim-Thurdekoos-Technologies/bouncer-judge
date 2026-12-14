@@ -135,6 +135,14 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("dead_nested_add_panic", 'let _ = 1 + panic!("boom"); assert!(engine::ok());'),
             ("dead_short_circuit_false_and", 'let _ = false && { assert!(engine::ok()); true };'),
             ("dead_short_circuit_true_or", 'let _ = true || { assert!(engine::ok()); true };'),
+            # Fresh Review Round 1: cfg skipper, irrefutable if-let / let-else, loop/while-true panic.
+            ("dead_cfg_if_else", '#[cfg(any())]\nif true {} else { assert!(engine::ok()); }'),
+            ("dead_cfg_let_add_blocks", '#[cfg(any())]\nlet _ = { 1 } + { assert!(engine::ok()); 2 };'),
+            ("dead_cfg_expr_add_blocks", '#[cfg(any())]\n{ 1 } + { assert!(engine::ok()); 2 };'),
+            ("dead_irref_if_let_else", '#[allow(irrefutable_let_patterns)]\nif let _ = engine::ok() {} else { panic!("dead"); }'),
+            ("dead_irref_let_else", '#[allow(irrefutable_let_patterns)]\nlet _ = engine::ok() else { panic!("dead"); };'),
+            ("uncond_loop_panic", 'loop { panic!("always"); }'),
+            ("uncond_while_true_panic", 'while true { panic!("always"); }'),
         ]
         for name, body in cases:
             res = check_test_body(body, fn_name=name)
@@ -212,6 +220,11 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("lit_match_reassign_taut", "let mut x = false; match 1 { 1 => { x = true; }, _ => {} } assert!(x);"),
             ("dead_if_false_expr_mut_taut", "let mut x = false; let _ = if false { x = true; 1 } else { 2 }; assert!(x);"),
             ("mut_in_assert_rhs_taut", "let mut x = 1; assert_eq!(x, { x = 2; 1 });"),
+            ("uncalled_closure_mut_taut", "let mut x = false; let _f = || { x = true; }; assert!(x);"),
+            ("some_closure_mut_taut", "let mut x = false; let _ = Some(|| { x = true; }); assert!(x);"),
+            ("unused_mut_ref_alias_taut", "let mut x = 0; let r = &mut x; assert_eq!(x, 0);"),
+            ("wild_mut_ref_taut", "let mut x = 0; let _ = &mut x; assert_eq!(x, 0);"),
+            ("hex_f32_suffix_not_stripped", "assert!(0x1f32 == 0x1f32);"),
         ]
         for name, body in cases:
             res = check_test_body(body, fn_name=name)
@@ -236,6 +249,8 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("sp_type_alias_ok", 'type R = Result<(), ()>; let _ = R::Ok(()); panic!("always");', "tautological_assertion"),
             ("sp_some_is_some", 'let _ = Some(1).is_some(); panic!("always");', "tautological_assertion"),
             ("sp_lit_iter_panic", 'let cases = ["a"]; for _ in cases.iter() { panic!("always"); }', "tautological_assertion"),
+            ("sp_loop_panic", 'loop { panic!("always"); }', "tautological_assertion"),
+            ("sp_while_true_panic", 'while true { panic!("always"); }', "tautological_assertion"),
         ]
         for name, body, expected_status in bad:
             res = check_test_body(body, attrs=("#[should_panic]",), fn_name=name)
@@ -280,6 +295,12 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("res_try_ok_expr", "Ok(engine::run())?; Ok(())", "tautological_assertion"),
             ("res_try_r_ok_expr", "type R = Result<i32, ()>; R::Ok(engine::run())?; Ok(())", "tautological_assertion"),
             ("res_try_ufcs_ok_expr", "<Result<i32, ()>>::Ok(engine::run())?; Ok(())", "tautological_assertion"),
+            ("res_try_nested_ok_tail", "Ok(Ok::<(), ()>(()))?", "tautological_assertion"),
+            ("res_return_if_both_ok", "return if engine::ok() { Ok(()) } else { Ok(()) };", "no_assertion"),
+            ("res_return_match_both_ok", "return match engine::run() { Ok(_) => Ok(()), Err(_) => Ok(()) };", "no_assertion"),
+            ("res_tail_unsafe_ok", "unsafe { Ok(()) }", "no_assertion"),
+            ("res_tail_block_ok", "{ Ok(()) }", "no_assertion"),
+            ("res_lit_match_try", "match 1 { _ => Ok::<(), String>(()) }?; Ok(())", "tautological_assertion"),
         ]
         for name, body, expected_status in bad:
             res = check_test_body(body, sig_source=sig, fn_name=name)
@@ -294,6 +315,10 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("res_tail_if_err", 'if engine::ok() { Ok(()) } else { Err("fail".into()) }', sig),
             ("res_tail_match_err", "match engine::run() { Ok(_) => Ok(()), Err(e) => Err(e) }", sig),
             ("res_let_else_err", 'let Ok(_) = engine::run() else { return Err("bad".into()); }; Ok(())', sig),
+            ("res_tail_unsafe_propagate", "unsafe { engine::check_ffi() }", "() -> Result<(), String>"),
+            ("res_tail_block_propagate", "{ engine::check_ffi() }", "() -> Result<(), String>"),
+            ("res_return_if_err", 'return if engine::ok() { Ok(()) } else { Err("fail".into()) };', sig),
+            ("res_stmt_match_try", "match engine::run() { Ok(v) => Ok(v), Err(e) => Err(e) }?; Ok(())", "() -> Result<(), String>"),
         ]
         for name, body, s in good:
             res = check_test_body(body, sig_source=s, fn_name=name)
@@ -339,6 +364,10 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("turbofish_const_generic_call", "assert_eq!(Foo::<{ 1 < 2 }>::bar(), 1);"),
             ("lit_match_live_arm", "match 1 { 1 => assert!(engine::ok()), _ => {} }"),
             ("lit_let_else_live_no_match", "let Some(_) = None::<i32> else { assert!(engine::ok()); return; };"),
+            ("callback_closure_mut_var", "let mut called = false; engine::on_event(|| { called = true; }); assert!(called);"),
+            ("for_each_closure_mut_var", "let mut count = 0; items.iter().for_each(|_| { count += 1; }); assert_eq!(count, 3);"),
+            ("mut_ref_local_alias_call", "let mut x = 0; let r = &mut x; engine::fill(r); assert_eq!(x, 5);"),
+            ("loop_conditional_panic", 'loop { if engine::done() { break; } if engine::bad() { panic!("bad"); } }'),
         ]
         for name, body in good:
             res = check_test_body(body, fn_name=name)

@@ -674,16 +674,30 @@ mod sub {
                         "fn real_const_generic() where Guard<{ 1 < 2 }>: Sized {\n"
                         "    assert!(real_check());\n"
                         "}\n"
+                        "\n"
+                        "macro_rules! Unit { ($($t:tt)*) => { () }; }\n"
+                        "// requirement: REQ-MACRO-SPOOF\n"
+                        "#[test]\n"
+                        "fn macro_ret_spoof() -> Unit! { assert!(real_check()); } {}\n"
+                        "\n"
+                        "// requirement: REQ-NEVER-OK\n"
+                        "#[test]\n"
+                        "fn never_ret_ok() -> ! {\n"
+                        "    assert!(real_check());\n"
+                        "    loop {}\n"
+                        "}\n"
                     )
                 },
             )
             claims = {c.fn_name: c for c in extract_claims(repo)}
-            self.assertEqual(set(claims), {"empty_spoof", "real_const_generic"})
-            self.assertIsNotNone(claims["empty_spoof"].assertion_check)
-            self.assertFalse(claims["empty_spoof"].assertion_check.passed)
-            self.assertEqual(claims["empty_spoof"].assertion_check.status, "empty_body")
-            self.assertIsNotNone(claims["real_const_generic"].assertion_check)
-            self.assertTrue(claims["real_const_generic"].assertion_check.passed)
+            self.assertEqual(set(claims), {"empty_spoof", "real_const_generic", "macro_ret_spoof", "never_ret_ok"})
+            for bad_fn in ("empty_spoof", "macro_ret_spoof"):
+                self.assertIsNotNone(claims[bad_fn].assertion_check, msg=bad_fn)
+                self.assertFalse(claims[bad_fn].assertion_check.passed, msg=bad_fn)
+                self.assertEqual(claims[bad_fn].assertion_check.status, "empty_body", msg=bad_fn)
+            for ok_fn in ("real_const_generic", "never_ret_ok"):
+                self.assertIsNotNone(claims[ok_fn].assertion_check, msg=ok_fn)
+                self.assertTrue(claims[ok_fn].assertion_check.passed, msg=ok_fn)
 
 
 if __name__ == "__main__":

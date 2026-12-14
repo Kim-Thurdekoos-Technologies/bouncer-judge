@@ -597,6 +597,18 @@ def _locate_fn_body(tokens: Sequence[_Tok], idx: int, rel_path: str) -> tuple[in
             elif tok.text == "{":
                 end_after = _skip_delimited(tokens, idx, "{", "}", rel_path)
                 if paren == 0 and bracket == 0 and angle == 0:
+                    # Skip type-position macro arguments `Macro! { ... }` (preceded by `IDENT !`),
+                    # while keeping never-return bodies `fn f() -> ! { ... }` (preceded by `-> !`).
+                    p1 = idx - 1
+                    while p1 >= 0 and tokens[p1].kind in ("LINE_COMMENT", "BLANK"):
+                        p1 -= 1
+                    if p1 >= 0 and tokens[p1].kind == "PUNCT" and tokens[p1].text == "!":
+                        p2 = p1 - 1
+                        while p2 >= 0 and tokens[p2].kind in ("LINE_COMMENT", "BLANK"):
+                            p2 -= 1
+                        if p2 >= 0 and tokens[p2].kind == "IDENT":
+                            idx = end_after
+                            continue
                     return idx, end_after - 1, end_after
                 idx = end_after
                 continue

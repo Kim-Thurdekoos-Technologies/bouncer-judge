@@ -41,6 +41,9 @@ _RESULT_LITERAL_CTORS = frozenset({"Some", "None", "Ok", "Err"})
 _TRIVIAL_OPT_RES_METHODS = frozenset({"is_some", "is_none", "is_ok", "is_err"})
 _ITER_METHODS = frozenset({"iter", "into_iter", "iter_mut"})
 _ASSIGN_OPS = frozenset({"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="})
+_EXPR_CONTINUATION_OPS = frozenset(
+    {"?", ".", "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "&", "|", "^", "<<", ">>"}
+)
 _COMPOUND_ARITH_OPS: dict[str, Any] = {"+=": operator.add, "-=": operator.sub, "*=": operator.mul}
 _CMP_OPS = frozenset({"==", "!=", "<", "<=", ">", ">="})
 _REFLEXIVE_TRUE_OPS = frozenset({"==", "<=", ">="})
@@ -746,9 +749,26 @@ def _parse_match_arms(arms: Sequence[_ATok], rel_path: str) -> list[tuple[list[_
             out.append((pat, True, list(arms[bstart : bend + 1])))
             j = bend + 2 if (bend + 1 < m and _is_op(arms[bend + 1], ",")) else (bend + 1)
         else:
-            e = bstart
-            while e < m and not _is_op(arms[e], ","):
-                e = (_match_delim(arms, e, rel_path) + 1) if _is_open(arms[e]) else (e + 1)
+            e, angle = bstart, 0
+            while e < m:
+                if _is_open(arms[e]):
+                    e = _match_delim(arms, e, rel_path) + 1
+                    continue
+                if _is_op(arms[e], "::") and e + 1 < m and _is_op(arms[e + 1], "<"):
+                    angle, e = angle + 1, e + 2
+                    continue
+                if angle > 0 and arms[e].kind == "OP":
+                    if arms[e].text == "<":
+                        angle += 1
+                    elif arms[e].text == ">":
+                        angle -= 1
+                    elif arms[e].text == ">>":
+                        angle = max(0, angle - 2)
+                    e += 1
+                    continue
+                if angle == 0 and _is_op(arms[e], ","):
+                    break
+                e += 1
             out.append((pat, False, list(arms[bstart:e])))
             j = e + 1
     return out
@@ -809,8 +829,15 @@ def _extract_scrut_ctor(
 
 
 def _parse_num_literal(text: str) -> int | float | None:
+    low = text.lower()
+    if low.startswith(("0x", "0b", "0o")):
+        cleaned = re.sub(r"[iu](?:8|16|32|64|128|size)$", "", text).replace("_", "")
+        try:
+            return int(cleaned, 0)
+        except ValueError:
+            return None
     cleaned = re.sub(r"(?:[iu](?:8|16|32|64|128|size)|f(?:32|64))$", "", text).replace("_", "")
-    if "." in cleaned or ("e" in cleaned.lower() and not cleaned.lower().startswith("0x")):
+    if "." in cleaned or "e" in cleaned.lower():
         try:
             val = float(cleaned)
         except ValueError:
@@ -1119,7 +1146,8 @@ def _eval_if_cond_const(
                     all_true = False
                     has_unknown_lit = True
             else:
-                all_true = False
+                if not _is_irrefutable_pattern(_strip_pat_type_annot(pat, rel_path), rel_path):
+                    all_true = False
                 for nm in _extract_pattern_idents(pat, rel_path)[0]:
                     chain_vars.pop(nm, None)
         else:
@@ -1898,6 +1926,7 @@ class _BodyAnalyzer:
         self.rel_path = rel_path
         self.returns_result = returns_result
         self.ctor_aliases: dict[str, str] = dict(ctor_aliases or {})
+        self.mut_aliases: dict[str, str] = {}
         self.valid: list[AssertionFinding] = []
         self.tautological: list[AssertionFinding] = []
         self.shadowed_macros: list[tuple[int, str]] = []
@@ -1906,14 +1935,31 @@ class _BodyAnalyzer:
     def _record(self, finding: AssertionFinding) -> None:
         (self.tautological if finding.tautological else self.valid).append(finding)
 
+    @staticmethod
+    def _is_expr_continuation(tok: _ATok) -> bool:
+        return (tok.kind == "OP" and tok.text in _EXPR_CONTINUATION_OPS) or _is_ident(tok, "as")
+
     def _skip_stmt(self, tokens: Sequence[_ATok], idx: int, *, semi_only: bool = False) -> int:
         n = len(tokens)
+        if idx >= n:
+            return n
+        if not semi_only and _is_ident(tokens[idx], "if"):
+            after = self._skip_if_chain(tokens, idx)
+            if after < n and self._is_expr_continuation(tokens[after]):
+                return self._skip_stmt(tokens, after, semi_only=True)
+            return after + int(after < n and _is_op(tokens[after], ";"))
+        if not semi_only and tokens[idx].kind == "IDENT" and tokens[idx].text in ("let", "use", "const", "static", "type", "return", "break", "continue"):
+            semi_only = True
         while idx < n:
             tok = tokens[idx]
             if _is_open(tok):
                 end = _match_delim(tokens, idx, self.rel_path)
                 if not semi_only and _is_op(tok, "{"):
-                    return end + 1
+                    nxt = end + 1
+                    if nxt < n and (_is_ident(tokens[nxt], "else") or self._is_expr_continuation(tokens[nxt])):
+                        idx = nxt
+                        continue
+                    return nxt + int(nxt < n and _is_op(tokens[nxt], ";"))
                 idx = end + 1
                 continue
             if _is_op(tok, ";"):
@@ -1944,14 +1990,24 @@ class _BodyAnalyzer:
                 if k not in pre_vars and k not in skip:
                     parent[k] = v
 
-    def _invalidate_mutated_vars(self, expr: Sequence[_ATok], literal_vars: dict[str, _LiteralBinding]) -> None:
+    def _invalidate_mutated_vars(
+        self, expr: Sequence[_ATok], literal_vars: dict[str, _LiteralBinding], *, skip_braces: bool = True, exclude: set[str] | None = None
+    ) -> None:
         i, n = 0, len(expr)
         while i < n:
             tok = expr[i]
-            if _is_op(tok, "{"):
+            if skip_braces and _is_op(tok, "{"):
                 i = _match_delim(expr, i, self.rel_path) + 1
                 continue
-            if tok.kind != "IDENT" or tok.text not in literal_vars:
+            if tok.kind != "IDENT":
+                i += 1
+                continue
+            if exclude and tok.text in exclude:
+                i += 1
+                continue
+            if tok.text in self.mut_aliases:
+                literal_vars.pop(self.mut_aliases[tok.text], None)
+            if tok.text not in literal_vars:
                 i += 1
                 continue
             if i >= 2 and _is_op(expr[i - 2], "&") and _is_ident(expr[i - 1], "mut"):
@@ -1978,6 +2034,21 @@ class _BodyAnalyzer:
                 literal_vars.pop(tok.text, None)
             i += 1
 
+    def _invalidate_closure_mutated_vars(
+        self, expr: Sequence[_ATok], pipe_idx: int, end: int, literal_vars: dict[str, _LiteralBinding]
+    ) -> None:
+        """Invalidate outer literal vars mutated or `&mut`-captured inside a closure passed to a call."""
+        params: set[str] = set()
+        body_start = pipe_idx + 1
+        if expr[pipe_idx].text != "||":
+            j = pipe_idx + 1
+            while j < end and not _is_op(expr[j], "|"):
+                j = (_match_delim(expr, j, self.rel_path) + 1) if _is_open(expr[j]) else (j + 1)
+            for part in _split_top_level(expr[pipe_idx + 1 : j], ",", self.rel_path):
+                params.update(_extract_pattern_idents(part, self.rel_path)[0])
+            body_start = j + 1
+        self._invalidate_mutated_vars(expr[body_start:end], literal_vars, skip_braces=False, exclude=params)
+
     def _postfix_operand_before(self, expr: Sequence[_ATok], q_idx: int) -> list[_ATok]:
         """Extract the postfix expression immediately preceding `?` at `q_idx`."""
         j = q_idx - 1
@@ -1989,6 +2060,12 @@ class _BodyAnalyzer:
                     if expr[j].kind == "OP":
                         depth += 1 if expr[j].text == close_ch else (-1 if expr[j].text == open_ch else 0)
                     j -= 1
+                if close_ch == "}":
+                    if j >= 0 and _is_ident(expr[j], "unsafe"):
+                        return list(expr[j:q_idx])
+                    if expr and expr[0].kind == "IDENT" and expr[0].text in ("match", "if"):
+                        return list(expr[0:q_idx])
+                    return list(expr[j + 1 : q_idx])
                 if j >= 0 and (expr[j].kind == "IDENT" or (expr[j].kind == "OP" and expr[j].text in (".", "::", "!", ">", ">>", ")", "]", "?"))):
                     continue
                 return list(expr[j + 1 : q_idx])
@@ -2028,15 +2105,31 @@ class _BodyAnalyzer:
     def _check_result_return_value(
         self, ret_expr: Sequence[_ATok], line: int, literal_vars: dict[str, _LiteralBinding], *, in_conditional: bool, cond_has_matches: bool
     ) -> None:
-        if not ret_expr:
+        cur = _unwrap_parens(ret_expr, self.rel_path)
+        if not cur:
             return
-        ctor = _expr_is_literal_ok_or_err(ret_expr, self.rel_path, self.ctor_aliases)
+        # Unwrap tautological `Ok(<inner>)?` so `Ok(Ok(()))?` cannot gain spurious `result_return` credit.
+        if len(cur) >= 2 and _is_op(cur[-1], "?"):
+            operand = _unwrap_parens(cur[:-1], self.rel_path)
+            segs, after = _parse_ctor_path(operand, 0, self.rel_path)
+            if _is_option_result_ctor(segs, self.ctor_aliases) == "Ok" and after < len(operand) and _is_op(operand[after], "(") and _match_delim(operand, after, self.rel_path) == len(operand) - 1:
+                self._check_result_return_value(operand[after + 1 : -1], line, literal_vars, in_conditional=in_conditional, cond_has_matches=cond_has_matches)
+                return
+        # Control-flow expressions (`if`, `match`, `{ ... }`, `unsafe { ... }`) are checked per-branch, not credited wholesale.
+        if (
+            (_is_ident(cur[0], "if") and _parse_if_expr(cur, self.rel_path) is not None)
+            or (_is_ident(cur[0], "match") and _parse_match_expr(cur, self.rel_path) is not None)
+            or (_is_op(cur[0], "{") and _match_delim(cur, 0, self.rel_path) == len(cur) - 1)
+            or (_is_ident(cur[0], "unsafe") and len(cur) >= 2 and _is_op(cur[1], "{") and _match_delim(cur, 1, self.rel_path) == len(cur) - 1)
+        ):
+            return
+        ctor = _expr_is_literal_ok_or_err(cur, self.rel_path, self.ctor_aliases)
         if ctor == "Err":
             if in_conditional:
                 kind = "matches_check" if cond_has_matches else "result_err_check"
                 self._record(AssertionFinding(kind, line, False, "conditional Result::Err(...) check"))
             return
-        if ctor == "Ok" or _is_pure_literal_expr(ret_expr, literal_vars, self.rel_path, self.ctor_aliases):
+        if ctor == "Ok" or _is_pure_literal_expr(cur, literal_vars, self.rel_path, self.ctor_aliases):
             return
         self._record(AssertionFinding("result_return", line, False, "direct Result propagation from non-literal expression"))
 
@@ -2048,6 +2141,7 @@ class _BodyAnalyzer:
         in_conditional: bool,
         cond_has_matches: bool = False,
         is_tail_return: bool = False,
+        in_call_arg: bool = False,
     ) -> bool:
         """Scan an expression for assertions, `?`, conditional panics, and behavioral code."""
         if not expr:
@@ -2065,6 +2159,7 @@ class _BodyAnalyzer:
                 rhs_has_block_assign = any(_is_op(t, "{") for t in rhs) and any(t.kind == "OP" and t.text in _ASSIGN_OPS for t in rhs)
                 if not in_conditional and rhs_pure and not rhs_has_block_assign:
                     if op == "=":
+                        self.mut_aliases.pop(var, None)
                         literal_vars[var] = _make_literal_binding(rhs, literal_vars, self.rel_path, self.ctor_aliases)
                         return False
                     if var in literal_vars:
@@ -2073,6 +2168,7 @@ class _BodyAnalyzer:
                 rdiv = self._scan_expr(rhs, literal_vars, in_conditional=in_conditional, cond_has_matches=cond_has_matches)
                 if op != "=" and var not in literal_vars:
                     self.has_behavioral_code = True
+                self.mut_aliases.pop(var, None)
                 literal_vars.pop(var, None)
                 return rdiv
 
@@ -2133,7 +2229,10 @@ class _BodyAnalyzer:
             if tok.kind == "IDENT" and tok.text in ("move", "async"):
                 nxt = i + 2 if (tok.text == "async" and i + 1 < n and _is_ident(expr[i + 1], "move")) else (i + 1)
                 if nxt < n and expr[nxt].kind == "OP" and expr[nxt].text in ("|", "||"):
-                    i = _skip_closure_toks(expr, nxt, self.rel_path)
+                    end = _skip_closure_toks(expr, nxt, self.rel_path)
+                    if in_call_arg:
+                        self._invalidate_closure_mutated_vars(expr, nxt, end, literal_vars)
+                    i = end
                     continue
                 if tok.text == "async" and nxt < n and _is_op(expr[nxt], "{"):
                     close = _match_delim(expr, nxt, self.rel_path)
@@ -2152,16 +2251,19 @@ class _BodyAnalyzer:
                     continue
 
             if tok.kind == "OP" and tok.text in ("|", "||") and _looks_like_closure_start_toks(expr, i):
-                i = _skip_closure_toks(expr, i, self.rel_path)
+                end = _skip_closure_toks(expr, i, self.rel_path)
+                if in_call_arg:
+                    self._invalidate_closure_mutated_vars(expr, i, end, literal_vars)
+                i = end
                 continue
 
             if _is_ident(tok, "return"):
                 flush_behavioral()
                 ret_expr = expr[i + 1 :]
                 if ret_expr:
-                    self._scan_expr(ret_expr, literal_vars, in_conditional=in_conditional, cond_has_matches=cond_has_matches)
-                    if self.returns_result:
-                        self._check_result_return_value(ret_expr, tok.line, literal_vars, in_conditional=in_conditional, cond_has_matches=cond_has_matches)
+                    self._scan_expr(
+                        ret_expr, literal_vars, in_conditional=in_conditional, cond_has_matches=cond_has_matches, is_tail_return=self.returns_result
+                    )
                 return True
 
             if tok.kind == "IDENT" and tok.text in ("break", "continue"):
@@ -2174,13 +2276,16 @@ class _BodyAnalyzer:
                 return True
 
             if _is_ident(tok, "if"):
-                i, bdiv = self._walk_if(expr, i, literal_vars, in_conditional=in_conditional, is_fn_root=False)
+                tail_root = is_tail_return and i == 0 and (self._skip_if_chain(expr, i) == n)
+                i, bdiv = self._walk_if(expr, i, literal_vars, in_conditional=in_conditional, is_fn_root=tail_root)
                 if bdiv:
                     flush_behavioral()
                     return True
                 continue
             if _is_ident(tok, "match"):
-                i, mdiv = self._walk_match(expr, i, literal_vars, in_conditional=in_conditional)
+                ob = self._find_block_open(expr, i + 1)
+                mend = (_match_delim(expr, ob, self.rel_path) + 1) if ob != -1 else n
+                i, mdiv = self._walk_match(expr, i, literal_vars, in_conditional=in_conditional, is_fn_root=(is_tail_return and i == 0 and mend == n))
                 if mdiv:
                     flush_behavioral()
                     return True
@@ -2195,7 +2300,9 @@ class _BodyAnalyzer:
                 close = _match_delim(expr, i + 1, self.rel_path)
                 pre_vars = dict(literal_vars)
                 bvars, bdecl = dict(pre_vars), set()
-                bdiv = self._walk_block(expr[i + 2 : close], bvars, in_conditional=in_conditional, cond_has_matches=cond_has_matches, is_fn_root=False, declared=bdecl)
+                bdiv = self._walk_block(
+                    expr[i + 2 : close], bvars, in_conditional=in_conditional, cond_has_matches=cond_has_matches, is_fn_root=(is_tail_return and i == 0 and close + 1 == n), declared=bdecl
+                )
                 self._sync_branch(literal_vars, pre_vars, bvars, set(), bdecl, unconditional=(not in_conditional))
                 if bdiv:
                     flush_behavioral()
@@ -2206,7 +2313,9 @@ class _BodyAnalyzer:
                 close = _match_delim(expr, i, self.rel_path)
                 pre_vars = dict(literal_vars)
                 bvars, bdecl = dict(pre_vars), set()
-                bdiv = self._walk_block(expr[i + 1 : close], bvars, in_conditional=in_conditional, cond_has_matches=cond_has_matches, is_fn_root=False, declared=bdecl)
+                bdiv = self._walk_block(
+                    expr[i + 1 : close], bvars, in_conditional=in_conditional, cond_has_matches=cond_has_matches, is_fn_root=(is_tail_return and i == 0 and close + 1 == n), declared=bdecl
+                )
                 self._sync_branch(literal_vars, pre_vars, bvars, set(), bdecl, unconditional=(not in_conditional))
                 if bdiv:
                     flush_behavioral()
@@ -2255,12 +2364,21 @@ class _BodyAnalyzer:
             if tok.kind == "OP" and tok.text in ("(", "["):
                 close = _match_delim(expr, i, self.rel_path)
                 inner = expr[i + 1 : close]
+                arg_call = False
+                if tok.text == "(" and i > 0:
+                    prev = expr[i - 1]
+                    if prev.kind == "IDENT":
+                        arg_call = _strip_raw(prev.text) not in _RESULT_LITERAL_CTORS and prev.text not in self.ctor_aliases
+                    elif prev.kind == "OP" and prev.text in (">", ">>", ")"):
+                        arg_call = True
                 if tok.text == "[" and len(_split_top_level(inner, ";", self.rel_path)) == 2:
                     parts = _split_top_level(inner, ";", self.rel_path)
                 else:
                     parts = _split_top_level(inner, ",", self.rel_path)
                 for part in parts:
-                    if part and self._scan_expr(part, literal_vars, in_conditional=in_conditional, cond_has_matches=cond_has_matches):
+                    if part and self._scan_expr(
+                        part, literal_vars, in_conditional=in_conditional, cond_has_matches=cond_has_matches, in_call_arg=arg_call
+                    ):
                         flush_behavioral()
                         return True
                 i = close + 1
@@ -2344,8 +2462,9 @@ class _BodyAnalyzer:
                         clause_cond = True
                 else:
                     self.has_behavioral_code = True
-                    all_true = False
-                    clause_cond = True
+                    if not _is_irrefutable_pattern(_strip_pat_type_annot(pat, self.rel_path), self.rel_path):
+                        all_true = False
+                        clause_cond = True
                     then_pat_names.update(pat_names)
                     for nm in pat_names:
                         chain_vars.pop(nm, None)
@@ -2445,15 +2564,23 @@ class _BodyAnalyzer:
         body_cond = True
         iter_mut_ident: str | None = None
 
-        if kw == "while":
+        if kw == "loop":
+            body_cond = in_conditional
+        elif kw == "while":
             if head and _is_ident(head[0], "let"):
+                eq_idx = _find_first_top_level_op(head, frozenset({"="}), self.rel_path)
+                scrut_head = head[eq_idx + 1 :] if eq_idx != -1 else ()
+                was_lit_scrut = (
+                    len(_split_top_level_logical(head, "&&", self.rel_path)) == 1
+                    and _is_pure_literal_expr(scrut_head, literal_vars, self.rel_path, self.ctor_aliases)
+                )
                 cval, skip_both, _, wpat_names, _, cdiv = self._eval_and_scan_if_cond(head, literal_vars, in_conditional=in_conditional)
                 if cdiv:
                     return close_b + 1, True
-                if cval is False or skip_both:
+                if cval is False or skip_both or was_lit_scrut:
                     return close_b + 1, False
                 if cval is True:
-                    return close_b + 1, False
+                    body_cond = in_conditional
                 pat_names = wpat_names
             else:
                 if self._scan_expr(head, literal_vars, in_conditional=in_conditional):
@@ -2461,6 +2588,8 @@ class _BodyAnalyzer:
                 const_b = _eval_const_bool(head, literal_vars, self.rel_path, self.ctor_aliases)
                 if const_b is False or (_is_pure_literal_expr(head, literal_vars, self.rel_path, self.ctor_aliases) and const_b is not True):
                     return close_b + 1, False
+                if const_b is True:
+                    body_cond = in_conditional
                 if not _is_pure_literal_expr(head, literal_vars, self.rel_path, self.ctor_aliases):
                     self.has_behavioral_code = True
         elif kw == "for":
@@ -2717,14 +2846,28 @@ class _BodyAnalyzer:
                             self._sync_branch(literal_vars, pre_vars, evars, set(), edecl, unconditional=(not in_conditional))
                             return True
                     else:
-                        pre_vars = dict(literal_vars)
-                        evars, edecl = dict(pre_vars), set()
-                        self._walk_block(else_body, evars, in_conditional=True, is_fn_root=False, declared=edecl)
-                        self._sync_branch(literal_vars, pre_vars, evars, set(), edecl, unconditional=False)
+                        if not _is_irrefutable_pattern(_strip_pat_type_annot(pat, self.rel_path), self.rel_path):
+                            pre_vars = dict(literal_vars)
+                            evars, edecl = dict(pre_vars), set()
+                            self._walk_block(else_body, evars, in_conditional=True, is_fn_root=False, declared=edecl)
+                            self._sync_branch(literal_vars, pre_vars, evars, set(), edecl, unconditional=False)
                 names, is_simple = _extract_pattern_idents(pat, self.rel_path)
                 if declared is not None:
                     declared.update(names)
-                if init_lit:
+                for nm in names:
+                    self.mut_aliases.pop(nm, None)
+                init_u = _unwrap_parens(init, self.rel_path)
+                if (
+                    is_simple
+                    and len(init_u) == 3
+                    and _is_op(init_u[0], "&")
+                    and _is_ident(init_u[1], "mut")
+                    and init_u[2].kind == "IDENT"
+                    and init_u[2].text in literal_vars
+                ):
+                    self.mut_aliases[names[0]] = init_u[2].text
+                    literal_vars.pop(names[0], None)
+                elif init_lit:
                     if is_simple:
                         literal_vars[names[0]] = _make_literal_binding(init, literal_vars, self.rel_path, self.ctor_aliases)
                     else:
@@ -2736,21 +2879,24 @@ class _BodyAnalyzer:
                 continue
 
             if _is_ident(tok, "if"):
-                tail_root = is_fn_root and (self._skip_if_chain(tokens, i) == n)
-                next_i, div = self._walk_if(tokens, i, literal_vars, in_conditional=in_conditional, is_fn_root=tail_root)
-                next_i += int(next_i < n and _is_op(tokens[next_i], ";"))
-                if div:
-                    return True
-                i = next_i
-                continue
+                after_if = self._skip_if_chain(tokens, i)
+                if not (after_if < n and self._is_expr_continuation(tokens[after_if])):
+                    tail_root = is_fn_root and (after_if == n)
+                    next_i, div = self._walk_if(tokens, i, literal_vars, in_conditional=in_conditional, is_fn_root=tail_root)
+                    next_i += int(next_i < n and _is_op(tokens[next_i], ";"))
+                    if div:
+                        return True
+                    i = next_i
+                    continue
             if _is_ident(tok, "match"):
                 ob = self._find_block_open(tokens, i + 1)
                 mend = (_match_delim(tokens, ob, self.rel_path) + 1) if ob != -1 else n
-                next_i, mdiv = self._walk_match(tokens, i, literal_vars, in_conditional=in_conditional, is_fn_root=(is_fn_root and mend == n))
-                if mdiv:
-                    return True
-                i = next_i + int(next_i < n and _is_op(tokens[next_i], ";"))
-                continue
+                if not (mend < n and self._is_expr_continuation(tokens[mend])):
+                    next_i, mdiv = self._walk_match(tokens, i, literal_vars, in_conditional=in_conditional, is_fn_root=(is_fn_root and mend == n))
+                    if mdiv:
+                        return True
+                    i = next_i + int(next_i < n and _is_op(tokens[next_i], ";"))
+                    continue
             if tok.kind == "IDENT" and tok.text in ("while", "for", "loop"):
                 next_i, ldiv = self._walk_loop(tokens, i, literal_vars, in_conditional=in_conditional)
                 if ldiv:
@@ -2759,24 +2905,30 @@ class _BodyAnalyzer:
                 continue
             if _is_ident(tok, "unsafe") and i + 1 < n and _is_op(tokens[i + 1], "{"):
                 close = _match_delim(tokens, i + 1, self.rel_path)
-                pre_vars = dict(literal_vars)
-                bvars, bdecl = dict(pre_vars), set()
-                bdiv = self._walk_block(tokens[i + 2 : close], bvars, in_conditional=in_conditional, cond_has_matches=cond_has_matches, is_fn_root=False, declared=bdecl)
-                self._sync_branch(literal_vars, pre_vars, bvars, set(), bdecl, unconditional=(not in_conditional))
-                if bdiv:
-                    return True
-                i = close + 1
-                continue
+                if not (close + 1 < n and self._is_expr_continuation(tokens[close + 1])):
+                    pre_vars = dict(literal_vars)
+                    bvars, bdecl = dict(pre_vars), set()
+                    bdiv = self._walk_block(
+                        tokens[i + 2 : close], bvars, in_conditional=in_conditional, cond_has_matches=cond_has_matches, is_fn_root=(is_fn_root and close + 1 == n), declared=bdecl
+                    )
+                    self._sync_branch(literal_vars, pre_vars, bvars, set(), bdecl, unconditional=(not in_conditional))
+                    if bdiv:
+                        return True
+                    i = close + 1 + int(close + 1 < n and _is_op(tokens[close + 1], ";"))
+                    continue
             if _is_op(tok, "{"):
                 close = _match_delim(tokens, i, self.rel_path)
-                pre_vars = dict(literal_vars)
-                bvars, bdecl = dict(pre_vars), set()
-                bdiv = self._walk_block(tokens[i + 1 : close], bvars, in_conditional=in_conditional, cond_has_matches=cond_has_matches, is_fn_root=False, declared=bdecl)
-                self._sync_branch(literal_vars, pre_vars, bvars, set(), bdecl, unconditional=(not in_conditional))
-                if bdiv:
-                    return True
-                i = close + 1
-                continue
+                if not (close + 1 < n and self._is_expr_continuation(tokens[close + 1])):
+                    pre_vars = dict(literal_vars)
+                    bvars, bdecl = dict(pre_vars), set()
+                    bdiv = self._walk_block(
+                        tokens[i + 1 : close], bvars, in_conditional=in_conditional, cond_has_matches=cond_has_matches, is_fn_root=(is_fn_root and close + 1 == n), declared=bdecl
+                    )
+                    self._sync_branch(literal_vars, pre_vars, bvars, set(), bdecl, unconditional=(not in_conditional))
+                    if bdiv:
+                        return True
+                    i = close + 1 + int(close + 1 < n and _is_op(tokens[close + 1], ";"))
+                    continue
 
             j = i
             while j < n and not _is_op(tokens[j], ";"):
