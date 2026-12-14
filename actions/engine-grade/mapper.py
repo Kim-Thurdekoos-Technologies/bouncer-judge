@@ -577,6 +577,9 @@ def _locate_fn_body(tokens: Sequence[_Tok], idx: int, rel_path: str) -> tuple[in
     paren = bracket = angle = 0
     while idx < len(tokens):
         tok = tokens[idx]
+        if tok.kind in ("ATTR_START", "INNER_ATTR_START"):
+            _, _, idx = _read_attr(tokens, idx, rel_path)
+            continue
         if tok.kind == "PUNCT":
             if tok.text == "(":
                 paren += 1
@@ -591,9 +594,12 @@ def _locate_fn_body(tokens: Sequence[_Tok], idx: int, rel_path: str) -> tuple[in
             elif tok.text == ">" and paren == 0 and bracket == 0:
                 if not (idx > 0 and tokens[idx - 1].kind == "PUNCT" and tokens[idx - 1].text == "-" and tokens[idx - 1].end == tok.start):
                     angle = max(0, angle - 1)
-            elif tok.text == "{" and paren == 0 and bracket == 0 and angle == 0:
+            elif tok.text == "{":
                 end_after = _skip_delimited(tokens, idx, "{", "}", rel_path)
-                return idx, end_after - 1, end_after
+                if paren == 0 and bracket == 0 and angle == 0:
+                    return idx, end_after - 1, end_after
+                idx = end_after
+                continue
             elif tok.text == ";" and paren == 0 and bracket == 0 and angle == 0:
                 return -1, -1, idx + 1
         idx += 1

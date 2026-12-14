@@ -107,6 +107,34 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("dead_cfg_feature_block", '#[cfg(feature = "off")] { assert!(engine::ok()); }'),
             ("dead_match_arm_after_wild", 'match engine::eval() { _ => {}, Err(_) => panic!("dead") }'),
             ("single_wild_match_panic", 'match engine::eval() { _ => panic!("always") }'),
+            # Round 2 Finding 1: empty local iterators & unconditional panic in literal loop.
+            ("dead_for_empty_local_arr", 'let e: [&str; 0] = []; for c in e { assert!(engine::ok(c)); }'),
+            ("dead_for_empty_arr_iter", 'for c in [].iter() { assert!(engine::ok(c)); }'),
+            ("dead_for_empty_local_iter", 'let e: [&str; 0] = []; for c in e.iter() { assert!(engine::ok(c)); }'),
+            ("dead_for_empty_local_range", 'let r = 0..0; for _ in r { assert!(engine::ok()); }'),
+            ("dead_for_empty_local_none", 'let n: Option<i32> = None; for _ in n { assert!(engine::ok()); }'),
+            ("lit_for_unconditional_panic", 'for _ in [1] { panic!("always"); }'),
+            # Round 2 Finding 5: dead literal match / if let / let else / nested diverging args.
+            ("dead_lit_match_arm", 'match 1 { 2 => assert!(engine::ok()), _ => {} }'),
+            ("dead_lit_match_unknown_cast", 'match 1 as i32 { 1 => {}, _ => assert!(engine::ok()) }'),
+            ("dead_lit_match_range", 'match 10 { 1..=5 => assert!(engine::ok()), _ => {} }'),
+            ("dead_lit_match_or", 'match 3 { 1 | 2 => assert!(engine::ok()), _ => {} }'),
+            ("dead_lit_match_tuple", 'match (1, 2) { (1, 3) => assert!(engine::ok()), _ => {} }'),
+            ("dead_lit_match_guard_false", 'match 1 { x if x == 2 => assert!(engine::ok()), _ => {} }'),
+            ("dead_beh_match_guard_false", 'match engine::check() { _ if false => assert!(engine::ok()), _ => {} }'),
+            ("dead_lit_if_let_none", 'if let Some(_) = None::<i32> { assert!(engine::ok()); }'),
+            ("dead_lit_if_let_var_none", 'let opt = None::<i32>; if let Some(_) = opt { assert!(engine::ok()); }'),
+            ("dead_lit_if_let_chain_no_match", 'if engine::ok() && let Some(_) = None::<i32> { assert!(engine::ok()); }'),
+            ("dead_lit_if_unknown_cast", 'if (1 as i32) == 2 { assert!(engine::ok()); } else { assert!(engine::ok()); }'),
+            ("dead_lit_let_else_match", 'let Some(_) = Some(1) else { assert!(engine::ok()); return; };'),
+            ("dead_lit_let_else_after_no_match", 'let Some(_) = None::<i32> else { return; }; assert!(engine::ok());'),
+            ("dead_nested_some_return", 'Some(return); assert!(engine::ok());'),
+            ("dead_nested_tuple_return", 'let _ = (return, 1); assert!(engine::ok());'),
+            ("dead_nested_call_arg_return", 'foo(return, assert!(engine::ok()));'),
+            ("dead_nested_some_panic", 'Some(panic!("boom")); assert!(engine::ok());'),
+            ("dead_nested_add_panic", 'let _ = 1 + panic!("boom"); assert!(engine::ok());'),
+            ("dead_short_circuit_false_and", 'let _ = false && { assert!(engine::ok()); true };'),
+            ("dead_short_circuit_true_or", 'let _ = true || { assert!(engine::ok()); true };'),
         ]
         for name, body in cases:
             res = check_test_body(body, fn_name=name)
@@ -160,6 +188,30 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("assert_result_lit_is_ok", "assert!(Ok::<_, ()>(1).is_ok());"),
             ("assert_brackets_taut", "assert_eq![1, 1];"),
             ("core_assert_taut", "core::assert!(true);"),
+            # Round 2 Findings 1, 2, 5, 7: literal loop var, shadowed outer lit, diverging assert arg,
+            # literal if/match exprs, and literal reassignment.
+            ("for_lit_var_taut", "for x in [1] { assert_eq!(x, 1); }"),
+            ("match_shadow_outer_still_lit", "let x = 1; match engine::check() { Ok(x) => { let _ = x; }, Err(_) => {} } assert_eq!(x, 1);"),
+            ("if_let_shadow_outer_still_lit", "let x = 1; if let Ok(x) = engine::check() { let _ = x; } assert_eq!(x, 1);"),
+            ("assert_diverging_return", "assert!(return);"),
+            ("assert_eq_diverging_return", "assert_eq!(return, 1);"),
+            ("assert_return_dead_after", "assert!(return); assert!(engine::ok());"),
+            ("assert_or_return_taut", "assert!(engine::ok() || return);"),
+            ("assert_if_true_expr", "assert!(if true { true } else { false });"),
+            ("assert_if_else_if_const", "assert!(if false { false } else if true { true } else { false });"),
+            ("assert_if_identical_const_arms", "assert!(if engine::ok() { true } else { true });"),
+            ("assert_eq_if_identical_const_arms", "assert_eq!(if engine::ok() { 1 } else { 1 }, 1);"),
+            ("assert_match_lit_expr", "assert!(match 1 { 1 => true, _ => false });"),
+            ("assert_match_identical_const_arms", "assert!(match engine::ok() { true => true, false => true });"),
+            ("assert_block_reassign_taut", "assert!({ let mut x = false; x = true; x });"),
+            ("reassign_lit_bool_taut", "let mut x = false; x = true; assert!(x);"),
+            ("compound_assign_lit_taut", "let mut x = 0; x += 1; assert_eq!(x, 1);"),
+            ("uninit_then_lit_assign_taut", "let mut x; x = true; assert!(x);"),
+            ("if_true_reassign_lit_taut", "let mut x = false; if true { x = true; } assert!(x);"),
+            ("if_false_else_reassign_taut", "let mut x = false; if false {} else { x = true; } assert!(x);"),
+            ("lit_match_reassign_taut", "let mut x = false; match 1 { 1 => { x = true; }, _ => {} } assert!(x);"),
+            ("dead_if_false_expr_mut_taut", "let mut x = false; let _ = if false { x = true; 1 } else { 2 }; assert!(x);"),
+            ("mut_in_assert_rhs_taut", "let mut x = 1; assert_eq!(x, { x = 2; 1 });"),
         ]
         for name, body in cases:
             res = check_test_body(body, fn_name=name)
@@ -177,6 +229,13 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("sp_todo", "todo!();", "tautological_assertion"),
             ("sp_const_assert_false", "assert!(false);", "tautological_assertion"),
             ("sp_panic_before_dead_call", 'panic!("always"); engine::run();', "tautological_assertion"),
+            # Round 2 Findings 1 & 7: pure-literal casts, turbofish, R::Ok, .is_some(), literal iter.
+            ("sp_lit_cast", 'let _ = 1 as i32; panic!("always");', "tautological_assertion"),
+            ("sp_none_turbofish", 'let _ = None::<i32>; panic!("always");', "tautological_assertion"),
+            ("sp_ok_turbofish", 'let _ = Ok::<(), String>(()); panic!("always");', "tautological_assertion"),
+            ("sp_type_alias_ok", 'type R = Result<(), ()>; let _ = R::Ok(()); panic!("always");', "tautological_assertion"),
+            ("sp_some_is_some", 'let _ = Some(1).is_some(); panic!("always");', "tautological_assertion"),
+            ("sp_lit_iter_panic", 'let cases = ["a"]; for _ in cases.iter() { panic!("always"); }', "tautological_assertion"),
         ]
         for name, body, expected_status in bad:
             res = check_test_body(body, attrs=("#[should_panic]",), fn_name=name)
@@ -187,6 +246,7 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("sp_call", 'engine::parse_strict("invalid");', ("#[should_panic]",)),
             ("sp_expected", 'let v = engine::make_vec(); let _ = v[99];', ('#[should_panic(expected = "index out of bounds")]',)),
             ("sp_core_qualified", "engine::must_abort();", ("#[core::prelude::v1::should_panic]",)),
+            ("sp_behavioral_before_panic", 'let _ = engine::run() + panic!("boom");', ("#[should_panic]",)),
         ]
         for name, body, attrs in good:
             res = check_test_body(body, attrs=attrs, fn_name=name)
@@ -211,6 +271,15 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("res_dead_err_branch", 'if false { return Err("nope".into()); } Ok(())', "no_assertion"),
             ("res_after_return_ok", "return Ok(()); engine::run()?; Ok(())", "no_assertion"),
             ("res_tail_if_both_ok", "if engine::ok() { Ok(()) } else { Ok(()) }", "no_assertion"),
+            # Round 2 Finding 6: type-aliased, qualified, UFCS Result ctors & tautological Ok(<expr>)?.
+            ("res_type_alias_ok", "type R = Result<(), ()>; R::Ok(())", "no_assertion"),
+            ("res_use_alias_ok", "use std::result::Result as R; R::Ok(())", "no_assertion"),
+            ("res_anyhow_ok", "anyhow::Result::Ok(())", "no_assertion"),
+            ("res_io_ok", "std::io::Result::Ok(())", "no_assertion"),
+            ("res_ufcs_ok", "<Result<(), ()>>::Ok(())", "no_assertion"),
+            ("res_try_ok_expr", "Ok(engine::run())?; Ok(())", "tautological_assertion"),
+            ("res_try_r_ok_expr", "type R = Result<i32, ()>; R::Ok(engine::run())?; Ok(())", "tautological_assertion"),
+            ("res_try_ufcs_ok_expr", "<Result<i32, ()>>::Ok(engine::run())?; Ok(())", "tautological_assertion"),
         ]
         for name, body, expected_status in bad:
             res = check_test_body(body, sig_source=sig, fn_name=name)
@@ -254,6 +323,22 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("and_with_real", "assert!(true && engine::ok());"),
             ("for_loop_assert", "for item in items { assert!(item.valid()); }"),
             ("cfg_test_stmt", "#[cfg(test)] assert!(engine::ok());"),
+            # Round 2 Findings 1, 2, 4, 5, 7 non-false-positive cases.
+            ("for_local_array_cases", 'let cases = ["", "bad", "overflow"]; for case in cases { assert!(engine::parse(case).is_err()); }'),
+            ("for_local_const_slice", 'const CASES: &[&str] = &["a", "b"]; for case in CASES { assert!(engine::ok(case)); }'),
+            ("for_ref_local_cases", 'let cases = ["a", "b"]; for case in &cases { assert!(engine::ok(case)); }'),
+            ("for_local_cases_iter", 'let cases = ["a", "b"]; for case in cases.iter() { assert!(engine::ok(case)); }'),
+            ("for_local_cases_into_iter", 'let cases = ["a", "b"]; for case in cases.into_iter() { assert!(engine::ok(case)); }'),
+            ("for_local_tuple_cases", 'let cases = [("a", 1), ("bb", 2)]; for (inp, exp) in cases { assert_eq!(engine::len(inp), exp); }'),
+            ("match_sync_mutated_var", "let mut got = 0; match engine::check() { Ok(n) => got = n, Err(_) => got = 1 } assert_eq!(got, 1);"),
+            ("match_shadow_var_assert", "let x = 1; match engine::check() { Ok(x) => assert_eq!(x, 1), Err(_) => {} }"),
+            ("if_let_shadow_var_assert", "let x = 1; if let Ok(x) = engine::check() { assert_eq!(x, 1); }"),
+            ("cond_reassign_assert", "let mut seen = false; if engine::ok() { seen = true; } assert!(seen);"),
+            ("if_beh_expr_real", "assert!(if engine::ok() { true } else { false });"),
+            ("cast_rightmost_as_real", "assert_eq!(((1 as i32) + engine::run()) as i64, 5);"),
+            ("turbofish_const_generic_call", "assert_eq!(Foo::<{ 1 < 2 }>::bar(), 1);"),
+            ("lit_match_live_arm", "match 1 { 1 => assert!(engine::ok()), _ => {} }"),
+            ("lit_let_else_live_no_match", "let Some(_) = None::<i32> else { assert!(engine::ok()); return; };"),
         ]
         for name, body in good:
             res = check_test_body(body, fn_name=name)
@@ -275,9 +360,23 @@ class AssertionStrengthUnitTests(unittest.TestCase):
         file_src = "use evil_macros::assert as assert_eq;\n#[test]\nfn f() { assert_eq!(a(), 1); }\n"
         self.assertTrue(find_shadowed_assertion_macros(file_src))
 
+        # Round 2 Finding 3: std/core non-assertion macro aliases rejected at both file and body level.
+        for bad_use in (
+            "use std::stringify as assert_eq;",
+            "use core::assert_ne as assert_eq;",
+            "use std::debug_assert as assert;",
+            "use std::{stringify as assert_eq};",
+        ):
+            self.assertTrue(find_shadowed_assertion_macros(f"{bad_use}\n#[test]\nfn f() {{ assert_eq!(a(), 1); }}\n"), msg=bad_use)
+            res_body = check_test_body(f"{bad_use}\nassert_eq!(engine::run(), 1);", fn_name="std_alias_shadow")
+            self.assertFalse(res_body.passed, msg=bad_use)
+            self.assertEqual(res_body.status, "shadowed_assertion_macro", msg=bad_use)
+
         # Standard library imports must not false-positive.
         std_src = "use std::assert_eq;\nuse core::assert;\n#[test]\nfn f() { assert_eq!(a(), 1); }\n"
         self.assertEqual(find_shadowed_assertion_macros(std_src), ())
+        self.assertTrue(check_test_body("use std::assert_eq;\nassert_eq!(engine::run(), 1);", fn_name="std_ok").passed)
+        self.assertTrue(check_test_body("use core::assert;\nassert!(engine::ok());", fn_name="core_ok").passed)
 
 
 class AssertionStrengthIntegrationTests(unittest.TestCase):

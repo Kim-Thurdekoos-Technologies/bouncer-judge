@@ -654,6 +654,37 @@ mod sub {
             claims = extract_claims(ok_repo)
             self.assertEqual([c.fn_name for c in claims], ["inline_ok", "sub_ok"])
 
+    def test_locate_fn_body_handles_const_generic_comparisons_and_param_attrs(self) -> None:
+        """Reproduces Round 2 Finding 4: const-generic `{ 1 < 2 }` in `where` must not desync `_locate_fn_body`."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            _write_crate(
+                repo,
+                "crates/a",
+                "a",
+                {
+                    "src/lib.rs": (
+                        "// requirement: REQ-EMPTY-SPOOF\n"
+                        "#[test]\n"
+                        "fn empty_spoof() where Guard<{ 1 < 2 }>: Sized {}\n"
+                        "fn decoy() where Guard<{ 1 > 0 }>: Sized { assert!(real_check()); }\n"
+                        "\n"
+                        "// requirement: REQ-CONST-OK\n"
+                        "#[test]\n"
+                        "fn real_const_generic() where Guard<{ 1 < 2 }>: Sized {\n"
+                        "    assert!(real_check());\n"
+                        "}\n"
+                    )
+                },
+            )
+            claims = {c.fn_name: c for c in extract_claims(repo)}
+            self.assertEqual(set(claims), {"empty_spoof", "real_const_generic"})
+            self.assertIsNotNone(claims["empty_spoof"].assertion_check)
+            self.assertFalse(claims["empty_spoof"].assertion_check.passed)
+            self.assertEqual(claims["empty_spoof"].assertion_check.status, "empty_body")
+            self.assertIsNotNone(claims["real_const_generic"].assertion_check)
+            self.assertTrue(claims["real_const_generic"].assertion_check.passed)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
