@@ -123,7 +123,7 @@ class SpecsAndThresholdsTests(unittest.TestCase):
             self.assertIsNone(pol.for_category(slot).max_l1_shift)
             self.assertNotIn("max_l1_shift", pol.for_category(slot).to_dict())
 
-    def test_all_seven_shipped_specs_pass_principles_lint(self) -> None:
+    def test_all_shipped_specs_pass_principles_lint(self) -> None:
         proc = subprocess.run(
             [sys.executable, "-B", str(DM_DIR / "principles_lint.py"), "--dir", str(DM_DIR / "specs"), "--require-specs"],
             capture_output=True, text=True, check=False,
@@ -132,7 +132,7 @@ class SpecsAndThresholdsTests(unittest.TestCase):
         report = json.loads(proc.stdout)
         self.assertTrue(report["ok"])
         self.assertEqual(report["failed"], 0)
-        self.assertEqual(report["checked"], 7)
+        self.assertEqual(report["checked"], 8)
 
         mt_spec = mutant_triage.load_mutant_triage_spec()
         self.assertEqual(mt_spec.spec_id, "mutant-triage-v1")
@@ -147,6 +147,15 @@ class SpecsAndThresholdsTests(unittest.TestCase):
         assert tree_spec.tree is not None
         self.assertEqual(tree_spec.tree["max_depth"], 2)
         self.assertTrue(principles_lint.lint_spec(tree_spec).passed)
+
+        gated_spec = mutant_triage.load_mutant_triage_spec(DM_DIR / "specs" / "mutant-triage.gated-tree.json")
+        self.assertEqual(gated_spec.spec_id, "mutant-triage-gated-tree-v1")
+        self.assertEqual(gated_spec.shape, "two_level_tree")
+        self.assertEqual(gated_spec.lifecycle, "experimental")
+        self.assertIsNotNone(gated_spec.tree)
+        assert gated_spec.tree is not None
+        self.assertEqual(gated_spec.tree["max_depth"], 3)
+        self.assertTrue(principles_lint.lint_spec(gated_spec).passed)
 
 
 class MutantTriageTests(unittest.TestCase):

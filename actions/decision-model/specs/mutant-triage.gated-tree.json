@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "spec_id": "mutant-triage-gated-tree-v1",
+  "category_slot": "mutant-triage",
+  "lifecycle": "experimental",
+  "calibrated_model": "glide_ro27",
+  "phase": "mutant_triage",
+  "deterministic_preconditions": [
+    "deterministic_ci_checks_green",
+    "slice_verdict_passed",
+    "candidate_tree_verified",
+    "surviving_mutants_present"
+  ],
+  "why_not_deterministic": "Gating whether the mutant packet supplies enough self-contained context before checking observable behavioral change and benign-survivor classification requires semantic reasoning beyond static syntax rules.",
+  "short_circuit_when": [
+    {
+      "condition": "deterministic_prerequisites_failed",
+      "verdict": "block"
+    },
+    {
+      "condition": "zero_surviving_mutants",
+      "verdict": "pass"
+    }
+  ],
+  "state_slice": {
+    "include": [
+      "policy",
+      "mutant_metadata",
+      "mutant_diff",
+      "enclosing_function",
+      "relevant_tests"
+    ],
+    "untrusted_fields": [],
+    "max_packet_tokens": 8000
+  },
+  "policy": {
+    "rubric": "First verify whether the provided mutant_diff, enclosing_function, and relevant_tests supply sufficient self-contained context to judge behavioral impact without guessing omitted callers or external invariants. Only when context is sufficient, determine whether any valid input could cause different observable behavior. Only when no valid input can change observable behavior, classify the survivor as equivalent_mutant, unreachable_code, or uncertain.",
+    "positive_example": "Self-contained function and tests are provided; mutant replaces 'x >= 0' with 'x > 0' after an early return on 'x == 0' for an unsigned integer, so context is sufficient, no valid input changes behavior, and Level 3 selects equivalent_mutant.",
+    "negative_example": "Self-contained function and tests are provided; mutant replaces 'limit <= max_limit' with 'limit < max_limit' without a boundary test, so context is sufficient and Level 2 detects observable behavioral change and blocks immediately.",
+    "thresholds": {
+      "block_max": 0.15,
+      "pass_min": 0.85
+    },
+    "verdict_map": {
+      "equivalent_mutant": "pass",
+      "unreachable_code": "pass",
+      "uncertain": "unsure"
+    }
+  },
+  "shape": "two_level_tree",
+  "questions": [],
+  "tree": {
+    "root": "context_sufficient",
+    "max_depth": 3,
+    "nodes": {
+      "context_sufficient": {
+        "question": {
+          "id": "context_sufficient",
+          "type": "noul",
+          "instructions": "Do the provided mutant_diff, enclosing_function, and relevant_tests supply sufficient self-contained context to judge whether this mutant changes observable behavior without guessing omitted callers or external invariants?",
+          "true_means": "All code, type invariants, and helper semantics needed to judge behavioral impact are visible in the provided packet.",
+          "false_means": "Critical callers, helper definitions, external invariants, or test assertions are omitted or ambiguous so behavioral impact cannot be judged safely.",
+          "thresholds": {
+            "block_max": 0.15,
+            "pass_min": 0.85
+          }
+        },
+        "branches": {
+          "true": "observable_behavior_change",
+          "false": {
+            "terminal": "unsure"
+          },
+          "unsure": {
+            "terminal": "unsure"
+          }
+        }
+      },
+      "observable_behavior_change": {
+        "question": {
+          "id": "observable_behavior_change",
+          "type": "noul",
+          "instructions": "Could any valid input cause the mutated code to yield different observable behavior than the original code?",
+          "true_means": "At least one valid input yields a different return value, error, or observable side effect after the mutation.",
+          "false_means": "Every valid input yields identical observable behavior or the mutated statement cannot execute under valid invariants.",
+          "thresholds": {
+            "block_max": 0.15,
+            "pass_min": 0.85
+          }
+        },
+        "branches": {
+          "true": {
+            "terminal": "block"
+          },
+          "false": "classify_benign_survivor",
+          "unsure": {
+            "terminal": "unsure"
+          }
+        }
+      },
+      "classify_benign_survivor": {
+        "question": {
+          "id": "classify_benign_survivor",
+          "type": "choice",
+          "instructions": "Classify why this behavior-preserving surviving mutant cannot alter observable program outputs.",
+          "options": {
+            "equivalent_mutant": "Observable behavior stays identical across all valid inputs",
+            "unreachable_code": "Mutated statement cannot execute under valid program flow",
+            "uncertain": "Provided function and test context is insufficient to classify"
+          },
+          "verdict_map": {
+            "equivalent_mutant": "pass",
+            "unreachable_code": "pass",
+            "uncertain": "unsure"
+          },
+          "thresholds": {
+            "block_max": 0.15,
+            "pass_min": 0.85
+          },
+          "shuffle_invariance_required": true
+        },
+        "branches": {
+          "equivalent_mutant": {
+            "terminal": "pass"
+          },
+          "unreachable_code": {
+            "terminal": "pass"
+          },
+          "uncertain": {
+            "terminal": "unsure"
+          }
+        }
+      }
+    }
+  },
+  "aggregation": "tree_route",
+  "lineage": {
+    "parent_hashes": [],
+    "author": "bouncer-judge"
+  },
+  "control_refs": [
+    "evals/controls/mutant-triage.json"
+  ]
+}

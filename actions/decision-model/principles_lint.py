@@ -149,8 +149,23 @@ def _check_tree(tree: Mapping[str, Any], out: list[LintViolation]) -> None:
     if unreachable:
         out.append(LintViolation(7, "p7_unreachable_tree_node", f"unreachable tree nodes: {', '.join(unreachable)}"))
 
+    def _can_reach_pass(target: Any, seen: set[str] | None = None) -> bool:
+        if isinstance(target, Mapping) and set(target.keys()) == {"terminal"}:
+            return target["terminal"] == "pass"
+        if isinstance(target, str) and target in nodes:
+            seen_set = set() if seen is None else seen
+            if target in seen_set:
+                return False
+            next_seen = seen_set | {target}
+            sub = nodes.get(target)
+            sub_branches = sub.get("branches") if isinstance(sub, Mapping) else None
+            if isinstance(sub_branches, Mapping):
+                return any(_can_reach_pass(t, next_seen) for t in sub_branches.values())
+        return False
+
     for nid, node in nodes.items():
-        if not isinstance(node, Mapping) or not isinstance(node.get("question"), Mapping):
+        q = node.get("question") if isinstance(node, Mapping) else None
+        if not isinstance(node, Mapping) or not isinstance(q, Mapping):
             out.append(LintViolation(7, "p7_invalid_tree_node", f"tree node {nid!r} must contain a question object"))
         branches = node.get("branches") if isinstance(node, Mapping) else None
         if not isinstance(branches, Mapping) or not branches:
@@ -169,16 +184,66 @@ def _check_tree(tree: Mapping[str, Any], out: list[LintViolation]) -> None:
             has_exit = any(isinstance(t, Mapping) and set(t.keys()) == {"terminal"} for t in branches.values())
             if not has_exit:
                 out.append(LintViolation(7, "p7_missing_terminal_exit", f"non-root node {nid!r} lacks explicit terminal exit"))
+        if isinstance(q, Mapping):
+            qtype = q.get("type")
+            branch_keys = {str(k) for k in branches.keys()}
+            if qtype == "noul":
+                req_noul = {"true", "false", "unsure"}
+                if branch_keys != req_noul:
+                    missing = sorted(req_noul - branch_keys)
+                    extra = sorted(branch_keys - req_noul)
+                    out.append(LintViolation(
+                        7, "p7_incomplete_tree_branches",
+                        f"noul tree node {nid!r} branches must cover exactly true/false/unsure (missing={missing}, extra={extra})",
+                    ))
+            elif qtype == "choice":
+                opts = _extract_options(q)
+                opt_keys = [k for k, _, _ in opts]
+                opt_set = set(opt_keys)
+                if len(opt_keys) != len(opt_set):
+                    out.append(LintViolation(7, "p7_incomplete_tree_branches", f"choice tree node {nid!r} defines duplicate option keys"))
+                if branch_keys != opt_set:
+                    missing = sorted(opt_set - branch_keys)
+                    extra = sorted(branch_keys - opt_set)
+                    out.append(LintViolation(
+                        7, "p7_incomplete_tree_branches",
+                        f"choice tree node {nid!r} branches must cover every option (missing={missing}, extra={extra})",
+                    ))
+                esc_keys = [k for k in opt_keys if k.lower() in ESCAPE_HATCH_OPTIONS]
+                if not esc_keys:
+                    out.append(LintViolation(9, "p9_missing_escape_hatch", f"choice tree node {nid!r} missing 'uncertain'/'needs_more_info'"))
+                else:
+                    q_vmap = q.get("verdict_map")
+                    for ek in esc_keys:
+                        if ek in branches and _can_reach_pass(branches[ek]):
+                            out.append(LintViolation(9, "p9_escape_hatch_maps_to_pass", f"choice tree node {nid!r} escape hatch {ek!r} must never map to 'pass'"))
+                        if isinstance(q_vmap, Mapping) and q_vmap.get(ek) == "pass":
+                            out.append(LintViolation(9, "p9_escape_hatch_maps_to_pass", f"choice tree node {nid!r} verdict_map[{ek!r}] must never map to 'pass'"))
+                if q.get("shuffle_invariance_required") is not True:
+                    out.append(LintViolation(10, "p10_missing_shuffle_invariance", f"choice tree node {nid!r} must require shuffle_invariance_required=true"))
+                q_vmap = q.get("verdict_map")
+                if q_vmap is not None:
+                    if not isinstance(q_vmap, Mapping) or set(q_vmap.keys()) != opt_set:
+                        out.append(LintViolation(7, "p7_incomplete_tree_branches", f"choice tree node {nid!r} verdict_map must cover every option"))
+                    else:
+                        for bk, t in branches.items():
+                            if isinstance(t, Mapping) and set(t.keys()) == {"terminal"} and bk in q_vmap and q_vmap[bk] != t["terminal"]:
+                                out.append(LintViolation(
+                                    3, "p3_invalid_verdict_key",
+                                    f"choice tree node {nid!r} verdict_map[{bk!r}]={q_vmap[bk]!r} contradicts terminal {t['terminal']!r}",
+                                ))
 
 
 def lint_spec(spec: spec_mod.QuestionSpec) -> LintReport:
     """Run all 11 Decision Model Design Principle checks against a QuestionSpec."""
     v: list[LintViolation] = []
-    qs: list[dict[str, Any]] = list(spec.questions)
+    q_entries: list[tuple[dict[str, Any], bool]] = [(q, False) for q in spec.questions]
     if isinstance(spec.tree, Mapping) and isinstance(spec.tree.get("nodes"), Mapping):
         for nid, node in spec.tree["nodes"].items():
             if isinstance(node, Mapping) and isinstance(node.get("question"), Mapping):
-                qs.append({**dict(node["question"]), "id": str(node["question"].get("id", nid))})
+                q_entries.append(({**dict(node["question"]), "id": str(node["question"].get("id", nid))}, True))
+    qs: list[dict[str, Any]] = [q for q, _ in q_entries]
+    checked_by_tree = spec.shape == "two_level_tree" and isinstance(spec.tree, Mapping)
 
     # P1: Deterministic First
     if not [p for p in spec.deterministic_preconditions if p.strip()]:
@@ -268,7 +333,7 @@ def lint_spec(spec: spec_mod.QuestionSpec) -> LintReport:
         _check_thresholds("policy", spec.policy.get("thresholds"), required=False, out=v)
 
     # Per-question P1, P2, P4, P7, P8, P9, P10
-    for q in qs:
+    for q, from_tree in q_entries:
         qid, qtype, instr = str(q["id"]), str(q["type"]), q.get("instructions")
         if not isinstance(instr, str) or len(instr.strip()) < 15 or instr.strip().lower() == qid.lower():
             v.append(LintViolation(8, "p8_incomplete_instructions", f"question {qid!r} needs complete instructions (>=15 chars)"))
@@ -311,13 +376,13 @@ def lint_spec(spec: spec_mod.QuestionSpec) -> LintReport:
                 v.append(LintViolation(8, "p8_binary_choice_use_noul", f"choice {qid!r} over binary set must use noul"))
             if len(non_esc) >= 2 and all(k.isdigit() for k in non_esc):
                 v.append(LintViolation(8, "p8_numeric_choice_use_score", f"choice {qid!r} over numeric strings must use score"))
-            if not (low_keys & ESCAPE_HATCH_OPTIONS):
+            if not (from_tree and checked_by_tree) and not (low_keys & ESCAPE_HATCH_OPTIONS):
                 v.append(LintViolation(9, "p9_missing_escape_hatch", f"choice {qid!r} missing 'uncertain'/'needs_more_info'"))
             if len(opts) >= 2:
                 lens = [len(lbl.strip()) for _, lbl, _ in opts]
                 if min(lens) == 0 or (max(lens) / min(lens)) > MAX_LABEL_LENGTH_RATIO:
                     v.append(LintViolation(10, "p10_option_length_imbalance", f"choice {qid!r} label length ratio > {MAX_LABEL_LENGTH_RATIO}"))
-            if q.get("shuffle_invariance_required") is not True:
+            if not (from_tree and checked_by_tree) and q.get("shuffle_invariance_required") is not True:
                 v.append(LintViolation(10, "p10_missing_shuffle_invariance", f"choice {qid!r} must require shuffle_invariance_required=true"))
             _check_thresholds(f"question[{qid}]", q.get("thresholds"), required=False, out=v)
 
