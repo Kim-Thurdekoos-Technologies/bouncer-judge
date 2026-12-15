@@ -2056,7 +2056,7 @@ class CalibrationMathAndHarnessTests(unittest.TestCase):
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(proc_r5.returncode, 5, proc_r5.stdout + proc_r5.stderr)
-            self.assertIn("RETENTION UNCONFIRMED — HARD STOP", proc_r5.stderr)
+            self.assertIn("RETENTION UNCONFIRMED — HARD STOP", json.loads(proc_r5.stderr)["detail"])
 
             cdir_nomt = base / "cmp-nomt"
             cdir_nomt.mkdir()
