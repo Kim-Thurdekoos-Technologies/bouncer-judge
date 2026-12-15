@@ -20,6 +20,7 @@ for _p in (str(DM_DIR), str(SLICE_GATE_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import calibration  # noqa: E402
 import client  # noqa: E402
 import mutant_prefilter  # noqa: E402
 import mutant_triage  # noqa: E402
@@ -590,6 +591,213 @@ class RetentionHardStopDriftPrefilterAndGuardTests(unittest.TestCase):
                 glide_client=cli_d, deterministic_evidence=_valid_evidence(), surviving_mutants=[_sample_mutant("m1")],
             )
         self.assertEqual((res_d.band, res_d.error_code, len(calls_d)), ("unsure", "tree_max_depth_exceeded", 1))
+
+
+class TreeCalibrationTests(unittest.TestCase):
+    def test_calibration_offline_cyclic_and_reversed_on_tree_and_gated_tree_specs(self) -> None:
+        controls_dir = REPO_ROOT / "evals" / "controls"
+        for sp, want_cyc_api, want_rev_api in (
+            (TREE_SPEC_PATH, 47, 27),
+            (GATED_TREE_SPEC_PATH, 72, 42),
+        ):
+            with self.subTest(spec=sp.name), tempfile.TemporaryDirectory() as tmp:
+                tdir = Path(tmp) / "tel"
+                rep = calibration.evaluate_calibration(
+                    mode="offline", controls_dir=controls_dir, mutant_spec_path=sp,
+                    shuffle_mode="cyclic", telemetry=telemetry.TelemetryWriter(tdir),
+                )
+                self.assertTrue(rep.passed, rep.failures)
+                self.assertTrue(rep.serving_model_ok)
+                self.assertEqual(rep.observed_serving_models, ("glide_ro27",))
+                mt = rep.per_category["mutant-triage"]
+                self.assertEqual((mt.total_cases, mt.tuning_count, mt.held_out_count), (15, 9, 6))
+                self.assertAlmostEqual(mt.held_out_fraction, 0.40, places=6)
+                self.assertEqual((mt.prefilter_count, mt.total_api_calls, mt.shuffle_tested_count, mt.shuffle_flip_count), (3, want_cyc_api, 8, 0))
+                self.assertIsNotNone(mt.brier_multiclass)
+                assert mt.brier_multiclass is not None
+                self.assertLess(mt.brier_multiclass, 0.05)
+
+                mt_evs = [c for c in rep.case_results if c.category == "mutant-triage"]
+                choice_evs = [c for c in mt_evs if c.decision_source == mutant_triage.GLIDE_TREE_DECISION_SOURCE and c.shuffle is not None]
+                noul_evs = [c for c in mt_evs if c.decision_source == mutant_triage.GLIDE_TREE_DECISION_SOURCE and c.shuffle is None]
+                self.assertEqual((len(choice_evs), len(noul_evs)), (5, 7))
+                self.assertTrue(all(c.shuffle is not None and c.shuffle.permutations_tested == 3 for c in choice_evs))
+                self.assertTrue(all(c.predicted_choice is None and c.gated_consensus_reason == "tree_noul_terminal" for c in noul_evs))
+
+                # Telemetry joins cleanly with zero dangling references (prefiltered cases emit no rows).
+                infs = {json.loads(ln)["prediction_id"] for ln in (tdir / "inferences.jsonl").read_text(encoding="utf-8").splitlines()}
+                for ln in (tdir / "controls.jsonl").read_text(encoding="utf-8").splitlines():
+                    ctrl = json.loads(ln)
+                    self.assertIn(ctrl["baseline_prediction_id"], infs)
+                    self.assertIn(ctrl["prediction_id"], infs)
+
+                rep_rev = calibration.evaluate_calibration(
+                    mode="offline", controls_dir=controls_dir, mutant_spec_path=sp,
+                    shuffle_mode="reversed", categories=("mutant-triage",),
+                )
+                self.assertTrue(rep_rev.passed, rep_rev.failures)
+                self.assertEqual(rep_rev.overall.total_api_calls, want_rev_api)
+
+        # Fail-closed replay validation: missing tree_answers, missing/short tree_shuffled_answers, non-reversed flip, wrong choice.
+        raw = json.loads((controls_dir / "mutant-triage.json").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            def _run_mut(name: str, mutator: Callable[[dict[str, Any]], None], *, mode: str = "cyclic") -> calibration.CalibrationReport:
+                doc = copy.deepcopy(raw)
+                mutator(doc)
+                d = base / name
+                d.mkdir()
+                (d / "mutant-triage.json").write_text(json.dumps(doc), encoding="utf-8")
+                return calibration.evaluate_calibration(mode="offline", controls_dir=d, mutant_spec_path=GATED_TREE_SPEC_PATH, shuffle_mode=mode)
+
+            r_no_ta = _run_mut("no-ta", lambda d: d["cases"][0]["replay"].pop("tree_answers"))
+            self.assertFalse(r_no_ta.passed)
+            self.assertEqual(r_no_ta.case_results[0].error_code, "missing_tree_answers")
+
+            r_no_ts = _run_mut("no-ts", lambda d: d["cases"][0]["replay"].pop("tree_shuffled_answers"))
+            self.assertFalse(r_no_ts.passed)
+            self.assertEqual(r_no_ts.case_results[0].error_code, "missing_shuffled_answers")
+
+            def _short_ts(d: dict[str, Any]) -> None:
+                d["cases"][0]["replay"]["tree_shuffled_answers"]["classify_benign_survivor"].pop()
+            r_short = _run_mut("short-ts", _short_ts)
+            self.assertFalse(r_short.passed)
+            self.assertEqual(r_short.case_results[0].error_code, "missing_shuffled_answers")
+
+            def _single_dict_cyclic(d: dict[str, Any]) -> None:
+                d["cases"][0]["replay"]["tree_shuffled_answers"]["classify_benign_survivor"] = d["cases"][0]["replay"]["tree_shuffled_answers"]["classify_benign_survivor"][0]
+            self.assertEqual(_run_mut("dict-cyc", _single_dict_cyclic, mode="cyclic").case_results[0].error_code, "missing_shuffled_answers")
+            self.assertTrue(_run_mut("dict-rev", _single_dict_cyclic, mode="reversed").passed)
+
+            def _flip_rot2(d: dict[str, Any]) -> None:
+                d["cases"][0]["replay"]["tree_shuffled_answers"]["classify_benign_survivor"][2] = {
+                    "type": "choice", "choice": "unreachable_code", "confidence": 0.91,
+                    "probabilities": {"equivalent_mutant": 0.05, "unreachable_code": 0.91, "uncertain": 0.04},
+                }
+            r_flip = _run_mut("flip-r2", _flip_rot2)
+            self.assertFalse(r_flip.passed)
+            self.assertTrue(any("shuffle_bias_detected" in f for f in r_flip.failures))
+            sh0 = r_flip.case_results[0].shuffle
+            assert sh0 is not None
+            self.assertEqual((sh0.decision_flipped, sh0.permutations_tested, sh0.flipped_permutations), (True, 3, 1))
+
+            def _wrong_choice(d: dict[str, Any]) -> None:
+                d["cases"][0]["replay"]["tree_answers"]["classify_benign_survivor"] = {
+                    "type": "choice", "choice": "unreachable_code", "confidence": 0.93,
+                    "probabilities": {"equivalent_mutant": 0.04, "unreachable_code": 0.93, "uncertain": 0.03},
+                }
+            r_wc = _run_mut("wrong-choice", _wrong_choice)
+            self.assertFalse(r_wc.passed)
+            self.assertFalse(r_wc.case_results[0].correct)
+            self.assertEqual(r_wc.overall.confident_errors, 1)
+
+    def test_calibration_tree_exit5_propagates_from_every_node_and_cyclic_rotation(self) -> None:
+        raw = json.loads((REPO_ROOT / "evals" / "controls" / "mutant-triage.json").read_text(encoding="utf-8"))
+        c1 = copy.deepcopy(raw["cases"][0])
+        c2 = copy.deepcopy(raw["cases"][0])
+        c2["case_id"], c2["split"], c2["input"]["mutant"]["mutant_id"] = "mt-eq-02", "held_out", "mut-eq-02"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdir = base / "two-eq"
+            cdir.mkdir()
+            (cdir / "mutant-triage.json").write_text(json.dumps({**raw, "cases": [c1, c2]}), encoding="utf-8")
+
+            # Gated tree (3 levels) + cyclic (1 canon + 3 rotations = 12 calls for c1): fail at every node & rotation.
+            for fail_at, bad_ret in ((0, "stored"), (1, None), (2, "stored"), (3, "stored"), (5, None), (8, "stored"), (11, "stored")):
+                with self.subTest(fail_at=fail_at, bad_ret=bad_ret):
+                    def handler(idx: int, body: dict[str, Any], target: int = fail_at, rv: Any = bad_ret) -> dict[str, Any]:
+                        ret = rv if idx == target else "not-stored"
+                        qs = body["questions"]
+                        if "context_sufficient" in qs:
+                            return {"answers": _noul_ans("context_sufficient", 0.96), "retention": ret}
+                        if "observable_behavior_change" in qs:
+                            return {"answers": _noul_ans("observable_behavior_change", 0.04), "retention": ret}
+                        return {"answers": _choice_ans("classify_benign_survivor", "equivalent_mutant", {"equivalent_mutant": 0.94, "unreachable_code": 0.03, "uncertain": 0.03}), "retention": ret}
+
+                    tdir = base / f"tel-{fail_at}"
+                    cli, calls = _stub_client_handler(handler)
+                    with self.assertRaises(client.RetentionHardStopError) as ctx:
+                        calibration.evaluate_calibration(
+                            mode="live", controls_dir=cdir, mutant_spec_path=GATED_TREE_SPEC_PATH,
+                            live_client=cli, shuffle_mode="cyclic", telemetry=telemetry.TelemetryWriter(tdir),
+                        )
+                    self.assertEqual(ctx.exception.exit_code, 5)
+                    self.assertEqual(len(calls), fail_at + 1)
+                    for stream in ("runs.jsonl", "inferences.jsonl", "controls.jsonl"):
+                        self.assertFalse((tdir / stream).exists())
+
+            # Offline shuffled_retention="stored" also propagates exit 5 immediately (and stops before c2).
+            off_doc = copy.deepcopy(raw)
+            off_doc["cases"] = [copy.deepcopy(c1), copy.deepcopy(c2)]
+            off_doc["cases"][0]["replay"]["shuffled_retention"] = "stored"
+            cdir_off = base / "off-ret5"
+            cdir_off.mkdir()
+            (cdir_off / "mutant-triage.json").write_text(json.dumps(off_doc), encoding="utf-8")
+            with self.assertRaises(client.RetentionHardStopError) as ctx_off:
+                calibration.evaluate_calibration(mode="offline", controls_dir=cdir_off, mutant_spec_path=TREE_SPEC_PATH, shuffle_mode="cyclic")
+            self.assertEqual(ctx_off.exception.exit_code, 5)
+
+            # Live cyclic on 1 case with TREE_SPEC_PATH sends all 4 distinct choice orders covering every first & last slot.
+            one_dir = base / "one-eq"
+            one_dir.mkdir()
+            (one_dir / "mutant-triage.json").write_text(json.dumps({**raw, "cases": [c1]}), encoding="utf-8")
+
+            def ok_handler(idx: int, body: dict[str, Any]) -> dict[str, Any]:
+                if "observable_behavior_change" in body["questions"]:
+                    return {"answers": _noul_ans("observable_behavior_change", 0.04)}
+                return {"answers": _choice_ans("classify_benign_survivor", "equivalent_mutant", {"equivalent_mutant": 0.94, "unreachable_code": 0.03, "uncertain": 0.03})}
+
+            cli_ok, calls_ok = _stub_client_handler(ok_handler)
+            rep_live = calibration.evaluate_calibration(
+                mode="live", controls_dir=one_dir, mutant_spec_path=TREE_SPEC_PATH,
+                live_client=cli_ok, shuffle_mode="cyclic", validate_splits=False,
+            )
+            self.assertTrue(rep_live.passed, rep_live.failures)
+            self.assertEqual((len(calls_ok), rep_live.overall.total_api_calls), (8, 8))
+            sent_orders = [
+                tuple(c["body"]["questions"]["classify_benign_survivor"]["criteria"].keys())
+                for c in calls_ok
+                if "classify_benign_survivor" in c["body"]["questions"]
+            ]
+            self.assertEqual(len(set(sent_orders)), 4)
+            opts = {"equivalent_mutant", "unreachable_code", "uncertain"}
+            self.assertEqual({o[0] for o in sent_orders}, opts)
+            self.assertEqual({o[-1] for o in sent_orders}, opts)
+
+            # Live compare_mutant_specs: baseline exit-5 aborts before candidate runs; candidate rotation exit-5 propagates exit-5.
+            flat_ans = _choice_ans("classify_surviving_mutant", "equivalent_mutant", {"real_test_gap": 0.02, "equivalent_mutant": 0.94, "unreachable_code": 0.02, "uncertain": 0.02})
+            for fail_call in (1, 7):  # 1 = during baseline flat (5 calls total); 7 = during candidate tree rotation
+                def cmp_handler(idx: int, body: dict[str, Any], target: int = fail_call) -> dict[str, Any]:
+                    ret = "stored" if idx == target else "not-stored"
+                    qs = body["questions"]
+                    if "classify_surviving_mutant" in qs:
+                        return {"answers": flat_ans, "retention": ret}
+                    if "observable_behavior_change" in qs:
+                        return {"answers": _noul_ans("observable_behavior_change", 0.04), "retention": ret}
+                    return {"answers": _choice_ans("classify_benign_survivor", "equivalent_mutant", {"equivalent_mutant": 0.94, "unreachable_code": 0.03, "uncertain": 0.03}), "retention": ret}
+
+                cli_cmp, calls_cmp = _stub_client_handler(cmp_handler)
+                with self.assertRaises(client.RetentionHardStopError) as ctx_cmp:
+                    calibration.compare_mutant_specs(
+                        candidate_spec_path=TREE_SPEC_PATH, mode="live", controls_dir=one_dir,
+                        live_client=cli_cmp, shuffle_mode="cyclic", validate_splits=False,
+                    )
+                self.assertEqual(ctx_cmp.exception.exit_code, 5)
+                self.assertEqual(len(calls_cmp), fail_call + 1)
+
+            # Concurrent workers=4 on full 15-case tree calibration aborts immediately on exit-5.
+            cli_w4, calls_w4 = _stub_client_handler(
+                lambda idx, body: {"answers": {}, "retention": "stored" if idx == 0 else "not-stored"}
+            )
+            with self.assertRaises(client.RetentionHardStopError) as ctx_w4:
+                calibration.evaluate_calibration(
+                    mode="live", controls_dir=REPO_ROOT / "evals" / "controls",
+                    mutant_spec_path=GATED_TREE_SPEC_PATH, live_client=cli_w4,
+                    shuffle_mode="cyclic", workers=4, categories=("mutant-triage",),
+                )
+            self.assertEqual(ctx_w4.exception.exit_code, 5)
+            self.assertLess(len(calls_w4), 12)
 
 
 if __name__ == "__main__":
