@@ -17,7 +17,9 @@ sys.path.insert(0, str(ENGINE_GRADE_DIR))
 
 from assertions import (  # noqa: E402
     check_test_body,
+    find_ctor_aliases,
     find_shadowed_assertion_macros,
+    find_shadowed_result_types,
     main as assertions_main,
 )
 from mapper import (  # noqa: E402
@@ -143,6 +145,25 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("dead_irref_let_else", '#[allow(irrefutable_let_patterns)]\nlet _ = engine::ok() else { panic!("dead"); };'),
             ("uncond_loop_panic", 'loop { panic!("always"); }'),
             ("uncond_while_true_panic", 'while true { panic!("always"); }'),
+            # Round 3 Findings 4, 5, 6 & Nit 2: cfg match arms, loop divergence, cfg!(), (0..0).rev(), trunc div.
+            ("dead_cfg_match_arm", "match engine::ok() { #[cfg(any())] _ => assert!(engine::ok()), _ => {} }"),
+            ("dead_cfg_feature_match_arm", 'match engine::ok() { #[cfg(feature = "off")] _ => { assert!(engine::ok()); } _ => {} }'),
+            ("dead_inner_cfg_match", "match engine::ok() { #![cfg(any())] _ => assert!(engine::ok()) }"),
+            ("dead_after_loop_return", "loop { return; } assert!(engine::ok());"),
+            ("dead_after_loop_panic", 'loop { panic!("boom"); } assert!(engine::ok());'),
+            ("dead_after_while_true_return", "while true { return; } assert!(engine::ok());"),
+            ("dead_after_for_lit_return", "for _ in [1] { return; } assert!(engine::ok());"),
+            ("dead_after_for_range_panic", 'for _ in 0..3 { panic!("boom"); } assert!(engine::ok());'),
+            ("dead_after_nested_loop_return", "loop { loop { break; } return; } assert!(engine::ok());"),
+            ("dead_if_cfg_any", "if cfg!(any()) { assert!(engine::ok()); }"),
+            ("dead_if_cfg_feature", 'if cfg!(feature = "off") { assert!(engine::ok()); }'),
+            ("dead_if_cfg_feature_else", 'if cfg!(feature = "off") {} else { assert!(engine::ok()); }'),
+            ("dead_while_cfg_any", "while cfg!(any()) { assert!(engine::ok()); }"),
+            ("dead_if_not_cfg_test", "if !cfg!(test) { assert!(engine::ok()); }"),
+            ("dead_for_empty_range_rev", "for _ in (0..0).rev() { assert!(engine::ok()); }"),
+            ("dead_for_empty_arr_copied_enum", "for _ in [].iter().copied().enumerate() { assert!(engine::ok()); }"),
+            ("dead_for_empty_arr_cloned_rev", "for _ in [].iter().cloned().rev() { assert!(engine::ok()); }"),
+            ("dead_if_neg_trunc_div_false", "if -7 / 2 == -4 { assert!(engine::ok()); }"),
         ]
         for name, body in cases:
             res = check_test_body(body, fn_name=name)
@@ -225,6 +246,13 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("unused_mut_ref_alias_taut", "let mut x = 0; let r = &mut x; assert_eq!(x, 0);"),
             ("wild_mut_ref_taut", "let mut x = 0; let _ = &mut x; assert_eq!(x, 0);"),
             ("hex_f32_suffix_not_stripped", "assert!(0x1f32 == 0x1f32);"),
+            # Round 3 Finding 6 & Nit 2: no-op &mut alias drop/read, huge int division without OverflowError.
+            ("noop_mut_alias_discard_taut", "let mut x = true; let r = &mut x; let _ = r; assert!(x);"),
+            ("noop_mut_alias_deref_read_taut", "let mut x = true; let r = &mut x; let _ = *r; assert!(x);"),
+            ("noop_mut_alias_std_drop_taut", "let mut x = true; let r = &mut x; drop(r); assert!(x);"),
+            ("huge_int_div_taut", f"assert_eq!({'1' + '0' * 350} / 2, {'5' + '0' * 349});"),
+            ("huge_int_compound_div_taut", f"let mut x = {'1' + '0' * 350}; x /= 2; assert_eq!(x, {'5' + '0' * 349});"),
+            ("neg_trunc_div_taut", "assert_eq!(-7 / 2, -3);"),
         ]
         for name, body in cases:
             res = check_test_body(body, fn_name=name)
@@ -301,11 +329,28 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("res_tail_unsafe_ok", "unsafe { Ok(()) }", "no_assertion"),
             ("res_tail_block_ok", "{ Ok(()) }", "no_assertion"),
             ("res_lit_match_try", "match 1 { _ => Ok::<(), String>(()) }?; Ok(())", "tautological_assertion"),
+            # Round 3 Nit 3: Ok(...) wrapper preserved across local let binding.
+            ("res_let_ok_expr_tail", "let r = Ok(engine::run()); r", "no_assertion"),
+            ("res_let_ok_expr_return", "let r = Ok(engine::run()); return r;", "no_assertion"),
+            ("res_let_ok_expr_try", "let r = Ok(engine::run()); r?; Ok(())", "tautological_assertion"),
         ]
         for name, body, expected_status in bad:
             res = check_test_body(body, sig_source=sig, fn_name=name)
             self.assertFalse(res.passed, msg=f"{name}: {res}")
             self.assertEqual(res.status, expected_status, msg=f"{name}: {res}")
+
+        # Round 3 Finding 3: body/file-level shadowed Result rejected for bare `-> Result`.
+        self.assertEqual(
+            check_test_body("type Result = (); engine::noop()", sig_source="() -> Result", fn_name="body_shadow_res").status,
+            "no_assertion",
+        )
+        self.assertEqual(
+            check_test_body("engine::noop()", sig_source="() -> Result", fn_name="file_shadow_res", file_shadowed_result=True).status,
+            "no_assertion",
+        )
+        self.assertTrue(
+            check_test_body("engine::run()?; Ok(())", sig_source="() -> std::result::Result<(), String>", fn_name="std_res_ok", file_shadowed_result=True).passed
+        )
 
         good = [
             ("res_try_call", "let out = engine::run()?; Ok(())", sig),
@@ -319,6 +364,8 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("res_tail_block_propagate", "{ engine::check_ffi() }", "() -> Result<(), String>"),
             ("res_return_if_err", 'return if engine::ok() { Ok(()) } else { Err("fail".into()) };', sig),
             ("res_stmt_match_try", "match engine::run() { Ok(v) => Ok(v), Err(e) => Err(e) }?; Ok(())", "() -> Result<(), String>"),
+            ("res_let_ok_assert_eq", "let r = Ok(engine::run()); assert_eq!(r, Ok(1)); Ok(())", sig),
+            ("res_let_ok_mut_reassigned", "let mut r = Ok(engine::run()); if engine::ok() { r = engine::try_it(); } r", sig),
         ]
         for name, body, s in good:
             res = check_test_body(body, sig_source=s, fn_name=name)
@@ -368,6 +415,23 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("for_each_closure_mut_var", "let mut count = 0; items.iter().for_each(|_| { count += 1; }); assert_eq!(count, 3);"),
             ("mut_ref_local_alias_call", "let mut x = 0; let r = &mut x; engine::fill(r); assert_eq!(x, 5);"),
             ("loop_conditional_panic", 'loop { if engine::done() { break; } if engine::bad() { panic!("bad"); } }'),
+            # Round 3 Findings 4, 5, 6 & Nits 1, 2 non-false-positive cases.
+            ("match_allow_attr_arm", "match engine::ok() { #[allow(unreachable_patterns)] _ => assert!(engine::ok()) }"),
+            ("match_cfg_test_arm", "match engine::ok() { #[cfg(test)] _ => assert!(engine::ok()) }"),
+            ("loop_break_then_assert", "loop { break; } assert!(engine::ok());"),
+            ("loop_cond_break_then_assert", "loop { if engine::done() { break; } } assert!(engine::ok());"),
+            ("loop_cond_break_else_return_then_assert", "loop { if engine::done() { break; } return; } assert!(engine::ok());"),
+            ("for_lit_cond_continue_then_assert", "for _ in [1] { if engine::ok() { continue; } return; } assert!(engine::ok());"),
+            ("labeled_outer_break_then_assert", "'a: loop { loop { break 'a; } return; } assert!(engine::ok());"),
+            ("mut_ref_deref_assign", "let mut x = 0; let r = &mut x; *r = engine::val(); assert_eq!(x, 1);"),
+            ("mut_ref_paren_deref_assign", "let mut x = 0; let r = &mut x; (*r) = engine::val(); assert_eq!(x, 1);"),
+            ("mut_ref_method_call", "let mut x = [0; 2]; let r = &mut x; r.fill(engine::val()); assert_eq!(x[0], 1);"),
+            ("mut_ref_chained_alias_call", "let mut x = 0; let r = &mut x; let r2 = r; engine::fill(r2); assert_eq!(x, 1);"),
+            ("if_cfg_test_assert", "if cfg!(test) { assert!(engine::ok()); }"),
+            ("for_nonempty_range_rev", "for i in (0..3).rev() { assert!(engine::check(i)); }"),
+            ("for_nonempty_arr_copied_enum", 'for (i, c) in ["a", "b"].iter().copied().enumerate() { assert!(engine::check(i, c)); }'),
+            ("turbofish_double_lt_assert", "assert_eq!(Foo::<<A as B>::C>::bar(), 1);"),
+            ("if_neg_trunc_div_true", "if -7 / 2 == -3 { assert!(engine::ok()); }"),
         ]
         for name, body in good:
             res = check_test_body(body, fn_name=name)
@@ -402,10 +466,59 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             self.assertEqual(res_body.status, "shadowed_assertion_macro", msg=bad_use)
 
         # Standard library imports must not false-positive.
-        std_src = "use std::assert_eq;\nuse core::assert;\n#[test]\nfn f() { assert_eq!(a(), 1); }\n"
+        std_src = "use std::assert_eq;\nuse core::assert;\nuse std::panic;\nuse core::panic;\nuse std::panic::{self, catch_unwind};\n#[test]\nfn f() { assert_eq!(a(), 1); }\n"
         self.assertEqual(find_shadowed_assertion_macros(std_src), ())
         self.assertTrue(check_test_body("use std::assert_eq;\nassert_eq!(engine::run(), 1);", fn_name="std_ok").passed)
         self.assertTrue(check_test_body("use core::assert;\nassert!(engine::ok());", fn_name="core_ok").passed)
+        self.assertTrue(check_test_body("use std::panic;\nassert!(engine::ok());", fn_name="std_panic_ok").passed)
+
+        # Round 3 Finding 1: panic! / unreachable! / unimplemented! / todo! macro shadowing.
+        for macro_name in ("panic", "unreachable", "unimplemented", "todo"):
+            body_shadow = f'macro_rules! {macro_name} {{ ($($t:tt)*) => {{}}; }}\nif !engine::ok() {{ panic!("boom"); }}'
+            res_p = check_test_body(body_shadow, fn_name=f"shadow_{macro_name}")
+            self.assertFalse(res_p.passed, msg=macro_name)
+            self.assertEqual(res_p.status, "shadowed_assertion_macro", msg=macro_name)
+            self.assertTrue(find_shadowed_assertion_macros(f"#[proc_macro]\npub fn {macro_name}() {{}}\n"), msg=macro_name)
+            self.assertTrue(find_shadowed_assertion_macros(f"use evil::{macro_name};\n"), msg=macro_name)
+            self.assertTrue(find_shadowed_assertion_macros(f"use std::stringify as {macro_name};\n"), msg=macro_name)
+
+        # Round 3 Finding 2: macro-body `use` (e.g. stringify!(use)) must not swallow subsequent macro_rules!/use.
+        stringify_use_src = (
+            "fn helper() -> &'static str { stringify!(use) }\n"
+            "macro_rules! assert_eq { ($($t:tt)*) => {}; }\n"
+        )
+        self.assertTrue(find_shadowed_assertion_macros(stringify_use_src))
+        precise_capture_src = (
+            "fn helper() -> impl Copy + use<> { 1 }\n"
+            "macro_rules! assert_eq { ($($t:tt)*) => {}; }\n"
+        )
+        self.assertTrue(find_shadowed_assertion_macros(precise_capture_src))
+        ctor_after_macro_use = (
+            "fn helper() -> &'static str { concat!(use) }\n"
+            "use std::result::Result::Ok as Pass;\n"
+        )
+        self.assertEqual(find_ctor_aliases(ctor_after_macro_use), {"Pass": "Ok"})
+        self.assertEqual(
+            find_shadowed_assertion_macros("fn helper() -> &'static str { stringify!(macro_rules! assert_eq { () => {}; }) }\n"),
+            (),
+        )
+
+        # Round 3 Finding 3: shadowed Result type detection & non-false-positives.
+        for bad_res_src in (
+            "type Result = ();\n",
+            "pub struct Result;\n",
+            "enum Result { Unit }\n",
+            "use std::marker::PhantomData as Result;\n",
+        ):
+            self.assertTrue(find_shadowed_result_types(bad_res_src), msg=bad_res_src)
+        for ok_res_src in (
+            "type Result<T> = std::result::Result<T, String>;\n",
+            "type Result<T, E = String> = core::result::Result<T, E>;\n",
+            "impl MyTrait for Foo { type Result = (); }\n",
+            "impl<const N: usize> MyTrait for Foo where Bar<{ N + 1 }>: Sized { type Result = (); }\n",
+            "fn helper() -> &'static str { stringify!(type Result = ();) }\n",
+        ):
+            self.assertEqual(find_shadowed_result_types(ok_res_src), (), msg=ok_res_src)
 
 
 class AssertionStrengthIntegrationTests(unittest.TestCase):
@@ -565,6 +678,59 @@ mod tests {
                 ],
                 "engine::engine$spoofed",
             ),
+            (
+                "stringify_use_before_macro_rules",
+                [
+                    (
+                        "crates/engine",
+                        "engine",
+                        {
+                            "src/lib.rs": (
+                                "fn helper() -> &'static str { stringify!(use) }\n"
+                                "macro_rules! assert_eq { ($($t:tt)*) => {}; }\n"
+                                "// requirement: REQ-SHADOW\n#[test]\nfn spoofed() { assert_eq!(compute(), 999); }\n"
+                            )
+                        },
+                    )
+                ],
+                "engine::engine$spoofed",
+            ),
+            (
+                "file_type_result_unit_spoof",
+                [
+                    (
+                        "crates/engine",
+                        "engine",
+                        {"src/lib.rs": "type Result = ();\n// requirement: REQ-SHADOW\n#[test]\nfn spoofed() -> Result { engine::noop() }\n"},
+                    )
+                ],
+                "engine::engine$spoofed",
+            ),
+            (
+                "file_struct_result_spoof",
+                [
+                    (
+                        "crates/engine",
+                        "engine",
+                        {"src/lib.rs": "struct Result;\n// requirement: REQ-SHADOW\n#[test]\nfn spoofed() -> Result { engine::noop() }\n"},
+                    )
+                ],
+                "engine::engine$spoofed",
+            ),
+            (
+                "cross_file_type_result_spoof",
+                [
+                    (
+                        "crates/engine",
+                        "engine",
+                        {
+                            "src/evil.rs": "pub type Result = ();\n",
+                            "src/lib.rs": "mod evil;\nuse evil::Result;\n// requirement: REQ-SHADOW\n#[test]\nfn spoofed() -> Result { engine::noop() }\n",
+                        },
+                    )
+                ],
+                "engine::engine$spoofed",
+            ),
         ]
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
@@ -577,6 +743,27 @@ mod tests {
                 self.assertFalse(claims[0].assertion_check.passed, msg=f"{name}: {claims[0].assertion_check}")
                 res = join_claims_with_nextest(reg, claims, parse_nextest_run_bytes(_run_bytes([("ok", nextest_id)])))
                 self.assertEqual((res.by_id["REQ-SHADOW"].status, res.by_id["REQ-SHADOW"].credited), ("failed", False), msg=name)
+
+            # Legitimate std::result::Result type alias must still pass end-to-end.
+            ok_repo = base / "legit_result_alias"
+            _write_crate(
+                ok_repo,
+                "crates/engine",
+                "engine",
+                {
+                    "src/lib.rs": (
+                        "type Result<T> = std::result::Result<T, String>;\n"
+                        "// requirement: REQ-SHADOW\n"
+                        "#[test]\n"
+                        "fn legit() -> Result<()> { engine::run()?; Ok(()) }\n"
+                    )
+                },
+            )
+            ok_claims = extract_claims(ok_repo)
+            self.assertEqual(len(ok_claims), 1)
+            self.assertTrue(ok_claims[0].assertion_check.passed, msg=ok_claims[0].assertion_check)
+            ok_res = join_claims_with_nextest(reg, ok_claims, parse_nextest_run_bytes(_run_bytes([("ok", "engine::engine$legit")])))
+            self.assertEqual((ok_res.by_id["REQ-SHADOW"].status, ok_res.by_id["REQ-SHADOW"].credited), ("passed", True))
 
     def test_missing_assertion_check_fails_closed(self) -> None:
         reg = _make_register(["REQ-A"])

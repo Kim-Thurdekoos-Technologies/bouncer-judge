@@ -30,9 +30,12 @@ try:
     from .assertions import (
         AssertionCheckResult,
         AssertionStrengthError,
+        _file_has_non_std_result_or_glob_import,
+        _signature_uses_non_std_qualified_result,
         check_test_body,
         find_ctor_aliases,
         find_shadowed_assertion_macros,
+        find_shadowed_result_types,
     )
     from .register import (
         DEFAULT_REGISTER_PATH,
@@ -46,9 +49,12 @@ except ImportError:
     from assertions import (  # type: ignore[no-redef]
         AssertionCheckResult,
         AssertionStrengthError,
+        _file_has_non_std_result_or_glob_import,
+        _signature_uses_non_std_qualified_result,
         check_test_body,
         find_ctor_aliases,
         find_shadowed_assertion_macros,
+        find_shadowed_result_types,
     )
     from register import (  # type: ignore[no-redef]
         DEFAULT_REGISTER_PATH,
@@ -621,11 +627,13 @@ def _locate_fn_body(tokens: Sequence[_Tok], idx: int, rel_path: str) -> tuple[in
 @dataclass(frozen=True)
 class _ParsedRustFile:
     claims: list[TestClaim]
+    claim_recheck_args: list[tuple[str, str, tuple[str, ...], int, tuple[tuple[int, str], ...], dict[str, str], bool] | None]
     fn_sites: list[tuple[tuple[str, ...], str, int, str]]
     forbidden_constructs: list[tuple[int, str]]
     gated_mod_prefixes: list[tuple[tuple[str, ...], int, str]]
     workspace_shadowed_macros: list[tuple[int, str]]
     pkg_shadowed_macros: list[tuple[int, str]]
+    has_shadowed_result: bool = False
 
 
 def _parse_rust_claims_in_source(
@@ -633,12 +641,15 @@ def _parse_rust_claims_in_source(
 ) -> _ParsedRustFile:
     tokens = _tokenize_rust(source, rel_path)
     claims: list[TestClaim] = []
+    claim_recheck_args: list[tuple[str, str, tuple[str, ...], int, tuple[tuple[int, str], ...], dict[str, str], bool] | None] = []
     fn_sites: list[tuple[tuple[str, ...], str, int, str]] = []
     forbidden_constructs = _find_forbidden_package_constructs(tokens, rel_path)
     gated_mod_prefixes: list[tuple[tuple[str, ...], int, str]] = []
     try:
         file_shadowed_macros = find_shadowed_assertion_macros(source, rel_path)
         file_ctor_aliases = find_ctor_aliases(source, rel_path)
+        file_shadowed_results = find_shadowed_result_types(source, rel_path)
+        file_imports_non_std_result = _file_has_non_std_result_or_glob_import(source, rel_path)
     except AssertionStrengthError as exc:
         raise MapperError(str(exc)) from exc
     workspace_shadowed_macros = [
@@ -795,6 +806,7 @@ def _parse_rust_claims_in_source(
                                 status="malformed_body",
                                 reason=f"{rel_path}:{fn_line}: claiming test {fn_name!r} has no body block",
                             )
+                            recheck_arg = None
                         else:
                             sig_source = source[tokens[name_idx].end : tokens[open_brace_idx].start]
                             body_source = source[tokens[open_brace_idx].end : tokens[close_brace_idx].start]
@@ -808,6 +820,19 @@ def _parse_rust_claims_in_source(
                                 base_line=tokens[open_brace_idx].line,
                                 file_shadowed_macros=file_shadowed_macros,
                                 file_ctor_aliases=file_ctor_aliases,
+                                file_shadowed_result=bool(file_shadowed_results),
+                            )
+                            can_be_cross_file_shadowed = file_imports_non_std_result or _signature_uses_non_std_qualified_result(
+                                sig_source, rel_path
+                            )
+                            recheck_arg = (
+                                body_source,
+                                sig_source,
+                                attr_texts,
+                                tokens[open_brace_idx].line,
+                                file_shadowed_macros,
+                                file_ctor_aliases,
+                                can_be_cross_file_shadowed,
                             )
                         claims.append(
                             TestClaim(
@@ -823,6 +848,7 @@ def _parse_rust_claims_in_source(
                                 assertion_check=assertion_check,
                             )
                         )
+                        claim_recheck_args.append(recheck_arg)
                     pending_claims.clear()
                     pending_attrs.clear()
                     idx = next_idx
@@ -843,11 +869,13 @@ def _parse_rust_claims_in_source(
     parse_scope(0, (), expect_brace_end=False)
     return _ParsedRustFile(
         claims=claims,
+        claim_recheck_args=claim_recheck_args,
         fn_sites=fn_sites,
         forbidden_constructs=forbidden_constructs,
         gated_mod_prefixes=gated_mod_prefixes,
         workspace_shadowed_macros=workspace_shadowed_macros,
         pkg_shadowed_macros=pkg_shadowed_macros,
+        has_shadowed_result=bool(file_shadowed_results),
     )
 
 
@@ -1021,11 +1049,20 @@ def extract_claims(candidate_root: str | Path, *, scan_dirs: Sequence[str] = DEF
     root = Path(candidate_root)
     pkg_cache: dict[Path, _CargoPackage | None] = {}
     all_claims: list[TestClaim] = []
-    claim_entries: list[tuple[TestClaim, Path, frozenset[tuple[str, str]], tuple[str, ...]]] = []
+    claim_entries: list[
+        tuple[
+            TestClaim,
+            Path,
+            frozenset[tuple[str, str]],
+            tuple[str, ...],
+            tuple[str, str, tuple[str, ...], int, tuple[tuple[int, str], ...], dict[str, str], bool] | None,
+        ]
+    ] = []
     claiming_pkgs: dict[Path, str] = {}
     pkg_forbidden_constructs: dict[Path, list[tuple[str, int, str]]] = {}
     pkg_shadowed_macro_defs: dict[Path, list[tuple[str, int, str]]] = {}
     workspace_shadowed_macro_defs: list[tuple[str, int, str]] = []
+    workspace_has_shadowed_result = False
     pkg_gated_mod_prefixes: dict[Path, list[tuple[frozenset[tuple[str, str]], tuple[str, ...], str, int, str]]] = {}
     fn_sites_by_id: dict[str, list[tuple[str, int, str]]] = {}
 
@@ -1068,6 +1105,8 @@ def extract_claims(candidate_root: str | Path, *, scan_dirs: Sequence[str] = DEF
             pkg_shadowed_macro_defs.setdefault(pkg.pkg_dir, []).extend(
                 (rel_posix, line, desc) for line, desc in parsed.pkg_shadowed_macros
             )
+        if parsed.has_shadowed_result:
+            workspace_has_shadowed_result = True
         if parsed.gated_mod_prefixes and tkeys:
             pkg_gated_mod_prefixes.setdefault(pkg.pkg_dir, []).extend(
                 (tkeys, prefix, rel_posix, line, desc) for prefix, line, desc in parsed.gated_mod_prefixes
@@ -1077,8 +1116,8 @@ def extract_claims(candidate_root: str | Path, *, scan_dirs: Sequence[str] = DEF
                 fn_sites_by_id.setdefault(nid, []).append((fpath, fline, fname))
         if parsed.claims:
             claiming_pkgs[pkg.pkg_dir] = pkg.name
-            for claim in parsed.claims:
-                claim_entries.append((claim, pkg.pkg_dir, tkeys, file_mod_parts))
+            for claim, recheck_arg in zip(parsed.claims, parsed.claim_recheck_args):
+                claim_entries.append((claim, pkg.pkg_dir, tkeys, file_mod_parts, recheck_arg))
             all_claims.extend(parsed.claims)
 
     for pkg_dir in sorted(claiming_pkgs):
@@ -1090,7 +1129,7 @@ def extract_claims(candidate_root: str | Path, *, scan_dirs: Sequence[str] = DEF
             )
 
     updated_claims: list[TestClaim] = []
-    for claim, pkg_dir, claim_tkeys, claim_file_mods in sorted(
+    for claim, pkg_dir, claim_tkeys, claim_file_mods, recheck_arg in sorted(
         claim_entries, key=lambda e: (e[0].file_path, e[0].line, e[0].fn_name)
     ):
         for decl_tkeys, decl_prefix, decl_rel, decl_line, attr_desc in pkg_gated_mod_prefixes.get(pkg_dir, ()):
@@ -1100,6 +1139,37 @@ def extract_claims(candidate_root: str | Path, *, scan_dirs: Sequence[str] = DEF
                     f"forbidden conditional attribute {attr_desc} at {decl_rel}:{decl_line}; "
                     "only exact #[cfg(test)] / #![cfg(test)] is allowed"
                 )
+        if (
+            workspace_has_shadowed_result
+            and recheck_arg is not None
+            and recheck_arg[6]
+            and claim.assertion_check is not None
+            and claim.assertion_check.passed
+        ):
+            r_body, r_sig, r_attrs, r_base_line, r_shadows, r_ctors, _ = recheck_arg
+            rechecked = check_test_body(
+                r_body,
+                sig_source=r_sig,
+                attrs=r_attrs,
+                fn_name=claim.fn_name,
+                rel_path=claim.file_path,
+                base_line=r_base_line,
+                file_shadowed_macros=r_shadows,
+                file_ctor_aliases=r_ctors,
+                file_shadowed_result=True,
+            )
+            claim = TestClaim(
+                file_path=claim.file_path,
+                line=claim.line,
+                fn_name=claim.fn_name,
+                test_path=claim.test_path,
+                package_name=claim.package_name,
+                target_kind=claim.target_kind,
+                candidate_nextest_ids=claim.candidate_nextest_ids,
+                requirement_ids=claim.requirement_ids,
+                ignored_in_source=claim.ignored_in_source,
+                assertion_check=rechecked,
+            )
         shadows = list(pkg_shadowed_macro_defs.get(pkg_dir, ())) + workspace_shadowed_macro_defs
         if shadows and (claim.assertion_check is None or claim.assertion_check.passed):
             s_rel, s_line, s_desc = sorted(shadows)[0]
