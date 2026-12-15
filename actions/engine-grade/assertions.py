@@ -2555,13 +2555,15 @@ class _BodyAnalyzer:
         if len(or_parts) > 1:
             part_cond = in_conditional
             for part in or_parts:
+                if _has_forbidden_cfg_macro(part, self.rel_path):
+                    break
                 pdiv = self._scan_expr(part, literal_vars, in_conditional=part_cond, cond_has_matches=cond_has_matches)
                 if pdiv:
                     if part_cond == in_conditional:
                         return pdiv
                     continue
                 pb = _eval_const_bool(part, literal_vars, self.rel_path, self.ctor_aliases)
-                if pb is True:
+                if pb is True or (pb is None and _is_pure_literal_expr(part, literal_vars, self.rel_path, self.ctor_aliases)):
                     break
                 if pb is not False:
                     part_cond = True
@@ -2571,13 +2573,15 @@ class _BodyAnalyzer:
         if len(and_parts) > 1:
             part_cond = in_conditional
             for part in and_parts:
+                if _has_forbidden_cfg_macro(part, self.rel_path):
+                    break
                 pdiv = self._scan_expr(part, literal_vars, in_conditional=part_cond, cond_has_matches=cond_has_matches)
                 if pdiv:
                     if part_cond == in_conditional:
                         return pdiv
                     continue
                 pb = _eval_const_bool(part, literal_vars, self.rel_path, self.ctor_aliases)
-                if pb is False:
+                if pb is False or (pb is None and _is_pure_literal_expr(part, literal_vars, self.rel_path, self.ctor_aliases)):
                     break
                 if pb is not True:
                     part_cond = True
@@ -3380,6 +3384,30 @@ class _BodyAnalyzer:
                         return mdiv
                     i = next_i + int(next_i < n and _is_op(tokens[next_i], ";"))
                     continue
+            if tok.kind == "LIFETIME" and i + 2 < n and _is_op(tokens[i + 1], ":"):
+                nxt_tok = tokens[i + 2]
+                if nxt_tok.kind == "IDENT" and nxt_tok.text in ("while", "for", "loop"):
+                    next_i, ldiv = self._walk_loop(tokens, i + 2, literal_vars, in_conditional=in_conditional)
+                    if ldiv:
+                        return ldiv
+                    i = next_i + int(next_i < n and _is_op(tokens[next_i], ";"))
+                    continue
+                if _is_op(nxt_tok, "{"):
+                    close = _match_delim(tokens, i + 2, self.rel_path)
+                    if not (close + 1 < n and self._is_expr_continuation(tokens[close + 1])):
+                        pre_vars, pre_ok = dict(literal_vars), set(self.ok_vars)
+                        bvars, bdecl = dict(pre_vars), set()
+                        bdiv = self._walk_block(
+                            tokens[i + 3 : close], bvars, in_conditional=in_conditional, cond_has_matches=cond_has_matches, is_fn_root=(is_fn_root and close + 1 == n), declared=bdecl
+                        )
+                        branch_ok = self.ok_vars
+                        self.ok_vars = set(pre_ok)
+                        self._sync_branch(literal_vars, pre_vars, bvars, set(), bdecl, unconditional=(not in_conditional))
+                        self._sync_ok_vars(self.ok_vars, pre_ok, branch_ok, set(), bdecl, unconditional=(not in_conditional))
+                        if bdiv == _DIV_FN:
+                            return _DIV_FN
+                        i = close + 1 + int(close + 1 < n and _is_op(tokens[close + 1], ";"))
+                        continue
             if tok.kind == "IDENT" and tok.text in ("while", "for", "loop"):
                 next_i, ldiv = self._walk_loop(tokens, i, literal_vars, in_conditional=in_conditional)
                 if ldiv:
@@ -3418,6 +3446,23 @@ class _BodyAnalyzer:
                         return bdiv
                     i = close + 1 + int(close + 1 < n and _is_op(tokens[close + 1], ";"))
                     continue
+            if tok.kind == "IDENT" or _is_op(tok, "::"):
+                segs, after = _parse_leading_path(tokens, i)
+                if segs and after + 1 < n and _is_op(tokens[after], "!") and _is_op(tokens[after + 1], "{"):
+                    close = _match_delim(tokens, after + 1, self.rel_path)
+                    if not (close + 1 < n and self._is_expr_continuation(tokens[close + 1])):
+                        has_semi = close + 1 < n and _is_op(tokens[close + 1], ";")
+                        sdiv = self._scan_expr(
+                            tokens[i : close + 1],
+                            literal_vars,
+                            in_conditional=in_conditional,
+                            cond_has_matches=cond_has_matches,
+                            is_tail_return=(is_fn_root and not has_semi and close + 1 == n),
+                        )
+                        if sdiv:
+                            return sdiv
+                        i = close + 2 if has_semi else (close + 1)
+                        continue
 
             j = i
             while j < n and not _is_op(tokens[j], ";"):

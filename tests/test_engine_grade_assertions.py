@@ -164,6 +164,10 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("dead_for_empty_arr_copied_enum", "for _ in [].iter().copied().enumerate() { assert!(engine::ok()); }"),
             ("dead_for_empty_arr_cloned_rev", "for _ in [].iter().cloned().rev() { assert!(engine::ok()); }"),
             ("dead_if_neg_trunc_div_false", "if -7 / 2 == -4 { assert!(engine::ok()); }"),
+            # Round 3 review follow-up: short-circuit cfg!/unevaluated-literal || and &&.
+            ("dead_short_circuit_cfg_all_or", "let _ = cfg!(all()) || { assert!(engine::ok()); true };"),
+            ("dead_short_circuit_cfg_any_and", "let _ = cfg!(any()) && { assert!(engine::ok()); true };"),
+            ("dead_short_circuit_lit_cast_or", "let _ = (1 as i32) == 1 || { assert!(engine::ok()); true };"),
         ]
         for name, body in cases:
             res = check_test_body(body, fn_name=name)
@@ -253,6 +257,10 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("huge_int_div_taut", f"assert_eq!({'1' + '0' * 350} / 2, {'5' + '0' * 349});"),
             ("huge_int_compound_div_taut", f"let mut x = {'1' + '0' * 350}; x /= 2; assert_eq!(x, {'5' + '0' * 349});"),
             ("neg_trunc_div_taut", "assert_eq!(-7 / 2, -3);"),
+            # Round 3 review follow-up: brace-delimited macro & labeled loop/block statement boundaries.
+            ("brace_macro_then_let_taut", 'println! { "hi" }\nlet x = 1;\nassert_eq!(x, 1);'),
+            ("labeled_loop_then_let_taut", "'a: loop { break 'a; }\nlet x = 1;\nassert_eq!(x, 1);"),
+            ("labeled_block_then_let_taut", "'a: { break 'a; }\nlet x = 1;\nassert_eq!(x, 1);"),
         ]
         for name, body in cases:
             res = check_test_body(body, fn_name=name)
@@ -333,6 +341,7 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("res_let_ok_expr_tail", "let r = Ok(engine::run()); r", "no_assertion"),
             ("res_let_ok_expr_return", "let r = Ok(engine::run()); return r;", "no_assertion"),
             ("res_let_ok_expr_try", "let r = Ok(engine::run()); r?; Ok(())", "tautological_assertion"),
+            ("res_brace_macro_then_let_ok", 'println! { "hi" }\nlet r = Ok(engine::run());\nr', "no_assertion"),
         ]
         for name, body, expected_status in bad:
             res = check_test_body(body, sig_source=sig, fn_name=name)
@@ -432,6 +441,8 @@ class AssertionStrengthUnitTests(unittest.TestCase):
             ("for_nonempty_arr_copied_enum", 'for (i, c) in ["a", "b"].iter().copied().enumerate() { assert!(engine::check(i, c)); }'),
             ("turbofish_double_lt_assert", "assert_eq!(Foo::<<A as B>::C>::bar(), 1);"),
             ("if_neg_trunc_div_true", "if -7 / 2 == -3 { assert!(engine::ok()); }"),
+            ("short_circuit_cfg_test_and", "let _ = cfg!(test) && { assert!(engine::ok()); true };"),
+            ("brace_macro_assert_eq", "assert_eq! { engine::run(), 1 }"),
         ]
         for name, body in good:
             res = check_test_body(body, fn_name=name)
