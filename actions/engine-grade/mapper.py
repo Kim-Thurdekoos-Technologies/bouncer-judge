@@ -27,6 +27,16 @@ from types import MappingProxyType
 from typing import Any
 
 try:
+    from .assertions import (
+        AssertionCheckResult,
+        AssertionStrengthError,
+        _file_has_non_std_result_or_glob_import,
+        _signature_uses_non_std_qualified_result,
+        check_test_body,
+        find_ctor_aliases,
+        find_shadowed_assertion_macros,
+        find_shadowed_result_types,
+    )
     from .register import (
         DEFAULT_REGISTER_PATH,
         REQ_ID_RE,
@@ -36,6 +46,16 @@ try:
         load_register,
     )
 except ImportError:
+    from assertions import (  # type: ignore[no-redef]
+        AssertionCheckResult,
+        AssertionStrengthError,
+        _file_has_non_std_result_or_glob_import,
+        _signature_uses_non_std_qualified_result,
+        check_test_body,
+        find_ctor_aliases,
+        find_shadowed_assertion_macros,
+        find_shadowed_result_types,
+    )
     from register import (  # type: ignore[no-redef]
         DEFAULT_REGISTER_PATH,
         REQ_ID_RE,
@@ -73,9 +93,11 @@ class TestClaim:
     candidate_nextest_ids: tuple[str, ...]
     requirement_ids: tuple[str, ...]
     ignored_in_source: bool = False
+    assertion_check: AssertionCheckResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "assertion_check": self.assertion_check.to_dict() if self.assertion_check is not None else None,
             "candidate_nextest_ids": list(self.candidate_nextest_ids),
             "file_path": self.file_path,
             "fn_name": self.fn_name,
@@ -217,6 +239,8 @@ class _Tok:
     kind: str  # IDENT, PUNCT, STRING, ATTR_START, INNER_ATTR_START, LINE_COMMENT, BLANK
     text: str
     line: int
+    start: int = 0
+    end: int = 0
 
 
 def _tokenize_rust(source: str, rel_path: str) -> list[_Tok]:
@@ -227,7 +251,7 @@ def _tokenize_rust(source: str, rel_path: str) -> list[_Tok]:
     def mark_blank() -> None:
         nonlocal nl_gap
         if nl_gap >= 2 and tokens and tokens[-1].kind != "BLANK":
-            tokens.append(_Tok("BLANK", "", line))
+            tokens.append(_Tok("BLANK", "", line, i, i))
         nl_gap = 0
 
     while i < n:
@@ -242,7 +266,7 @@ def _tokenize_rust(source: str, rel_path: str) -> list[_Tok]:
             mark_blank()
             end = source.find("\n", i)
             end = n if end == -1 else end
-            tokens.append(_Tok("LINE_COMMENT", source[i:end], line))
+            tokens.append(_Tok("LINE_COMMENT", source[i:end], line, i, end))
             i = end
             continue
         if source[i : i + 2] == "/*":
@@ -273,7 +297,7 @@ def _tokenize_rust(source: str, rel_path: str) -> list[_Tok]:
                     raise MapperError(f"{rel_path}:{start_line}: unclosed raw string literal")
                 end = pos + len(closing)
                 line += source.count("\n", j + 1, end)
-                tokens.append(_Tok("STRING", source[i:end], start_line))
+                tokens.append(_Tok("STRING", source[i:end], start_line, i, end))
                 i = end
                 continue
         sq = i if ch == '"' else (i + 1 if ch in ("b", "c") and source[i + 1 : i + 2] == '"' else -1)
@@ -292,7 +316,7 @@ def _tokenize_rust(source: str, rel_path: str) -> list[_Tok]:
                     j += 1
             else:
                 raise MapperError(f"{rel_path}:{start_line}: unclosed string literal")
-            tokens.append(_Tok("STRING", source[i:j], start_line))
+            tokens.append(_Tok("STRING", source[i:j], start_line, i, j))
             i = j
             continue
         cq = i if ch == "'" else (i + 1 if ch == "b" and source[i + 1 : i + 2] == "'" else -1)
@@ -304,32 +328,35 @@ def _tokenize_rust(source: str, rel_path: str) -> list[_Tok]:
                     j += 1
                 if j >= n or source[j] != "'":
                     raise MapperError(f"{rel_path}:{start_line}: unclosed char literal")
-                i = j + 1
-                tokens.append(_Tok("STRING", source[cq:i], start_line))
+                end = j + 1
+                tokens.append(_Tok("STRING", source[cq:end], start_line, i, end))
+                i = end
                 continue
             if j + 1 < n and source[j] not in ("'", "\n") and source[j + 1] == "'":
-                i = j + 2
-                tokens.append(_Tok("STRING", source[cq:i], start_line))
+                end = j + 2
+                tokens.append(_Tok("STRING", source[cq:end], start_line, i, end))
+                i = end
                 continue
             m = IDENT_RE.match(source[j:]) if j < n else None
-            i = j + m.end() if m else j
-            tokens.append(_Tok("PUNCT", source[cq:i], start_line))
+            end = j + m.end() if m else j
+            tokens.append(_Tok("PUNCT", source[cq:end], start_line, i, end))
+            i = end
             continue
         if source[i : i + 3] == "#![":
-            tokens.append(_Tok("INNER_ATTR_START", "#![", line))
+            tokens.append(_Tok("INNER_ATTR_START", "#![", line, i, i + 3))
             i += 3
             continue
         if source[i : i + 2] == "#[":
-            tokens.append(_Tok("ATTR_START", "#[", line))
+            tokens.append(_Tok("ATTR_START", "#[", line, i, i + 2))
             i += 2
             continue
         if ch.isalpha() or ch == "_":
             m = IDENT_RE.match(source[i:])
             if m:
-                tokens.append(_Tok("IDENT", m.group(0), line))
+                tokens.append(_Tok("IDENT", m.group(0), line, i, i + m.end()))
                 i += m.end()
                 continue
-        tokens.append(_Tok("PUNCT", ch, line))
+        tokens.append(_Tok("PUNCT", ch, line, i, i + 1))
         i += 1
     return tokens
 
@@ -551,12 +578,62 @@ def _skip_item(tokens: Sequence[_Tok], idx: int, rel_path: str, *, semi_only: bo
     return idx
 
 
+def _locate_fn_body(tokens: Sequence[_Tok], idx: int, rel_path: str) -> tuple[int, int, int]:
+    """Locate `(open_brace_idx, close_brace_idx, next_idx)` for a `fn` item."""
+    paren = bracket = angle = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok.kind in ("ATTR_START", "INNER_ATTR_START"):
+            _, _, idx = _read_attr(tokens, idx, rel_path)
+            continue
+        if tok.kind == "PUNCT":
+            if tok.text == "(":
+                paren += 1
+            elif tok.text == ")":
+                paren = max(0, paren - 1)
+            elif tok.text == "[":
+                bracket += 1
+            elif tok.text == "]":
+                bracket = max(0, bracket - 1)
+            elif tok.text == "<" and paren == 0 and bracket == 0:
+                angle += 1
+            elif tok.text == ">" and paren == 0 and bracket == 0:
+                if not (idx > 0 and tokens[idx - 1].kind == "PUNCT" and tokens[idx - 1].text == "-" and tokens[idx - 1].end == tok.start):
+                    angle = max(0, angle - 1)
+            elif tok.text == "{":
+                end_after = _skip_delimited(tokens, idx, "{", "}", rel_path)
+                if paren == 0 and bracket == 0 and angle == 0:
+                    # Skip type-position macro arguments `Macro! { ... }` (preceded by `IDENT !`),
+                    # while keeping never-return bodies `fn f() -> ! { ... }` (preceded by `-> !`).
+                    p1 = idx - 1
+                    while p1 >= 0 and tokens[p1].kind in ("LINE_COMMENT", "BLANK"):
+                        p1 -= 1
+                    if p1 >= 0 and tokens[p1].kind == "PUNCT" and tokens[p1].text == "!":
+                        p2 = p1 - 1
+                        while p2 >= 0 and tokens[p2].kind in ("LINE_COMMENT", "BLANK"):
+                            p2 -= 1
+                        if p2 >= 0 and tokens[p2].kind == "IDENT":
+                            idx = end_after
+                            continue
+                    return idx, end_after - 1, end_after
+                idx = end_after
+                continue
+            elif tok.text == ";" and paren == 0 and bracket == 0 and angle == 0:
+                return -1, -1, idx + 1
+        idx += 1
+    raise MapperError(f"{rel_path}: unexpected EOF while parsing function item")
+
+
 @dataclass(frozen=True)
 class _ParsedRustFile:
     claims: list[TestClaim]
+    claim_recheck_args: list[tuple[str, str, tuple[str, ...], int, tuple[tuple[int, str], ...], dict[str, str], bool] | None]
     fn_sites: list[tuple[tuple[str, ...], str, int, str]]
     forbidden_constructs: list[tuple[int, str]]
     gated_mod_prefixes: list[tuple[tuple[str, ...], int, str]]
+    workspace_shadowed_macros: list[tuple[int, str]]
+    pkg_shadowed_macros: list[tuple[int, str]]
+    has_shadowed_result: bool = False
 
 
 def _parse_rust_claims_in_source(
@@ -564,9 +641,27 @@ def _parse_rust_claims_in_source(
 ) -> _ParsedRustFile:
     tokens = _tokenize_rust(source, rel_path)
     claims: list[TestClaim] = []
+    claim_recheck_args: list[tuple[str, str, tuple[str, ...], int, tuple[tuple[int, str], ...], dict[str, str], bool] | None] = []
     fn_sites: list[tuple[tuple[str, ...], str, int, str]] = []
     forbidden_constructs = _find_forbidden_package_constructs(tokens, rel_path)
     gated_mod_prefixes: list[tuple[tuple[str, ...], int, str]] = []
+    try:
+        file_shadowed_macros = find_shadowed_assertion_macros(source, rel_path)
+        file_ctor_aliases = find_ctor_aliases(source, rel_path)
+        file_shadowed_results = find_shadowed_result_types(source, rel_path)
+        file_imports_non_std_result = _file_has_non_std_result_or_glob_import(source, rel_path)
+    except AssertionStrengthError as exc:
+        raise MapperError(str(exc)) from exc
+    workspace_shadowed_macros = [
+        (ln, desc)
+        for ln, desc in file_shadowed_macros
+        if desc.startswith(("macro_rules!", "#[proc_macro]", "pub use"))
+    ]
+    pkg_shadowed_macros = [
+        (ln, desc)
+        for ln, desc in file_shadowed_macros
+        if desc.startswith(("mod ", "extern crate", "#[macro_use]", "pub use", "macro_rules!", "#[proc_macro]"))
+    ]
 
     def parse_scope(
         idx: int,
@@ -688,6 +783,7 @@ def _parse_rust_claims_in_source(
                     cand_ids = tuple(f"{package_name}::{b}${test_path}" for b in binary_names)
                     if cand_ids:
                         fn_sites.append((cand_ids, rel_path, fn_line, fn_name))
+                    open_brace_idx, close_brace_idx, next_idx = _locate_fn_body(tokens, name_idx + 1, rel_path)
                     if pending_claims:
                         attr_paths = [apath for _, apath, _ in pending_attrs]
                         if not any(p == "test" or p.endswith("::test") for p in attr_paths):
@@ -704,6 +800,40 @@ def _parse_rust_claims_in_source(
                                 f"{rel_path}:{fn_line}: claiming test {fn_name!r} must not be gated by "
                                 f"conditional attribute {cfg_desc} (line {cfg_line}); only exact #[cfg(test)] / #![cfg(test)] is allowed"
                             )
+                        if open_brace_idx == -1:
+                            assertion_check = AssertionCheckResult(
+                                passed=False,
+                                status="malformed_body",
+                                reason=f"{rel_path}:{fn_line}: claiming test {fn_name!r} has no body block",
+                            )
+                            recheck_arg = None
+                        else:
+                            sig_source = source[tokens[name_idx].end : tokens[open_brace_idx].start]
+                            body_source = source[tokens[open_brace_idx].end : tokens[close_brace_idx].start]
+                            attr_texts = tuple(_format_attr(False, abody) for _, _, abody in pending_attrs)
+                            assertion_check = check_test_body(
+                                body_source,
+                                sig_source=sig_source,
+                                attrs=attr_texts,
+                                fn_name=fn_name,
+                                rel_path=rel_path,
+                                base_line=tokens[open_brace_idx].line,
+                                file_shadowed_macros=file_shadowed_macros,
+                                file_ctor_aliases=file_ctor_aliases,
+                                file_shadowed_result=bool(file_shadowed_results),
+                            )
+                            can_be_cross_file_shadowed = file_imports_non_std_result or _signature_uses_non_std_qualified_result(
+                                sig_source, rel_path
+                            )
+                            recheck_arg = (
+                                body_source,
+                                sig_source,
+                                attr_texts,
+                                tokens[open_brace_idx].line,
+                                file_shadowed_macros,
+                                file_ctor_aliases,
+                                can_be_cross_file_shadowed,
+                            )
                         claims.append(
                             TestClaim(
                                 file_path=rel_path,
@@ -715,11 +845,13 @@ def _parse_rust_claims_in_source(
                                 candidate_nextest_ids=cand_ids,
                                 requirement_ids=tuple(sorted({rid for _, rid in pending_claims})),
                                 ignored_in_source=any(p == "ignore" or p.endswith("::ignore") for p in attr_paths),
+                                assertion_check=assertion_check,
                             )
                         )
+                        claim_recheck_args.append(recheck_arg)
                     pending_claims.clear()
                     pending_attrs.clear()
-                    idx = _skip_item(tokens, name_idx + 1, rel_path, semi_only=False, require_end=True)
+                    idx = next_idx
                     continue
 
                 reject_pending(f"must be attached to a #[test] function, not {tok.text!r}")
@@ -737,9 +869,13 @@ def _parse_rust_claims_in_source(
     parse_scope(0, (), expect_brace_end=False)
     return _ParsedRustFile(
         claims=claims,
+        claim_recheck_args=claim_recheck_args,
         fn_sites=fn_sites,
         forbidden_constructs=forbidden_constructs,
         gated_mod_prefixes=gated_mod_prefixes,
+        workspace_shadowed_macros=workspace_shadowed_macros,
+        pkg_shadowed_macros=pkg_shadowed_macros,
+        has_shadowed_result=bool(file_shadowed_results),
     )
 
 
@@ -913,9 +1049,20 @@ def extract_claims(candidate_root: str | Path, *, scan_dirs: Sequence[str] = DEF
     root = Path(candidate_root)
     pkg_cache: dict[Path, _CargoPackage | None] = {}
     all_claims: list[TestClaim] = []
-    claim_entries: list[tuple[TestClaim, Path, frozenset[tuple[str, str]], tuple[str, ...]]] = []
+    claim_entries: list[
+        tuple[
+            TestClaim,
+            Path,
+            frozenset[tuple[str, str]],
+            tuple[str, ...],
+            tuple[str, str, tuple[str, ...], int, tuple[tuple[int, str], ...], dict[str, str], bool] | None,
+        ]
+    ] = []
     claiming_pkgs: dict[Path, str] = {}
     pkg_forbidden_constructs: dict[Path, list[tuple[str, int, str]]] = {}
+    pkg_shadowed_macro_defs: dict[Path, list[tuple[str, int, str]]] = {}
+    workspace_shadowed_macro_defs: list[tuple[str, int, str]] = []
+    workspace_has_shadowed_result = False
     pkg_gated_mod_prefixes: dict[Path, list[tuple[frozenset[tuple[str, str]], tuple[str, ...], str, int, str]]] = {}
     fn_sites_by_id: dict[str, list[tuple[str, int, str]]] = {}
 
@@ -950,6 +1097,16 @@ def extract_claims(candidate_root: str | Path, *, scan_dirs: Sequence[str] = DEF
             pkg_forbidden_constructs.setdefault(pkg.pkg_dir, []).extend(
                 (rel_posix, line, reason) for line, reason in parsed.forbidden_constructs
             )
+        if parsed.workspace_shadowed_macros:
+            workspace_shadowed_macro_defs.extend(
+                (rel_posix, line, desc) for line, desc in parsed.workspace_shadowed_macros
+            )
+        if parsed.pkg_shadowed_macros:
+            pkg_shadowed_macro_defs.setdefault(pkg.pkg_dir, []).extend(
+                (rel_posix, line, desc) for line, desc in parsed.pkg_shadowed_macros
+            )
+        if parsed.has_shadowed_result:
+            workspace_has_shadowed_result = True
         if parsed.gated_mod_prefixes and tkeys:
             pkg_gated_mod_prefixes.setdefault(pkg.pkg_dir, []).extend(
                 (tkeys, prefix, rel_posix, line, desc) for prefix, line, desc in parsed.gated_mod_prefixes
@@ -959,8 +1116,8 @@ def extract_claims(candidate_root: str | Path, *, scan_dirs: Sequence[str] = DEF
                 fn_sites_by_id.setdefault(nid, []).append((fpath, fline, fname))
         if parsed.claims:
             claiming_pkgs[pkg.pkg_dir] = pkg.name
-            for claim in parsed.claims:
-                claim_entries.append((claim, pkg.pkg_dir, tkeys, file_mod_parts))
+            for claim, recheck_arg in zip(parsed.claims, parsed.claim_recheck_args):
+                claim_entries.append((claim, pkg.pkg_dir, tkeys, file_mod_parts, recheck_arg))
             all_claims.extend(parsed.claims)
 
     for pkg_dir in sorted(claiming_pkgs):
@@ -971,7 +1128,8 @@ def extract_claims(candidate_root: str | Path, *, scan_dirs: Sequence[str] = DEF
                 f"{v_rel}:{v_line}: {v_reason} is not allowed in package {claiming_pkgs[pkg_dir]!r} containing claiming tests"
             )
 
-    for claim, pkg_dir, claim_tkeys, claim_file_mods in sorted(
+    updated_claims: list[TestClaim] = []
+    for claim, pkg_dir, claim_tkeys, claim_file_mods, recheck_arg in sorted(
         claim_entries, key=lambda e: (e[0].file_path, e[0].line, e[0].fn_name)
     ):
         for decl_tkeys, decl_prefix, decl_rel, decl_line, attr_desc in pkg_gated_mod_prefixes.get(pkg_dir, ()):
@@ -981,7 +1139,59 @@ def extract_claims(candidate_root: str | Path, *, scan_dirs: Sequence[str] = DEF
                     f"forbidden conditional attribute {attr_desc} at {decl_rel}:{decl_line}; "
                     "only exact #[cfg(test)] / #![cfg(test)] is allowed"
                 )
+        if (
+            workspace_has_shadowed_result
+            and recheck_arg is not None
+            and recheck_arg[6]
+            and claim.assertion_check is not None
+            and claim.assertion_check.passed
+        ):
+            r_body, r_sig, r_attrs, r_base_line, r_shadows, r_ctors, _ = recheck_arg
+            rechecked = check_test_body(
+                r_body,
+                sig_source=r_sig,
+                attrs=r_attrs,
+                fn_name=claim.fn_name,
+                rel_path=claim.file_path,
+                base_line=r_base_line,
+                file_shadowed_macros=r_shadows,
+                file_ctor_aliases=r_ctors,
+                file_shadowed_result=True,
+            )
+            claim = TestClaim(
+                file_path=claim.file_path,
+                line=claim.line,
+                fn_name=claim.fn_name,
+                test_path=claim.test_path,
+                package_name=claim.package_name,
+                target_kind=claim.target_kind,
+                candidate_nextest_ids=claim.candidate_nextest_ids,
+                requirement_ids=claim.requirement_ids,
+                ignored_in_source=claim.ignored_in_source,
+                assertion_check=rechecked,
+            )
+        shadows = list(pkg_shadowed_macro_defs.get(pkg_dir, ())) + workspace_shadowed_macro_defs
+        if shadows and (claim.assertion_check is None or claim.assertion_check.passed):
+            s_rel, s_line, s_desc = sorted(shadows)[0]
+            claim = TestClaim(
+                file_path=claim.file_path,
+                line=claim.line,
+                fn_name=claim.fn_name,
+                test_path=claim.test_path,
+                package_name=claim.package_name,
+                target_kind=claim.target_kind,
+                candidate_nextest_ids=claim.candidate_nextest_ids,
+                requirement_ids=claim.requirement_ids,
+                ignored_in_source=claim.ignored_in_source,
+                assertion_check=AssertionCheckResult(
+                    passed=False,
+                    status="shadowed_assertion_macro",
+                    reason=f"{s_rel}:{s_line}: workspace/package shadows standard assertion macro ({s_desc})",
+                ),
+            )
+        updated_claims.append(claim)
 
+    all_claims = updated_claims
     all_claims.sort(key=lambda c: (c.file_path, c.line, c.fn_name))
     for claim in all_claims:
         for nid in claim.candidate_nextest_ids:
@@ -1104,6 +1314,10 @@ def _evaluate_single_claim(claim: TestClaim, run: NextestRun, nlist: NextestList
     for nid in run_matches:
         if run.outcomes[nid] == "failed":
             return ClaimExecution(claim, matched, "failed", f"nextest reported failure for {nid}")
+    if claim.assertion_check is None:
+        return ClaimExecution(claim, matched, "weak_assertion", "missing assertion strength verification (fail-closed)")
+    if not claim.assertion_check.passed:
+        return ClaimExecution(claim, matched, "weak_assertion", claim.assertion_check.reason)
     if claim.ignored_in_source:
         return ClaimExecution(claim, matched, "ignored", "test is marked #[ignore] in Rust source")
     if nlist is not None:
@@ -1155,7 +1369,7 @@ def join_claims_with_nextest(
             continue
         if not req_execs:
             status, credited = "no_test", False
-        elif any(ex.status in ("failed", "aborted") for ex in req_execs):
+        elif any(ex.status in ("failed", "aborted", "weak_assertion") for ex in req_execs):
             status, credited = "failed", False
         elif any(ex.status in ("ignored", "skipped", "deselected") for ex in req_execs):
             status, credited = "skipped", False
