@@ -35,7 +35,7 @@ jobs:
           persist-credentials: false
       - name: The check files must be the judge's copies
         id: compare
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@61f847f053b91758bb76bf3bc9417f4163e4fb07
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@015acd6538de2d0eb43af154dd50ecd1207e403d
         with:
           log-file: ${{ runner.temp }}/diag-outer-gate/compare.log
       - name: Enforce static PR guards (mixed-PR and epic-completeness)
@@ -66,7 +66,7 @@ jobs:
           printf 'candidate-tree=%s\n' "$tree" >> "$GITHUB_OUTPUT"
       - name: Collect outer-gate diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@61f847f053b91758bb76bf3bc9417f4163e4fb07
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@015acd6538de2d0eb43af154dd50ecd1207e403d
         with:
           mode: collect
           job: outer-gate
@@ -127,7 +127,7 @@ jobs:
           log-file: ${{ runner.temp }}/diag-checks-lint/post-verify.log
       - name: Collect checks-lint diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@61f847f053b91758bb76bf3bc9417f4163e4fb07
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@015acd6538de2d0eb43af154dd50ecd1207e403d
         with:
           mode: collect
           job: checks-lint
@@ -203,7 +203,7 @@ jobs:
           log-file: ${{ runner.temp }}/diag-checks-rust/post-verify.log
       - name: Collect checks-rust diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@61f847f053b91758bb76bf3bc9417f4163e4fb07
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@015acd6538de2d0eb43af154dd50ecd1207e403d
         with:
           mode: collect
           job: checks-rust
@@ -292,7 +292,7 @@ jobs:
           log-file: ${{ runner.temp }}/diag-checks-shell/post-verify.log
       - name: Collect checks-shell diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@61f847f053b91758bb76bf3bc9417f4163e4fb07
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@015acd6538de2d0eb43af154dd50ecd1207e403d
         with:
           mode: collect
           job: checks-shell
@@ -344,7 +344,7 @@ jobs:
           exit "$tee_rc"
       - name: Collect workflows diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@61f847f053b91758bb76bf3bc9417f4163e4fb07
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@015acd6538de2d0eb43af154dd50ecd1207e403d
         with:
           mode: collect
           job: workflows
@@ -464,7 +464,7 @@ jobs:
           if-no-files-found: ignore
       - name: Collect slice-verdict diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@61f847f053b91758bb76bf3bc9417f4163e4fb07
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@015acd6538de2d0eb43af154dd50ecd1207e403d
         with:
           mode: collect
           job: slice-verdict
@@ -513,7 +513,7 @@ jobs:
         run: cargo fetch --locked
       - name: Run isolated whole-engine grade worker
         id: grade
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/engine-grade@77a8e000fe0f8f34298602bdef08a44b6628c180
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/engine-grade@015acd6538de2d0eb43af154dd50ecd1207e403d
         with:
           mode: worker
           expected-tree: ${{ needs.outer-gate.outputs.candidate-tree }}
@@ -551,7 +551,7 @@ jobs:
           path: ${{ runner.temp }}/engine-grade-in
       - name: Verify grade provenance, register integrity, and Stage 5 ratchet
         id: verify
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/engine-grade@77a8e000fe0f8f34298602bdef08a44b6628c180
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/engine-grade@015acd6538de2d0eb43af154dd50ecd1207e403d
         with:
           mode: verdict
           artifact-file: ${{ runner.temp }}/engine-grade-in/engine-grade-artifact.json
@@ -574,7 +574,7 @@ jobs:
           if-no-files-found: ignore
       - name: Collect engine-grade-verdict diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@61f847f053b91758bb76bf3bc9417f4163e4fb07
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@015acd6538de2d0eb43af154dd50ecd1207e403d
         with:
           mode: collect
           job: engine-grade-verdict
@@ -605,7 +605,7 @@ jobs:
           path: ${{ runner.temp }}/diag-in
       - name: Publish deterministic diagnostic Step Summary
         id: publish-summary
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@61f847f053b91758bb76bf3bc9417f4163e4fb07
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@015acd6538de2d0eb43af154dd50ecd1207e403d
         with:
           mode: publish
           fragments-dir: ${{ runner.temp }}/diag-in
