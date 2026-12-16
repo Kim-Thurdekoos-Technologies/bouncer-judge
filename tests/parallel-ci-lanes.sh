@@ -268,7 +268,17 @@ if subprocess.run(["git", "-C", str(repo_root), "rev-parse", "--is-shallow-repos
 
 # C. Execute the REAL verdict run: script from judge.yml under strict AND matrix.
 verdict_blk = extract_job(wf_text, "verdict")
-expected_needs = ["outer-gate", "checks-lint", "checks-rust", "checks-shell", "workflows", "slice-worker", "slice-verdict"]
+expected_needs = [
+    "outer-gate",
+    "checks-lint",
+    "checks-rust",
+    "checks-shell",
+    "workflows",
+    "slice-worker",
+    "slice-verdict",
+    "engine-grade-worker",
+    "engine-grade-verdict",
+]
 assert "if: always()" in verdict_blk
 assert re.search(r"^    permissions:\s*\{\}\s*$", verdict_blk, re.MULTILINE)
 assert parse_needs(verdict_blk) == expected_needs
@@ -285,6 +295,8 @@ env_keys = {
     "workflows": "RESULT_WORKFLOWS",
     "slice-worker": "RESULT_SLICE_WORKER",
     "slice-verdict": "RESULT_SLICE_VERDICT",
+    "engine-grade-worker": "RESULT_ENGINE_GRADE_WORKER",
+    "engine-grade-verdict": "RESULT_ENGINE_GRADE_VERDICT",
 }
 for job, key in env_keys.items():
     assert f"{key}: ${{{{ needs.{job}.result }}}}" in verdict_blk, f"verdict missing env binding for {job}"
@@ -300,13 +312,13 @@ def run_verdict(overrides: dict[str, str], results_override: str | None = None) 
     env["RESULTS"] = results_override if results_override is not None else " ".join(vals)
     return subprocess.run(["bash", "-c", verdict_script], env=env, capture_output=True, text=True, check=False).returncode
 
-assert run_verdict({}) == 0, "verdict must pass when all 7 required jobs succeed"
+assert run_verdict({}) == 0, "verdict must pass when all 9 required jobs succeed"
 for job in expected_needs:
     for bad_state in ("failure", "skipped", "cancelled", ""):
         assert run_verdict({job: bad_state}) != 0, f"verdict must fail when {job}={bad_state!r}"
 assert run_verdict({}, results_override="") != 0, "verdict must fail on empty RESULTS"
-assert run_verdict({}, results_override="success success success success success success") != 0, "verdict must fail when RESULTS has fewer than 7 entries"
-assert run_verdict({}, results_override="success success success success success success success skipped") != 0, "verdict must fail if any extra result in RESULTS is non-success"
+assert run_verdict({}, results_override=" ".join(["success"] * (len(expected_needs) - 1))) != 0, "verdict must fail when RESULTS has fewer than 9 entries"
+assert run_verdict({}, results_override=" ".join(["success"] * len(expected_needs) + ["skipped"])) != 0, "verdict must fail if any extra result in RESULTS is non-success"
 PY
 echo "  ok  step-coverage parity, workflow isolation, SHA-pin parity, and strict-AND verdict matrix"
 echo "parallel-ci-lanes tests: PASS"

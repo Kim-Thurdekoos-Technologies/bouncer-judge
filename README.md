@@ -44,12 +44,19 @@ gate:
   `slice-worker` depends on `outer-gate` and verifies its checkout matches `candidate-tree` before
   running candidate tests. Rare product-PR overrides use a native `@athurdekoos` `APPROVED` review
   containing `Override-slice: <reason>` on the exact head commit.
+- **judge / engine-grade-worker** & **judge / engine-grade-verdict** run `actions/engine-grade/`
+  against the candidate checkout in an isolated worker with a strictly allowlisted environment
+  (zero judge secrets or GitHub/Actions tokens), bind the grade artifact to `outer-gate`'s exact
+  `candidate-tree` and job-output SHA-256 digest, and verify artifact integrity, register hash
+  lock, and the Stage 5 ratchet policy (`actions/engine-grade/policy/baseline.json`) without
+  executing PR code.
 - **judge / workflows** runs zizmor against the candidate's workflow files. Its findings appear
   in that job's log.
 - **judge / verdict** is the check required on Bouncer's `main`. It passes only when `outer-gate`,
-  `checks-lint`, `checks-rust`, `checks-shell`, `workflows`, `slice-worker`, and `slice-verdict`
-  all succeed under strict AND aggregation (any failed, skipped, cancelled, or missing lane fails
-  the verdict). The separate issue-sync and advisory workflows operate outside this verdict.
+  `checks-lint`, `checks-rust`, `checks-shell`, `workflows`, `slice-worker`, `slice-verdict`,
+  `engine-grade-worker`, and `engine-grade-verdict` all succeed under strict AND aggregation (any
+  failed, skipped, cancelled, or missing lane fails the verdict). The separate issue-sync and
+  advisory workflows operate outside this verdict.
 
 [Judge workflow](.github/workflows/judge.yml) · [Comparator](actions/judge/compare.sh) · [Bouncer operations](https://github.com/Kim-Thurdekoos-Technologies/bouncer/blob/main/docs/development.md#github)
 

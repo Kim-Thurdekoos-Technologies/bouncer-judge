@@ -223,9 +223,9 @@ def parse_needs(block: str) -> list[str]:
     m = re.search(r"^\s+needs:\s*([A-Za-z0-9_-]+)\s*$", block, re.MULTILINE)
     return [m.group(1).strip()] if m else []
 
-outer, c_lint, c_rust, c_shell, worker, verdict = (
+outer, c_lint, c_rust, c_shell, worker, eg_worker, verdict = (
     extract_job(wf_text, j)
-    for j in ("outer-gate", "checks-lint", "checks-rust", "checks-shell", "slice-worker", "verdict")
+    for j in ("outer-gate", "checks-lint", "checks-rust", "checks-shell", "slice-worker", "engine-grade-worker", "verdict")
 )
 perm_m = re.search(r"^    permissions:\n((?:      [^\n]+\n?)+)", outer, re.MULTILINE)
 assert perm_m and [l.strip() for l in perm_m.group(1).splitlines() if l.strip()] == ["contents: read"]
@@ -237,7 +237,13 @@ assert m_outer_pg is not None
 for bad in ("cargo ", "rustup ", "scripts/ci.sh", "scripts/status.sh", "secrets.", "FASTINO_API_KEY", "contents: write", "issues:", "pull-requests:", "checks:"):
     assert bad not in outer, f"outer-gate must not contain {bad!r}"
 
-for name, blk in (("checks-lint", c_lint), ("checks-rust", c_rust), ("checks-shell", c_shell), ("slice-worker", worker)):
+for name, blk in (
+    ("checks-lint", c_lint),
+    ("checks-rust", c_rust),
+    ("checks-shell", c_shell),
+    ("slice-worker", worker),
+    ("engine-grade-worker", eg_worker),
+):
     assert parse_needs(blk) == ["outer-gate"], f"{name} must depend only on outer-gate"
     t_idx = blk.find("needs.outer-gate.outputs.candidate-tree")
     assert t_idx != -1, f"{name} must bind candidate-tree"
@@ -258,6 +264,8 @@ assert parse_needs(verdict) == [
     "workflows",
     "slice-worker",
     "slice-verdict",
+    "engine-grade-worker",
+    "engine-grade-verdict",
 ]
 
 pinned = m_outer_pg.group(1)

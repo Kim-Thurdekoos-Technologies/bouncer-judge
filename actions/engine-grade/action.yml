@@ -1,0 +1,144 @@
+name: Bouncer Judge Whole-Engine Grade
+description: Runs the isolated whole-engine grade worker or privileged Stage 5 ratchet verdict verifier.
+inputs:
+  mode:
+    description: "Execution mode: 'worker' or 'verdict'"
+    required: true
+  expected-tree:
+    description: Authoritative 40-hex candidate git tree hash emitted by outer-gate
+    required: true
+  head-sha:
+    description: Authoritative 40-hex commit SHA under test (github.sha)
+    required: true
+  run-id:
+    description: Authoritative GitHub Actions run ID
+    required: true
+  run-attempt:
+    description: Authoritative GitHub Actions run attempt
+    required: false
+    default: "1"
+  output-dir:
+    description: Output directory outside checkout for the worker artifact (worker mode)
+    required: false
+    default: ""
+  artifact-file:
+    description: Path to downloaded engine-grade-artifact.json (verdict mode)
+    required: false
+    default: ""
+  artifact-root:
+    description: Download root directory for symlink and traversal validation (verdict mode)
+    required: false
+    default: ""
+  expected-artifact-sha256:
+    description: 64-hex SHA-256 digest emitted by engine-grade-worker job output (verdict mode)
+    required: false
+    default: ""
+  worker-candidate-tree:
+    description: 40-hex candidate tree hash emitted by engine-grade-worker job output (verdict mode)
+    required: false
+    default: ""
+  public-output:
+    description: Optional path to write isolated public grade summary JSON (verdict mode)
+    required: false
+    default: ""
+  log-file:
+    description: Optional path outside checkout to capture concise verdict log output (verdict mode)
+    required: false
+    default: ""
+outputs:
+  artifact-sha256:
+    description: SHA-256 digest of engine-grade-artifact.json (worker mode)
+    value: ${{ steps.run.outputs.artifact-sha256 }}
+  candidate-tree:
+    description: Verified 40-hex candidate git tree hash (worker mode)
+    value: ${{ steps.run.outputs.candidate-tree }}
+runs:
+  using: composite
+  steps:
+    - name: Execute engine-grade action
+      id: run
+      shell: bash
+      env:
+        EG_MODE: ${{ inputs.mode }}
+        EG_EXPECTED_TREE: ${{ inputs.expected-tree }}
+        EG_HEAD_SHA: ${{ inputs.head-sha }}
+        EG_RUN_ID: ${{ inputs.run-id }}
+        EG_RUN_ATTEMPT: ${{ inputs.run-attempt }}
+        EG_OUTPUT_DIR: ${{ inputs.output-dir }}
+        EG_ARTIFACT_FILE: ${{ inputs.artifact-file }}
+        EG_ARTIFACT_ROOT: ${{ inputs.artifact-root }}
+        EG_EXPECTED_ARTIFACT_SHA256: ${{ inputs.expected-artifact-sha256 }}
+        EG_WORKER_CANDIDATE_TREE: ${{ inputs.worker-candidate-tree }}
+        EG_PUBLIC_OUTPUT: ${{ inputs.public-output }}
+        EG_LOG_FILE: ${{ inputs.log-file }}
+      run: |
+        set -euo pipefail
+        case "$EG_MODE" in
+          worker)
+            gh_out=${GITHUB_OUTPUT:-}
+            exec env \
+              -u GITHUB_TOKEN -u GH_TOKEN -u FASTINO_API_KEY \
+              -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
+              -u ACTIONS_CACHE_URL -u ACTIONS_RESULTS_URL \
+              -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY -u GITHUB_OUTPUT \
+              python3 -B -I "$GITHUB_ACTION_PATH/worker.py" \
+                --candidate-dir="." \
+                --output-dir="$EG_OUTPUT_DIR" \
+                --expected-tree="$EG_EXPECTED_TREE" \
+                --head-sha="$EG_HEAD_SHA" \
+                --run-id="$EG_RUN_ID" \
+                --run-attempt="$EG_RUN_ATTEMPT" \
+                --github-output="$gh_out"
+            ;;
+          verdict)
+            gh_summary=${GITHUB_STEP_SUMMARY:-}
+            log_file=${EG_LOG_FILE:-}
+            cmd=(
+              env -u GITHUB_TOKEN -u GH_TOKEN -u FASTINO_API_KEY
+              python3 -B -I "$GITHUB_ACTION_PATH/verdict.py"
+              "--artifact-file=$EG_ARTIFACT_FILE"
+              "--artifact-root=$EG_ARTIFACT_ROOT"
+              "--expected-artifact-sha256=$EG_EXPECTED_ARTIFACT_SHA256"
+              "--expected-tree=$EG_EXPECTED_TREE"
+              "--worker-candidate-tree=$EG_WORKER_CANDIDATE_TREE"
+              "--head-sha=$EG_HEAD_SHA"
+              "--run-id=$EG_RUN_ID"
+              "--run-attempt=$EG_RUN_ATTEMPT"
+              "--require-source=cargo-nextest"
+              "--public-output=$EG_PUBLIC_OUTPUT"
+              "--summary-file=$gh_summary"
+            )
+            if [ -n "$log_file" ]; then
+              case "$log_file" in
+                ..|../*|*/../*|*/..)
+                  echo "engine-grade-verdict: status=FAIL reason=invalid_input" >&2
+                  exit 2
+                  ;;
+              esac
+              if [ -L "$log_file" ]; then
+                echo "engine-grade-verdict: status=FAIL reason=io_error" >&2
+                exit 2
+              fi
+              log_dir=$(dirname "$log_file")
+              if [ -L "$log_dir" ]; then
+                echo "engine-grade-verdict: status=FAIL reason=io_error" >&2
+                exit 2
+              fi
+              mkdir -p "$log_dir"
+              set +e
+              "${cmd[@]}" 2>&1 | tee "$log_file"
+              pipe_rc=("${PIPESTATUS[@]}")
+              rc=${pipe_rc[0]}
+              tee_rc=${pipe_rc[1]}
+              set -e
+              [ "$rc" -eq 0 ] || exit "$rc"
+              exit "$tee_rc"
+            else
+              exec "${cmd[@]}"
+            fi
+            ;;
+          *)
+            echo "engine-grade: FAIL reason=invalid_input" >&2
+            exit 2
+            ;;
+        esac

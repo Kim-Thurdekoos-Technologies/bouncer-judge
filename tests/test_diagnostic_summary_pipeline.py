@@ -83,6 +83,12 @@ def _stage_pass_fragments(frags_dir: Path, *, lane_logs: dict[str, Path] | None 
         outcomes={"slice_verdict": "success"},
         logs={},
     )
+    publish_summary.collect_job_fragment(
+        job="engine-grade-verdict",
+        output_file=frags_dir / "diag-engine-grade-verdict" / "fragment.json",
+        outcomes={"engine_grade_verdict": "success"},
+        logs={},
+    )
 
 
 class DiagnosticSummaryPipelineTests(unittest.TestCase):
@@ -114,6 +120,8 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
                 "--workflows-result", "success",
                 "--slice-worker-result", "success",
                 "--slice-verdict-result", "success",
+                "--engine-grade-worker-result", "success",
+                "--engine-grade-verdict-result", "success",
                 "--pr-number", "77",
                 "--pr-author", "builder-bot",
                 "--pr-title", "Add <script>alert(1)</script> guard",
@@ -178,6 +186,8 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
                         "checks-shell": "skipped",
                         "slice-worker": "skipped",
                         "slice-verdict": "skipped",
+                        "engine-grade-worker": "skipped",
+                        "engine-grade-verdict": "skipped",
                     }
                 ),
             )
@@ -566,6 +576,8 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
                         "--workflows-result", "success",
                         "--slice-worker-result", "success",
                         "--slice-verdict-result", "skipped",
+                        "--engine-grade-worker-result", "success",
+                        "--engine-grade-verdict-result", "success",
                     ],
                     env_extra={"GITHUB_STEP_SUMMARY": str(step_summary)},
                 )
@@ -742,6 +754,8 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
                     "--workflows-result=success",
                     "--slice-worker-result=success",
                     "--slice-verdict-result=success",
+                    "--engine-grade-worker-result=success",
+                    "--engine-grade-verdict-result=success",
                     "--pr-number=88",
                     "--pr-author=-bot",
                     "--pr-title=--help -WIP fix",
@@ -878,7 +892,7 @@ class DiagnosticSummaryPipelineTests(unittest.TestCase):
                 out.append(ln)
             return "\n".join(out)
 
-        for job in ("outer-gate", "checks-lint", "checks-rust", "checks-shell", "workflows", "slice-verdict"):
+        for job in ("outer-gate", "checks-lint", "checks-rust", "checks-shell", "workflows", "slice-verdict", "engine-grade-verdict"):
             blk = _job_block(job)
             self.assertIn(f"job: {job}", blk)
             self.assertIn(f"name: diag-{job}", blk)

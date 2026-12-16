@@ -35,7 +35,7 @@ jobs:
           persist-credentials: false
       - name: The check files must be the judge's copies
         id: compare
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@61f847f053b91758bb76bf3bc9417f4163e4fb07
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/judge@015acd6538de2d0eb43af154dd50ecd1207e403d
         with:
           log-file: ${{ runner.temp }}/diag-outer-gate/compare.log
       - name: Enforce static PR guards (mixed-PR and epic-completeness)
@@ -66,7 +66,7 @@ jobs:
           printf 'candidate-tree=%s\n' "$tree" >> "$GITHUB_OUTPUT"
       - name: Collect outer-gate diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@61f847f053b91758bb76bf3bc9417f4163e4fb07
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@015acd6538de2d0eb43af154dd50ecd1207e403d
         with:
           mode: collect
           job: outer-gate
@@ -127,7 +127,7 @@ jobs:
           log-file: ${{ runner.temp }}/diag-checks-lint/post-verify.log
       - name: Collect checks-lint diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@61f847f053b91758bb76bf3bc9417f4163e4fb07
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@015acd6538de2d0eb43af154dd50ecd1207e403d
         with:
           mode: collect
           job: checks-lint
@@ -203,7 +203,7 @@ jobs:
           log-file: ${{ runner.temp }}/diag-checks-rust/post-verify.log
       - name: Collect checks-rust diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@61f847f053b91758bb76bf3bc9417f4163e4fb07
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@015acd6538de2d0eb43af154dd50ecd1207e403d
         with:
           mode: collect
           job: checks-rust
@@ -292,7 +292,7 @@ jobs:
           log-file: ${{ runner.temp }}/diag-checks-shell/post-verify.log
       - name: Collect checks-shell diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@61f847f053b91758bb76bf3bc9417f4163e4fb07
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@015acd6538de2d0eb43af154dd50ecd1207e403d
         with:
           mode: collect
           job: checks-shell
@@ -344,7 +344,7 @@ jobs:
           exit "$tee_rc"
       - name: Collect workflows diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@61f847f053b91758bb76bf3bc9417f4163e4fb07
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@015acd6538de2d0eb43af154dd50ecd1207e403d
         with:
           mode: collect
           job: workflows
@@ -464,7 +464,7 @@ jobs:
           if-no-files-found: ignore
       - name: Collect slice-verdict diagnostic fragment
         if: always()
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@61f847f053b91758bb76bf3bc9417f4163e4fb07
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@015acd6538de2d0eb43af154dd50ecd1207e403d
         with:
           mode: collect
           job: slice-verdict
@@ -480,10 +480,120 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  # Isolated untrusted whole-engine grade worker: executes cargo-nextest with a strictly
+  # allowlisted environment (zero judge secrets or GitHub/Actions tokens), verifies
+  # candidate-tree provenance before and after execution, runs actions/engine-grade, and
+  # uploads a single tree-hash-bound grade artifact whose SHA-256 is emitted as a job output.
+  engine-grade-worker:
+    needs: [outer-gate]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      artifact-sha256: ${{ steps.grade.outputs.artifact-sha256 }}
+      candidate-tree: ${{ steps.grade.outputs.candidate-tree }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify checkout matches outer-gate candidate tree (pre-execution)
+        id: pre-verify
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@61f847f053b91758bb76bf3bc9417f4163e4fb07
+        with:
+          mode: verify-tree
+          expected-tree: ${{ needs.outer-gate.outputs.candidate-tree }}
+      - name: Install the toolchain named in rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Download every dependency named in Cargo.lock
+        run: cargo fetch --locked
+      - name: Run isolated whole-engine grade worker
+        id: grade
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/engine-grade@015acd6538de2d0eb43af154dd50ecd1207e403d
+        with:
+          mode: worker
+          expected-tree: ${{ needs.outer-gate.outputs.candidate-tree }}
+          head-sha: ${{ github.sha }}
+          run-id: ${{ github.run_id }}
+          run-attempt: ${{ github.run_attempt }}
+          output-dir: ${{ runner.temp }}/engine-grade-worker-out
+      - name: Verify checkout matches outer-gate candidate tree (post-execution)
+        id: post-verify
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/ci-lane@61f847f053b91758bb76bf3bc9417f4163e4fb07
+        with:
+          mode: verify-tree
+          expected-tree: ${{ needs.outer-gate.outputs.candidate-tree }}
+      - name: Upload tree-hash-bound engine-grade artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-grade-report
+          path: ${{ runner.temp }}/engine-grade-worker-out/engine-grade-artifact.json
+          retention-days: 7
+          if-no-files-found: error
+
+  # Privileged deterministic whole-engine grade verdict job: never checks out or executes PR
+  # code. Verifies artifact SHA-256 digest, candidate-tree provenance, and register digest
+  # integrity, enforces the Stage 5 ratchet baseline, and publishes a concise grade summary.
+  engine-grade-verdict:
+    needs: [outer-gate, engine-grade-worker]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Download tree-hash-bound engine-grade artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engine-grade-report
+          path: ${{ runner.temp }}/engine-grade-in
+      - name: Verify grade provenance, register integrity, and Stage 5 ratchet
+        id: verify
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/engine-grade@015acd6538de2d0eb43af154dd50ecd1207e403d
+        with:
+          mode: verdict
+          artifact-file: ${{ runner.temp }}/engine-grade-in/engine-grade-artifact.json
+          artifact-root: ${{ runner.temp }}/engine-grade-in
+          expected-artifact-sha256: ${{ needs.engine-grade-worker.outputs.artifact-sha256 }}
+          expected-tree: ${{ needs.outer-gate.outputs.candidate-tree }}
+          worker-candidate-tree: ${{ needs.engine-grade-worker.outputs.candidate-tree }}
+          head-sha: ${{ github.sha }}
+          run-id: ${{ github.run_id }}
+          run-attempt: ${{ github.run_attempt }}
+          public-output: ${{ runner.temp }}/engine-grade-public-out/engine-grade-public-summary.json
+          log-file: ${{ runner.temp }}/diag-engine-grade-verdict/engine-grade-verdict.log
+      - name: Upload isolated engine-grade public summary
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-grade-public-summary
+          path: ${{ runner.temp }}/engine-grade-public-out/engine-grade-public-summary.json
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Collect engine-grade-verdict diagnostic fragment
+        if: always()
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@015acd6538de2d0eb43af154dd50ecd1207e403d
+        with:
+          mode: collect
+          job: engine-grade-verdict
+          output-file: ${{ runner.temp }}/diag-engine-grade-verdict-out/fragment.json
+          engine-grade-verdict-log: ${{ runner.temp }}/diag-engine-grade-verdict/engine-grade-verdict.log
+          engine-grade-verdict-outcome: ${{ steps.verify.outcome }}
+      - name: Upload engine-grade-verdict diagnostic fragment
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diag-engine-grade-verdict
+          path: ${{ runner.temp }}/diag-engine-grade-verdict-out/fragment.json
+          retention-days: 7
+          if-no-files-found: ignore
+
   # The one result. In bouncer it shows as "judge / verdict".
   verdict:
     if: always()
-    needs: [outer-gate, checks-lint, checks-rust, checks-shell, workflows, slice-worker, slice-verdict]
+    needs: [outer-gate, checks-lint, checks-rust, checks-shell, workflows, slice-worker, slice-verdict, engine-grade-worker, engine-grade-verdict]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     permissions: {}
@@ -495,7 +605,7 @@ jobs:
           path: ${{ runner.temp }}/diag-in
       - name: Publish deterministic diagnostic Step Summary
         id: publish-summary
-        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@61f847f053b91758bb76bf3bc9417f4163e4fb07
+        uses: Kim-Thurdekoos-Technologies/bouncer-judge/actions/diagnostic-summary@015acd6538de2d0eb43af154dd50ecd1207e403d
         with:
           mode: publish
           fragments-dir: ${{ runner.temp }}/diag-in
@@ -512,6 +622,8 @@ jobs:
           workflows-result: ${{ needs.workflows.result }}
           slice-worker-result: ${{ needs.slice-worker.result }}
           slice-verdict-result: ${{ needs.slice-verdict.result }}
+          engine-grade-worker-result: ${{ needs.engine-grade-worker.result }}
+          engine-grade-verdict-result: ${{ needs.engine-grade-verdict.result }}
           pr-number: ${{ github.event.pull_request.number }}
           pr-author: ${{ github.event.pull_request.user.login }}
           pr-title: ${{ github.event.pull_request.title }}
@@ -526,6 +638,8 @@ jobs:
           RESULT_WORKFLOWS: ${{ needs.workflows.result }}
           RESULT_SLICE_WORKER: ${{ needs.slice-worker.result }}
           RESULT_SLICE_VERDICT: ${{ needs.slice-verdict.result }}
+          RESULT_ENGINE_GRADE_WORKER: ${{ needs.engine-grade-worker.result }}
+          RESULT_ENGINE_GRADE_VERDICT: ${{ needs.engine-grade-verdict.result }}
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
           set -euo pipefail
@@ -537,6 +651,8 @@ jobs:
             "workflows:${RESULT_WORKFLOWS:-}"
             "slice-worker:${RESULT_SLICE_WORKER:-}"
             "slice-verdict:${RESULT_SLICE_VERDICT:-}"
+            "engine-grade-worker:${RESULT_ENGINE_GRADE_WORKER:-}"
+            "engine-grade-verdict:${RESULT_ENGINE_GRADE_VERDICT:-}"
           )
           failed=0
           for entry in "${required[@]}"; do
@@ -562,7 +678,7 @@ jobs:
   # Privileged decision-model job (Split Ruleset B): runs strictly after deterministic checks
   # pass (Principle 1) and emits isolated Check Runs without executing any candidate PR code.
   decision-model:
-    needs: [checks-lint, checks-rust, checks-shell, slice-verdict]
+    needs: [checks-lint, checks-rust, checks-shell, slice-verdict, engine-grade-verdict]
     if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
