@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "milestone": "Stage 5",
+  "mode": "ratchet",
+  "register_version": "0.1.0-starter",
+  "register_sha256": "6653a75275650c1f4839b2b3b04fca2ad01ce674116a02b8f7352879815bd37d",
+  "passed": [],
+  "human_signoffs": {},
+  "description": "Starter Stage 5 engine-grade ratchet baseline for bouncer-judge (#57); seeded once epic #44 populates the full requirements catalog."
+}
