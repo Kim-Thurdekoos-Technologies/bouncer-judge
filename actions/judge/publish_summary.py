@@ -36,9 +36,19 @@ UPSTREAM_JOBS: tuple[str, ...] = (
     "workflows",
     "slice-worker",
     "slice-verdict",
+    "engine-grade-worker",
+    "engine-grade-verdict",
 )
 FRAGMENT_JOBS: frozenset[str] = frozenset(
-    {"outer-gate", "checks-lint", "checks-rust", "checks-shell", "workflows", "slice-verdict"}
+    {
+        "outer-gate",
+        "checks-lint",
+        "checks-rust",
+        "checks-shell",
+        "workflows",
+        "slice-verdict",
+        "engine-grade-verdict",
+    }
 )
 LANE_BY_JOB: dict[str, str] = {
     "checks-lint": "lint",
@@ -606,6 +616,63 @@ def _parse_slice_verdict(
     )
 
 
+def _parse_engine_grade_verdict(
+    *,
+    outcome: str,
+    raw: str,
+    controls_markers: Sequence[str],
+    checks: list[dict[str, str]],
+    findings: list[dict[str, str]],
+    excerpts: list[dict[str, Any]],
+) -> None:
+    step = "engine-grade-verdict"
+    if raw:
+        summary.assert_redaction_clean(raw, private_markers=controls_markers)
+    if outcome == "success":
+        checks.append({"name": step, "status": "PASS"})
+        return
+    if outcome == "cancelled":
+        checks.append({"name": step, "status": "INCOMPLETE"})
+        findings.append(
+            _make_finding(
+                rule_id="engine-grade-verdict.cancelled",
+                status="INCOMPLETE",
+                step=step,
+                target=step,
+                expected="engine-grade-verdict completes with status=PASS",
+                observed="engine-grade-verdict step was cancelled",
+            )
+        )
+        return
+    if outcome != "failure":
+        return
+    checks.append({"name": step, "status": "FAIL"})
+    lines = summary._normalize_newlines(summary._strip_ansi_and_control(raw)).splitlines()
+    blocking = next((ln.split("engine-grade-verdict:", 1)[1].strip() for ln in lines if "engine-grade-verdict: blocking=" in ln), "")
+    status_line = next((ln.split("engine-grade-verdict:", 1)[1].strip() for ln in lines if "engine-grade-verdict: status=FAIL" in ln), "")
+    counts_line = next((ln.split("engine-grade-verdict:", 1)[1].strip() for ln in lines if "engine-grade-verdict: counts " in ln), "")
+    reason_part = status_line if ("reason=" in status_line and not blocking) else ""
+    observed = "; ".join(part for part in (reason_part, blocking, counts_line) if part) or status_line or "engine-grade-verdict failed closed"
+    findings.append(
+        _make_finding(
+            rule_id="engine-grade-verdict.failed",
+            status="FAIL",
+            step=step,
+            target=step,
+            expected="engine-grade artifact provenance, register digest, and Stage 5 ratchet pass",
+            observed=observed,
+        )
+    )
+    _add_pruned_excerpt(
+        excerpts,
+        step=step,
+        status="FAIL",
+        raw_text=raw,
+        rule_id="engine-grade-verdict.failed",
+        private_markers=controls_markers,
+    )
+
+
 def _write_json_no_symlink(path: Path, payload: Mapping[str, Any]) -> None:
     if path.is_symlink():
         raise summary.SchemaValidationError(f"refusing to write through symlink: {path}")
@@ -832,6 +899,17 @@ def collect_job_fragment(
                 excerpts=excerpts,
             )
 
+        elif job == "engine-grade-verdict":
+            controls_markers = tuple(dict.fromkeys((*_load_controls_private_markers(), *extra_private_markers)))
+            _parse_engine_grade_verdict(
+                outcome=outcomes.get("engine_grade_verdict", ""),
+                raw=_read_log_if_present(logs.get("engine_grade_verdict")),
+                controls_markers=controls_markers,
+                checks=checks,
+                findings=findings,
+                excerpts=excerpts,
+            )
+
         fragment: dict[str, Any] = {
             "schema_version": FRAGMENT_SCHEMA_VERSION,
             "job": job,
@@ -937,7 +1015,7 @@ def publish_step_summary(
         if res not in ("success", "failure", "cancelled", "skipped"):
             raise summary.SchemaValidationError(f"invalid or missing result for job {job!r}: {res!r}")
         frag = _load_fragment(fragments_dir, job) if job in FRAGMENT_JOBS else None
-        if frag is not None and job == "slice-verdict":
+        if frag is not None and job in ("slice-verdict", "engine-grade-verdict"):
             summary.assert_redaction_clean(
                 json.dumps(frag, sort_keys=True, ensure_ascii=False),
                 private_markers=tuple(dict.fromkeys((*controls_markers, *private_markers))),
@@ -1083,6 +1161,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     c.add_argument("--zizmor-outcome", default="")
     c.add_argument("--slice-verdict-log", default="")
     c.add_argument("--slice-verdict-outcome", default="")
+    c.add_argument("--engine-grade-verdict-log", default="")
+    c.add_argument("--engine-grade-verdict-outcome", default="")
     c.add_argument("--private-marker", action="append", default=[])
 
     p = sub.add_parser("publish", help="Assemble fragments and publish one deterministic Step Summary")
@@ -1102,6 +1182,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--workflows-result", required=True)
     p.add_argument("--slice-worker-result", required=True)
     p.add_argument("--slice-verdict-result", required=True)
+    p.add_argument("--engine-grade-worker-result", required=True)
+    p.add_argument("--engine-grade-verdict-result", required=True)
     p.add_argument("--pr-number", default="")
     p.add_argument("--pr-author", default="")
     p.add_argument("--pr-title", default="")
@@ -1128,6 +1210,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "bats_junit": args.bats_junit_outcome.strip(),
                     "zizmor": args.zizmor_outcome.strip(),
                     "slice_verdict": args.slice_verdict_outcome.strip(),
+                    "engine_grade_verdict": args.engine_grade_verdict_outcome.strip(),
                 },
                 logs={
                     "compare": _opt_path(args.compare_log),
@@ -1139,6 +1222,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "bats_junit": _opt_path(args.bats_junit_log),
                     "zizmor": _opt_path(args.zizmor_log),
                     "slice_verdict": _opt_path(args.slice_verdict_log),
+                    "engine_grade_verdict": _opt_path(args.engine_grade_verdict_log),
                 },
                 extra_private_markers=args.private_marker,
             )
@@ -1177,6 +1261,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "workflows": args.workflows_result,
                 "slice-worker": args.slice_worker_result,
                 "slice-verdict": args.slice_verdict_result,
+                "engine-grade-worker": args.engine_grade_worker_result,
+                "engine-grade-verdict": args.engine_grade_verdict_result,
             },
             pr_metadata=pr_meta or None,
             private_markers=args.private_marker,

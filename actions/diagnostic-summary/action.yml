@@ -5,7 +5,7 @@ inputs:
     description: "'collect' to stage one job's pruned fragment JSON, or 'publish' to render and write $GITHUB_STEP_SUMMARY."
     required: true
   job:
-    description: Job name for collect mode (outer-gate, checks-lint, checks-rust, checks-shell, workflows, slice-verdict)
+    description: Job name for collect mode (outer-gate, checks-lint, checks-rust, checks-shell, workflows, slice-verdict, engine-grade-verdict)
     required: false
     default: ""
   output-file:
@@ -88,6 +88,14 @@ inputs:
     description: Outcome of slice-verdict step
     required: false
     default: ""
+  engine-grade-verdict-log:
+    description: Path to engine-grade-verdict log
+    required: false
+    default: ""
+  engine-grade-verdict-outcome:
+    description: Outcome of engine-grade-verdict step
+    required: false
+    default: ""
   fragments-dir:
     description: Directory containing downloaded diag-* artifacts for publish mode
     required: false
@@ -144,6 +152,14 @@ inputs:
     description: Authoritative needs.slice-verdict.result
     required: false
     default: ""
+  engine-grade-worker-result:
+    description: Authoritative needs.engine-grade-worker.result
+    required: false
+    default: ""
+  engine-grade-verdict-result:
+    description: Authoritative needs.engine-grade-verdict.result
+    required: false
+    default: ""
   pr-number:
     description: Pull request number when available
     required: false
@@ -191,6 +207,8 @@ runs:
         DIAG_ZIZMOR_OUTCOME: ${{ inputs.zizmor-outcome }}
         DIAG_SLICE_VERDICT_LOG: ${{ inputs.slice-verdict-log }}
         DIAG_SLICE_VERDICT_OUTCOME: ${{ inputs.slice-verdict-outcome }}
+        DIAG_ENGINE_GRADE_VERDICT_LOG: ${{ inputs.engine-grade-verdict-log }}
+        DIAG_ENGINE_GRADE_VERDICT_OUTCOME: ${{ inputs.engine-grade-verdict-outcome }}
         DIAG_FRAGMENTS_DIR: ${{ inputs.fragments-dir }}
         DIAG_REPOSITORY: ${{ inputs.repository }}
         DIAG_EVENT_NAME: ${{ inputs.event-name }}
@@ -205,6 +223,8 @@ runs:
         DIAG_WORKFLOWS_RESULT: ${{ inputs.workflows-result }}
         DIAG_SLICE_WORKER_RESULT: ${{ inputs.slice-worker-result }}
         DIAG_SLICE_VERDICT_RESULT: ${{ inputs.slice-verdict-result }}
+        DIAG_ENGINE_GRADE_WORKER_RESULT: ${{ inputs.engine-grade-worker-result }}
+        DIAG_ENGINE_GRADE_VERDICT_RESULT: ${{ inputs.engine-grade-verdict-result }}
         DIAG_PR_NUMBER: ${{ inputs.pr-number }}
         DIAG_PR_AUTHOR: ${{ inputs.pr-author }}
         DIAG_PR_TITLE: ${{ inputs.pr-title }}
@@ -236,7 +256,9 @@ runs:
               --zizmor-log="$DIAG_ZIZMOR_LOG" \
               --zizmor-outcome="$DIAG_ZIZMOR_OUTCOME" \
               --slice-verdict-log="$DIAG_SLICE_VERDICT_LOG" \
-              --slice-verdict-outcome="$DIAG_SLICE_VERDICT_OUTCOME"
+              --slice-verdict-outcome="$DIAG_SLICE_VERDICT_OUTCOME" \
+              --engine-grade-verdict-log="$DIAG_ENGINE_GRADE_VERDICT_LOG" \
+              --engine-grade-verdict-outcome="$DIAG_ENGINE_GRADE_VERDICT_OUTCOME"
             ;;
           publish)
             exec python3 -I "$script" publish \
@@ -254,6 +276,8 @@ runs:
               --workflows-result="$DIAG_WORKFLOWS_RESULT" \
               --slice-worker-result="$DIAG_SLICE_WORKER_RESULT" \
               --slice-verdict-result="$DIAG_SLICE_VERDICT_RESULT" \
+              --engine-grade-worker-result="$DIAG_ENGINE_GRADE_WORKER_RESULT" \
+              --engine-grade-verdict-result="$DIAG_ENGINE_GRADE_VERDICT_RESULT" \
               --pr-number="$DIAG_PR_NUMBER" \
               --pr-author="$DIAG_PR_AUTHOR" \
               --pr-title="$DIAG_PR_TITLE" \
